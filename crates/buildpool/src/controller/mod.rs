@@ -2,6 +2,8 @@
 #[cfg(feature = "engine")]
 pub mod agent;
 mod client;
+mod logs;
+pub use logs::{LogEntry, LogPage};
 #[cfg(feature = "engine")]
 mod database;
 #[cfg(feature = "engine")]

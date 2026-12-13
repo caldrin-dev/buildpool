@@ -48,6 +48,13 @@ enum Storage {
 }
 
 impl Ticket {
+    pub(crate) fn log_target(&self, attempt: u16) -> Option<(&Database, i64, u16)> {
+        match &self.storage {
+            Storage::Sqlite { database, id } => Some((database, *id, attempt)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn reserved(id: i64, request: Request) -> Self {
         Self {
             id: id.to_string(),

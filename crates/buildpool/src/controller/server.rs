@@ -256,6 +256,7 @@ fn router(state: App) -> Router {
         .route("/v1/jobs/{id}", get(get_job).delete(cancel))
         .route("/v1/jobs/{id}/result", get(get_result))
         .route("/v1/jobs/{id}/events", get(events))
+        .route("/v1/jobs/{id}/logs", get(logs))
         .route("/v1/jobs/{id}/attempts", get(attempts))
         .route("/v1/jobs/{id}/timings", get(timings))
         .route("/v1/stats", get(stats))
@@ -529,6 +530,22 @@ struct Watch {
     buffer: VecDeque<JobEvent>,
     state: App,
     job: i64,
+}
+
+async fn logs(
+    State(state): State<App>,
+    Path(id): Path<i64>,
+    Query(query): Query<EventQuery>,
+) -> ApiResult<Json<super::LogPage>> {
+    let after = query.after.unwrap_or_default();
+    if after < 0 {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "invalid log cursor".into(),
+        ));
+    }
+    let job = state.database.job(id)?.ok_or_else(not_found)?;
+    Ok(Json(state.database.logs(&job, after)?))
 }
 
 async fn events(

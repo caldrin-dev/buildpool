@@ -106,6 +106,7 @@ for ((attempt=0; attempt<50; attempt++)); do
     sleep 0.2
 done
 "$candidate" jobs list >/dev/null
+python3 -I "$repository/tests/buildpool-logs.py" "$candidate" "$rust_image" "$root/log-source"
 
 rebuilt="$root/rebuilt-buildpool"
 "$candidate" run --source "$source_dir" --image "$rust_image" --fresh --timings \

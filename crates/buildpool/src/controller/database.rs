@@ -21,6 +21,7 @@ use std::{
 };
 use tokio::sync::Notify;
 
+mod logs;
 pub(super) mod maintenance;
 pub(super) mod observer;
 mod pull;
