@@ -1,6 +1,7 @@
 //! HTTP controller client and, with the engine feature, server.
 #[cfg(feature = "engine")]
 pub mod agent;
+pub mod ci;
 mod client;
 mod logs;
 pub use logs::{LogEntry, LogPage};

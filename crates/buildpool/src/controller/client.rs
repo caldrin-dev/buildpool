@@ -64,7 +64,7 @@ impl Client {
         Ok(Self { url, token, http })
     }
 
-    async fn request<T: DeserializeOwned>(
+    pub(super) async fn request<T: DeserializeOwned>(
         &self,
         method: Method,
         endpoint: &str,
