@@ -1,0 +1,247 @@
+use super::*;
+use crate::{Config, ContainerSource, Job, Network, Networks, Output, RunOptions, Timing};
+use std::{fs, path::PathBuf};
+
+const CONFIG: &str = r#"default_platform = "linux/arm64"
+[[workers]]
+name = "studio"
+provider = "mac"
+platform = "linux/arm64"
+engine = "unix:///tmp/test-engine.sock"
+slots = 2"#;
+
+fn submission(root: &Path) -> Submission {
+    Submission {
+        job: Job {
+            source: root.join("worktree"),
+            container: ContainerSource::DockerContext(root.join("context")),
+            argv: vec!["check".into()],
+            env: Default::default(),
+            network: Networks {
+                build: Network::None {},
+                run: Network::None {},
+            },
+            exclude: vec!["ignored".into()],
+            caches: Default::default(),
+            fresh: true,
+            output: Some(Output {
+                path: "product".into(),
+                destination: root.join("published"),
+            }),
+        },
+        options: RunOptions {
+            platform: Some("linux/arm64".into()),
+            ..RunOptions::default()
+        },
+    }
+}
+
+fn fixture() -> Result<tempfile::TempDir> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::create_dir(root.join("worktree"))?;
+    fs::create_dir(root.join("context"))?;
+    fs::write(root.join("worktree/file"), "original")?;
+    fs::write(root.join("worktree/.env"), "private")?;
+    fs::write(root.join("worktree/ignored"), "ignored")?;
+    fs::write(root.join("context/Dockerfile"), "FROM scratch")?;
+    fs::write(root.join("context/.env"), "private")?;
+    Ok(tmp)
+}
+
+#[test]
+fn local_authorization_binds_snapshot_and_job_once() -> Result<()> {
+    let tmp = fixture()?;
+    let root = tmp.path().canonicalize()?;
+    let spool = spool::root(&root)?;
+    let pending = spool::Pending::stage(&spool, submission(&root), "linux/arm64".into(), 60_000)?;
+    let dir = spool.join(&pending.ticket.handle);
+    pending.bind(13)?;
+    fs::write(root.join("worktree/file"), "changed")?;
+    assert!(spool::consume(&dir, &pending.ticket, 14).is_err());
+    let mut altered = pending.ticket.clone();
+    altered.platform = "linux/amd64".into();
+    assert!(spool::consume(&dir, &altered, 13).is_err());
+    let manifest = spool::consume(&dir, &pending.ticket, 13)?;
+    assert_eq!(manifest.worktree, root.join("worktree"));
+    assert_eq!(
+        fs::read_to_string(manifest.submission.job.source.join("file"))?,
+        "original"
+    );
+    for path in ["source/.env", "context/.env", "source/ignored"] {
+        assert!(!dir.join(path).exists());
+    }
+    assert!(spool::consume(&dir, &pending.ticket, 13).is_err());
+    Ok(())
+}
+
+#[test]
+fn changed_snapshot_or_manifest_cannot_be_consumed() -> Result<()> {
+    let tmp = fixture()?;
+    let root = tmp.path().canonicalize()?;
+    let spool = spool::root(&root)?;
+    for path in ["source/file", "context/Dockerfile", "manifest"] {
+        let pending =
+            spool::Pending::stage(&spool, submission(&root), "linux/arm64".into(), 60_000)?;
+        let dir = spool.join(&pending.ticket.handle);
+        pending.bind(13)?;
+        fs::write(dir.join(path), "changed")?;
+        assert!(spool::consume(&dir, &pending.ticket, 13).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn publication_requires_matching_success_and_never_clobbers() -> Result<()> {
+    let tmp = fixture()?;
+    let root = tmp.path().canonicalize()?;
+    let spool = spool::root(&root)?;
+    let output = root.join("published");
+    for (receipt, accepted) in [
+        (None, true),
+        (Some(0), false),
+        (Some(0), true),
+        (Some(0), true),
+    ] {
+        let pending =
+            spool::Pending::stage(&spool, submission(&root), "linux/arm64".into(), 60_000)?;
+        let dir = spool.join(&pending.ticket.handle);
+        let existing = output.exists();
+        fs::write(
+            dir.join("artifact"),
+            if existing { "replacement" } else { "result" },
+        )?;
+        spool::result(
+            &dir,
+            &Ok(JobResult {
+                worker: "studio".into(),
+                slot: 1,
+                exit_code: 0,
+                attempts: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+                timing: Timing::default(),
+                wall_ms: 0,
+            }),
+        )?;
+        if let Some(code) = receipt {
+            spool::acknowledge(&dir, Some(code))?;
+        }
+        assert_eq!(
+            pending.finish(accepted).is_ok(),
+            receipt.is_some() && accepted && !existing
+        );
+        assert_eq!(output.exists(), receipt.is_some() && accepted);
+        assert!(!dir.exists());
+    }
+    assert_eq!(fs::read_to_string(output)?, "result");
+    Ok(())
+}
+
+#[test]
+fn reserving_an_exact_slot_respects_direct_mode_and_unclean_shutdown() -> Result<()> {
+    let state = tempfile::tempdir()?;
+    let pool = Pool::new(
+        Config::parse(CONFIG)?,
+        state.path(),
+        PathBuf::from("dagger"),
+    )?;
+    let worker = local(&pool)?;
+    let second = pool.reserve_local(worker, 2)?.unwrap();
+    assert_eq!(second.number, 2);
+    assert!(pool.reserve_local(worker, 2)?.is_none());
+    assert!(pool.reserve_local(worker, 1)?.is_some());
+    drop(second);
+    fs::write(state.path().join("studio.2.unclean"), "")?;
+    assert!(pool.reserve_local(worker, 2)?.is_none());
+    let direct = crate::slots::Slots::open(state.path())?;
+    let first = direct.try_acquire(worker)?.unwrap();
+    assert_eq!(first.number, 1);
+    assert!(direct.try_acquire(worker)?.is_none());
+    assert!(pool.reserve_local(worker, 0).is_err());
+    assert!(pool.reserve_local(worker, 3).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_releases_the_slot_but_withholds_unaccepted_results() -> Result<()> {
+    use axum::{Json, Router, routing::post};
+    let tmp = fixture()?;
+    let root = tmp.path().canonicalize()?;
+    let spool = spool::root(&root)?;
+    // The external engine fails to connect. Even that failure needs an
+    // acknowledged receipt before the submitter can consume its diagnostic.
+    let pool = Pool::new(
+        Config::parse(CONFIG)?,
+        &root,
+        PathBuf::from("/usr/bin/false"),
+    )?;
+    for accepted in [false, true] {
+        let pending =
+            spool::Pending::stage(&spool, submission(&root), "linux/arm64".into(), 60_000)?;
+        pending.bind(13)?;
+        let ticket = pending.ticket.clone();
+        let stop = CancellationToken::new();
+        let signal = stop.clone();
+        let app = Router::new()
+            .route(
+                "/v1/worker/poll",
+                post(move |Json(poll): Json<Poll>| {
+                    let ticket = ticket.clone();
+                    async move {
+                        Json(Lease {
+                            job_id: 13,
+                            token: "a".repeat(64),
+                            slot: poll.slot,
+                            session: poll.session,
+                            ticket,
+                        })
+                    }
+                }),
+            )
+            .route("/v1/worker/renew", post(async || Json(true)))
+            .route(
+                "/v1/worker/complete",
+                post(move |Json(result): Json<Completion>| {
+                    let signal = signal.clone();
+                    async move {
+                        signal.cancel();
+                        Json(accepted && result.exit_code.is_none())
+                    }
+                }),
+            );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let client = PullClient::new(&format!("http://{}", socket.local_addr()?), &"f".repeat(64))?;
+        let worker = serve(&client, &pool, &root, 2, stop.cancelled());
+        tokio::select! {
+            result = axum::serve(socket, app) => result?,
+            result = timeout(Duration::from_millis(800), worker) => result??,
+        }
+        assert!(spool.join(&pending.ticket.handle).join("result").is_file());
+        assert_eq!(pending.acknowledged(), accepted);
+        assert!(pool.reserve_local(local(&pool)?, 2)?.is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn only_abandoned_spools_are_reclaimed() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = spool::root(tmp.path())?;
+    let dir = root.join("f".repeat(64));
+    fs::create_dir(&dir)?;
+    let owner = File::create_new(dir.join("alive"))?;
+    let executing = File::create_new(dir.join("executing"))?;
+    File::open(&dir)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+    owner.try_lock()?;
+    spool::reap(&root)?;
+    assert!(dir.exists());
+    executing.try_lock()?;
+    drop(owner);
+    spool::reap(&root)?;
+    assert!(dir.exists());
+    drop(executing);
+    spool::reap(&root)?;
+    assert!(!dir.exists());
+    Ok(())
+}

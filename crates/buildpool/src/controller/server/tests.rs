@@ -11,7 +11,7 @@ platform = "linux/amd64"
 slots = 1"#;
 const TOKEN: &str = "test-token-with-enough-characters";
 
-fn test_state(root: &FsPath) -> App {
+pub(super) fn test_state(root: &FsPath) -> App {
     test_state_with_config(root, CONFIG)
 }
 
@@ -37,6 +37,7 @@ fn test_state_with_observer(root: &FsPath, config: &str, token: Option<String>) 
         token: TOKEN.into(),
         maintenance_token: Some(MAINTENANCE_TOKEN.into()),
         observer,
+        pull_workers: Vec::new(),
         shutdown: CancellationToken::new(),
         active: Mutex::new(HashMap::new()),
     })

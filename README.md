@@ -46,6 +46,65 @@ The server reads source and Docker contexts from its own filesystem and writes e
 
 The HTTP API supports submission and listing at `/v1/jobs`, inspection and cancellation at `/v1/jobs/{id}`, and the job's `/result`, `/attempts`, `/timings`, and `/events` subroutes. The server-sent event stream can resume from `Last-Event-ID`. It carries job and attempt events. Command stdout and stderr are available when the result is ready.
 
+### Outbound Linux workers on a Mac
+
+The optional pull listener shares the controller's SQLite queue, maintenance
+pauses and in-flight limit. It only accepts opaque tickets from paired
+foreground submitters. Commands, environments, filtered snapshots, logs and
+exports stay on the originating Mac. Existing storage jobs, including CI,
+remain on controller-managed capacity. A ticket cannot fall back to another
+machine or architecture. Direct mode and ordinary controller runs are unchanged.
+
+Start `serve` with `--pull-policy PATH` to add the listener. The JSON policy
+contains SHA-256 hashes of the exact 64-character lowercase hex credentials,
+without a trailing newline. Generate independent random 32-byte values for
+each role. Keep credentials in a secret manager. The placeholders below
+must be replaced with hashes.
+
+```json
+{
+  "listen": "127.0.0.1:7348",
+  "workers": [{
+    "name": "studio",
+    "platform": "linux/arm64",
+    "slots": 1,
+    "worker_sha256": "<worker credential hash>",
+    "submit_sha256": "<submitter credential hash>"
+  }]
+}
+```
+
+Publish only this second loopback listener through private Tailscale Serve
+HTTPS. Limit access to approved devices. Keep the admin port and engine
+sockets private. No inbound Mac connection is required. The worker and
+submitter accept an HTTPS origin under `.ts.net` or numeric loopback HTTP
+for local rehearsals. No proxies or redirects are followed.
+
+On the Mac, use a dedicated config containing one static Mac Linux worker
+with a Unix socket. Drain the previous owner before transferring that engine.
+Use the same private state directory outside the source and context for both
+commands. Set `BUILDPOOL_SERVER` to the private origin. Inject
+`BUILDPOOL_WORKER_TOKEN` into the supervised worker and
+`BUILDPOOL_SUBMIT_TOKEN` into the submitting process separately.
+
+```sh
+buildpool --config studio.toml --state-dir "$state" worker --slot 1
+buildpool --config studio.toml --state-dir "$state" run --pull --fresh --platform linux/arm64 --image alpine:3.22 -- uname -m
+```
+
+Run one supervised worker per slot. Polls only claim work while the slot
+is locked locally. Renewals stop on cancellation or lease loss. If cleanup
+is uncertain, the slot stays quarantined. Verify the dedicated engine is
+idle and the old worker has exited before clearing its `.unclean` marker.
+Use the maintenance API with the name `pull:studio` to drain the example worker.
+
+Pull jobs require supported snapshot filters and a live foreground submitter.
+Queue and execution budgets are each limited to one day. The serialized
+local result is limited to 16 MiB. A lost acknowledgement prevents export.
+The first pull submission upgrades the database to version 3. Keep a
+compatible controller available for rollback. Rehearse with a temporary
+database and a dedicated engine using `ops/studio/accept_pull.py`.
+
 ### Read-only control console
 
 Run the [Buildpool control console](control-ui/README.md) on the Mac to view

@@ -1,14 +1,12 @@
 use anyhow::{Context, Result, bail, ensure};
 use buildpool::{
-    Config, ContainerSource, Job, JobResult, Network, Networks, Output, Pool, Provider, RunOptions,
-    controller::{
-        self, Client, ControllerCapacity, ControllerConfig, JobTimings, ServeOptions, Submission,
-    },
+    Config, ContainerSource, Job, Network, Networks, Output, Pool, Provider, RunOptions,
+    controller::{self, Client, ControllerCapacity, ControllerConfig, ServeOptions, Submission},
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::{
     collections::BTreeMap,
-    io::{self, Read, Write},
+    io::{self, Read},
     net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
     path::{PathBuf, absolute},
@@ -16,6 +14,9 @@ use std::{
     time::Duration,
 };
 
+mod output;
+use output::{print_job_timings, print_json, print_result};
+mod pull;
 mod upgrade;
 
 #[derive(Parser)]
@@ -45,6 +46,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Poll the private controller from one dedicated local VM slot.
+    Worker {
+        /// One-based physical slot number.
+        #[arg(long)]
+        slot: u16,
+    },
     /// Run the persistent HTTP controller.
     Serve {
         #[arg(long, default_value = "127.0.0.1:7347")]
@@ -58,6 +65,9 @@ enum Action {
         /// If the file exists, require its persisted pause before serving.
         #[arg(long)]
         startup_pause_file: Option<PathBuf>,
+        /// JSON policy for the separate loopback pull listener (credential hashes only).
+        #[arg(long)]
+        pull_policy: Option<PathBuf>,
     },
     /// Inspect or control jobs on the HTTP controller.
     Jobs {
@@ -121,6 +131,9 @@ enum MaintenanceAction {
 
 #[derive(Args)]
 struct RunArgs {
+    /// Queue through a private controller with source and results kept locally.
+    #[arg(long, conflicts_with_all = ["detach", "idempotency_key", "spot_retries"])]
+    pull: bool,
     #[arg(long, default_value = ".")]
     source: PathBuf,
     #[arg(
@@ -317,12 +330,24 @@ async fn run(cli: Cli) -> Result<u8> {
         )
     };
     match cli.command {
+        Action::Worker { slot } => {
+            controller::agent::serve(
+                &pull::client(cli.server.as_deref(), "BUILDPOOL_WORKER_TOKEN")?,
+                &local()?,
+                &state,
+                slot,
+                pull::shutdown()?,
+            )
+            .await?;
+            Ok(0)
+        }
         Action::Serve {
             listen,
             database,
             workspace_root,
             max_in_flight,
             startup_pause_file,
+            pull_policy,
         } => {
             let initial_config = match std::fs::read_to_string(&cli.config) {
                 Ok(config) => config,
@@ -353,7 +378,13 @@ async fn run(cli: Cli) -> Result<u8> {
                 .map(startup_pause)
                 .transpose()?
                 .flatten();
-            controller::serve_with_observer(options, maintenance_token, pause, observer_token)
+            let pull = pull_policy
+                .map(|path| -> Result<controller::PullListener> {
+                    serde_json::from_reader(std::fs::File::open(path)?)
+                        .map_err(|_| anyhow::anyhow!("invalid pull policy"))
+                })
+                .transpose()?;
+            controller::serve_with_pull(options, maintenance_token, pause, observer_token, pull)
                 .await?;
             Ok(0)
         }
@@ -517,6 +548,7 @@ async fn run(cli: Cli) -> Result<u8> {
         }
         Action::Run(args) => {
             let RunArgs {
+                pull,
                 source,
                 image,
                 docker_context,
@@ -566,6 +598,17 @@ async fn run(cli: Cli) -> Result<u8> {
                 timeout: Duration::from_secs(timeout_seconds),
                 spot_retries,
             };
+            if pull {
+                let result = controller::agent::submit(
+                    &pull::client(cli.server.as_deref(), "BUILDPOOL_SUBMIT_TOKEN")?,
+                    &local()?,
+                    &state,
+                    Submission { job, options },
+                    pull::shutdown()?,
+                )
+                .await?;
+                return result.map_or(Ok(130), |result| print_result(result, timings));
+            }
             if cli.server.is_some() {
                 job.source = absolute(&job.source)?;
                 if let ContainerSource::DockerContext(path) = &mut job.container {
@@ -610,78 +653,6 @@ async fn run(cli: Cli) -> Result<u8> {
 
 fn token() -> Result<String> {
     std::env::var("BUILDPOOL_API_TOKEN").context("set BUILDPOOL_API_TOKEN for the HTTP controller")
-}
-
-fn print_json(value: &impl serde::Serialize) -> Result<()> {
-    serde_json::to_writer_pretty(io::stdout().lock(), value)?;
-    println!();
-    Ok(())
-}
-
-fn print_duration(label: &str, duration_ms: Option<u64>) {
-    if let Some(ms) = duration_ms {
-        if ms < 1_000 {
-            println!("{label:<32} {ms} ms");
-        } else {
-            println!("{label:<32} {}.{:03} s", ms / 1_000, ms % 1_000);
-        }
-    }
-}
-
-fn print_job_timings(report: &JobTimings) {
-    let job = &report.job;
-    println!("Job {}  {}", job.id, job.status);
-    let elapsed_label = if job.is_terminal() {
-        "Elapsed"
-    } else {
-        "Elapsed so far"
-    };
-    print_duration(elapsed_label, report.elapsed_ms);
-    print_duration("Time to first start", report.first_start_wait_ms);
-    print_duration("  Controller queue", report.controller_queue_ms);
-    print_duration("  Worker admission", report.admission_ms);
-    print_duration("After first start", report.after_first_start_ms);
-
-    for record in &report.attempts {
-        let attempt = &record.attempt;
-        let timing = &attempt.timing;
-        println!(
-            "\nAttempt {}  {:?}  {}",
-            attempt.attempt,
-            attempt.outcome,
-            attempt.worker.as_deref().unwrap_or("worker unrecorded")
-        );
-        print_duration("Attempt elapsed", Some(timing.total_ms));
-        print_duration("Attempt wait and admission", Some(timing.queue_ms));
-        print_duration("  Before selected connection", record.before_connection_ms);
-        print_duration("  Connection and checks", timing.connection_ms);
-        print_duration("    Dagger session", timing.dagger_session_ms);
-        print_duration("    Network and proxy checks", timing.network_checks_ms);
-        print_duration(
-            "  EC2 wake to ready (overlaps)",
-            timing.aws_start_to_ready_ms,
-        );
-        print_duration("Source sync", timing.source_sync_ms);
-        print_duration("Environment setup", timing.environment_ms);
-        print_duration("Command request", timing.execution_request_ms);
-        print_duration("Export", timing.export_ms);
-        print_duration("Unattributed attempt time", record.unattributed_ms);
-    }
-}
-
-fn print_result(result: JobResult, timings: bool) -> Result<u8> {
-    io::stdout().lock().write_all(result.stdout.as_bytes())?;
-    io::stderr().lock().write_all(result.stderr.as_bytes())?;
-    if timings {
-        eprintln!(
-            "buildpool: {} in {} ms across {} attempt(s), final attempt {}",
-            result.worker,
-            result.wall_ms,
-            result.attempts,
-            serde_json::to_string(&result.timing)?
-        );
-    }
-    Ok(result.exit_code)
 }
 
 fn new_submission_key() -> Result<String> {

@@ -1,6 +1,16 @@
 # One EC2 controller with an outbound Studio worker
 
-**Proposed pilot, December 11, 2026.** Keep the CI controller in Ohio available while Studio sleeps. Keep GitHub on its existing SQS path. Let EC2 admit jobs to Studio without granting EC2 access to the Mac filesystem or its Dagger socket. Leave both production controllers running during development.
+**Target architecture, December 12, 2026.** One controller on the existing Ohio micro instance keeps the queue available while Studio sleeps (owner's decision). GitHub keeps its OIDC and SQS delivery path. The dispatcher submits over loopback on EC2. All cross-host Buildpool connections use Tailscale (owner's decision). No listener, port forward or new inbound grant on Studio.
+
+**[call]** Keep the production controllers separate during development. The first pull worker accepts only trusted, locally staged Linux jobs for its exact platform. CI stays on isolated EC2 capacity. The sections below describe the migration, including work beyond the initial worker. The December 11 measurements inform capacity planning and do not gate consolidation.
+
+## Trust and deployment boundaries
+
+**[call]** Keep the existing administrative API on loopback. Proxy only the separate pull listener through tailnet HTTPS. Allow only approved worker and submitter identities to the proxy. Pin each credential to one role and one worker in a startup policy outside the workspace. Store SHA-256 digests on the controller. Rotate by draining and replacing policy. Never expose Dagger or grant EC2 access to the Mac.
+
+One polling process owns each available local slot. A new authenticated session attests that the slot is clean. Lost replies use the original session and nonce. The database ties each lease to its session, slot, worker, ticket and job. A fresh poll conveys current availability, so a sleeping agent cannot acquire new work. The worker must stop on loss of renewal. A local file lock and persistent quarantine guard a slot after an agent crash.
+
+The first accepted local ticket advances the database to schema version 3. Older binaries cannot safely interpret the queue. Rehearse with a separate database. After live acceptance, roll back routing with a compatible controller that understands version 3. Do not downgrade the database or discard acknowledged submissions.
 
 ## Measure the opportunity first
 

@@ -36,6 +36,8 @@ use tokio_util::sync::CancellationToken;
 mod fleet_runtime;
 mod maintenance;
 mod observer;
+mod pull;
+pub use pull::PullListener;
 mod submission;
 
 pub struct ServeOptions {
@@ -67,6 +69,7 @@ struct StateData {
     token: String,
     maintenance_token: Option<String>,
     observer: Option<observer::Access>,
+    pull_workers: Vec<String>,
     shutdown: CancellationToken,
     active: Mutex<HashMap<i64, CancellationToken>>,
 }
@@ -101,6 +104,24 @@ pub async fn serve_with_observer(
     startup_pause: Option<StartupPause>,
     observer_token: Option<String>,
 ) -> Result<()> {
+    serve_with_pull(
+        options,
+        maintenance_token,
+        startup_pause,
+        observer_token,
+        None,
+    )
+    .await
+}
+
+/// Add a separate loopback listener for a private Tailscale Serve proxy.
+pub async fn serve_with_pull(
+    options: ServeOptions,
+    maintenance_token: Option<String>,
+    startup_pause: Option<StartupPause>,
+    observer_token: Option<String>,
+    pull: Option<PullListener>,
+) -> Result<()> {
     ensure!(
         options.address.ip().is_loopback(),
         "controller must bind to a loopback address"
@@ -128,6 +149,18 @@ pub async fn serve_with_observer(
         "controller workspace root must be a directory"
     );
     let listener = tokio::net::TcpListener::bind(options.address).await?;
+    let outbound = match pull {
+        Some(config) => Some(
+            config
+                .bind(
+                    &options.token,
+                    maintenance_token.as_deref(),
+                    observer_token.as_deref(),
+                )
+                .await?,
+        ),
+        None => None,
+    };
     let address = listener.local_addr()?;
     let database = match startup_pause {
         Some(pause) => {
@@ -154,6 +187,10 @@ pub async fn serve_with_observer(
         token: options.token,
         maintenance_token,
         observer,
+        pull_workers: outbound
+            .as_ref()
+            .map(pull::Bound::names)
+            .unwrap_or_default(),
         shutdown: CancellationToken::new(),
         active: Mutex::new(HashMap::new()),
     });
@@ -182,14 +219,16 @@ pub async fn serve_with_observer(
         result
     };
     eprintln!("buildpool: controller listening on {address}");
-    let (http, scheduler, (), ()) = tokio::join!(
+    let (http, scheduler, (), (), worker_http) = tokio::join!(
         http,
         scheduler,
         reconcile(state.clone()),
         observer::collect(state.clone()),
+        pull::serve(state.clone(), outbound),
     );
     signal.abort();
     scheduler?;
+    worker_http?;
     http?;
     Ok(())
 }
@@ -557,13 +596,14 @@ fn claim_with_capacity(state: &StateData, in_flight: usize) -> Result<Option<Cla
     if in_flight >= limit.get() {
         return Ok(None);
     }
-    state.database.claim()
+    state.database.claim_limited(limit.get())
 }
 
 async fn schedule(state: App) -> Result<()> {
     let mut jobs = FuturesUnordered::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
+        state.database.expire_pull(crate::queue::now_ms)?;
         while !state.shutdown.is_cancelled() {
             let Some(claim) = claim_with_capacity(&state, jobs.len())? else {
                 break;

@@ -204,7 +204,10 @@ impl Database {
             )?;
             record_members(tx, group, members)?;
             // Downlevel controllers do not enforce enrolled runtime admission.
-            tx.pragma_update(None, "user_version", 2)?;
+            let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if version < 2 {
+                tx.pragma_update(None, "user_version", 2)?;
+            }
             policy(tx, group)
         })?;
         self.notify().notify_waiters();

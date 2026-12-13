@@ -46,6 +46,11 @@ struct Connected {
     network_checks_ms: Option<u64>,
 }
 
+pub(crate) enum Placement<'a> {
+    Scheduled(Option<Transfer<'a>>),
+    Local { slot: Slot, worktree: PathBuf },
+}
+
 impl Pool {
     pub fn new(config: Config, state: &Path, dagger: PathBuf) -> Result<Self> {
         config.validate()?;
@@ -349,6 +354,33 @@ impl Pool {
         cancel: &CancellationToken,
         transfer: Option<Transfer<'_>>,
     ) -> Result<controller::StorageResult> {
+        self.execute_ticket(job, options, ticket, cancel, Placement::Scheduled(transfer))
+            .await
+    }
+
+    pub(crate) fn reserve_local(&self, worker: &Worker, number: u16) -> Result<Option<Slot>> {
+        ensure!(
+            matches!(&self.slots, Slots::Files(_)),
+            "a pull worker needs file slots"
+        );
+        self.slots.try_acquire_number(worker, number)
+    }
+
+    pub(crate) async fn execute_ticket(
+        &self,
+        job: Job,
+        options: RunOptions,
+        ticket: &Ticket,
+        cancel: &CancellationToken,
+        placement: Placement<'_>,
+    ) -> Result<controller::StorageResult> {
+        let (transfer, mut reserved, worktree) = match placement {
+            Placement::Scheduled(transfer) => (transfer, None, None),
+            Placement::Local { slot, worktree } => {
+                ensure!(options.spot_retries.is_none(), "reserved work cannot retry");
+                (None, Some(slot), Some(worktree))
+            }
+        };
         let internal_paths = match &self.slots {
             Slots::Files(_) => Vec::new(),
             Slots::Sqlite(database) => database.internal_paths(),
@@ -397,7 +429,13 @@ impl Pool {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(anyhow::anyhow!("job cancelled while waiting for a slot")),
-                    outcome = self.acquire(&job, ticket, number, wait, options.timeout, transfer.is_some()) => outcome,
+                    outcome = async {
+                        if let Some(slot) = reserved.take() {
+                            self.connect(slot, None, &job, &ticket.id, number, (options.timeout, false)).await
+                        } else {
+                            self.acquire(&job, ticket, number, wait, options.timeout, transfer.is_some()).await
+                        }
+                    } => outcome,
                 }
             };
             report.timing.queue_ms = prior_queue_ms.saturating_add(milliseconds(started.elapsed()));
@@ -437,6 +475,15 @@ impl Pool {
                 .and_then(|target| target.slot_resources)
                 .map(|_| format!("{}-slot-{}", slot.worker.name, slot.number));
 
+            // On a worker crash or unconfirmed shutdown, the next poll must
+            // fail closed until local cleanup has been verified.
+            let quarantine = if worktree.is_some() {
+                let path = self.slots.quarantine_path(&slot.worker, slot.number)?;
+                std::fs::File::create_new(&path)?.sync_all()?;
+                Some(path)
+            } else {
+                None
+            };
             let execution = match (ticket.leased(&slot.worker.name, slot.number), &session) {
                 (Ok(()), None) => {
                     let run = tart::execute(
@@ -469,6 +516,7 @@ impl Pool {
                                 slot.number,
                                 &mut report.timing,
                                 SourceSettings {
+                                    worktree: worktree.as_deref().unwrap_or(&job.source),
                                     internal_paths: &internal_paths,
                                     scoped_caches: &self.config.source_scoped_caches,
                                     files: self.source_files.as_ref(),
@@ -482,7 +530,11 @@ impl Pool {
                 (Err(error), _) => Some(Ok(Err(error))),
             };
             if let Some(session) = session {
-                let _ = timeout(Duration::from_secs(5), session.shutdown()).await;
+                let stopped = timeout(Duration::from_secs(5), session.shutdown()).await;
+                if let Some(path) = quarantine {
+                    stopped.context("worker cleanup timed out")??;
+                    std::fs::remove_file(path)?;
+                }
             }
             drop(_tunnel);
             // A command result remains authoritative even if the worker

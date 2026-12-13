@@ -1,4 +1,4 @@
-use super::{require_known_worker, validate_worker};
+use super::require_known_worker;
 use crate::{
     config::valid_name,
     controller::{
@@ -108,6 +108,16 @@ async fn verify_drain(
         .verify_worker_runtime_drain(&worker, generation, &verification)?
         .map(Json)
         .ok_or_else(conflict)
+}
+
+fn validate_worker(name: &str) -> ApiResult<()> {
+    if !valid_name(name) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "invalid runtime worker name".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_digest(digest: &str) -> ApiResult<()> {

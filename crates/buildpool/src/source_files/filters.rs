@@ -6,6 +6,21 @@ const MAX_ENTRIES: usize = 32_768;
 const MAX_RULES: usize = 512;
 const MAX_IGNORE_BYTES: u64 = 64 * 1024;
 
+pub(crate) fn private_rules() -> Vec<String> {
+    let mut rules: Vec<String> = PRIVATE_NAMES.iter().map(ToString::to_string).collect();
+    rules.extend(
+        [
+            ".env.*",
+            "/.buildpool-state",
+            "/.buildpool-out",
+            ".buildpool-export-*",
+        ]
+        .into_iter()
+        .map(ToString::to_string),
+    );
+    rules
+}
+
 /// Only stage trees whose filters can also be applied before copying. More
 /// expressive Git rules or Dagger globs go through the ordinary Dagger import.
 pub(crate) fn rules(source: &Path, excludes: &[String]) -> Result<Option<Vec<String>>> {
@@ -19,17 +34,7 @@ pub(crate) fn rules(source: &Path, excludes: &[String]) -> Result<Option<Vec<Str
         // submissions. A standalone mirror cannot provide those ancestors.
         return Ok(None);
     }
-    let mut rules: Vec<String> = PRIVATE_NAMES.iter().map(ToString::to_string).collect();
-    rules.extend(
-        [
-            ".env.*",
-            "/.buildpool-state",
-            "/.buildpool-out",
-            ".buildpool-export-*",
-        ]
-        .into_iter()
-        .map(ToString::to_string),
-    );
+    let mut rules = private_rules();
     for pattern in excludes {
         let Some(pattern) = simple(pattern) else {
             return Ok(None);

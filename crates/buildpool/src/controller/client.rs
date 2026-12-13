@@ -353,7 +353,10 @@ impl Client {
         worker: &str,
         generation: Option<NonZeroU32>,
     ) -> Result<WorkerMaintenance> {
-        ensure!(valid_name(worker), "invalid worker name");
+        ensure!(
+            valid_name(worker.strip_prefix("pull:").unwrap_or(worker)),
+            "invalid worker name"
+        );
         let endpoint = match generation {
             Some(generation) => format!("/v1/maintenance/workers/{worker}/{generation}"),
             None => format!("/v1/maintenance/workers/{worker}"),
