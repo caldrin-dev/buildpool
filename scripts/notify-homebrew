@@ -11,7 +11,7 @@ fi
 tag=$1
 commit=${2:-}
 release_repo=caldrin-dev/buildpool
-tap_repo=pecheriere/homebrew-tap
+tap_repo=caldrin-dev/homebrew-tap
 
 if [ -n "$commit" ]; then
   printf 'Waiting for the signed %s release workflow.\n' "$tag"
@@ -45,13 +45,18 @@ if [ "$published" != true ]; then
 fi
 
 grants=$(warden status)
-if ! awk '
-  /github token for/ && /  grant / && /\+([^ ]*,)?actions:write([ ,]|$)/ &&
-    /(^|[ ,])pecheriere\/homebrew-tap([ ,]|$)/ { found = 1 }
+if ! awk -v tap="$tap_repo" '
+  $1 == "github" && $2 == "token" && $3 == "for" && /  grant / &&
+    /\+([^ ]*,)?actions:write([ ,]|$)/ {
+      for (i = 4; i <= NF && $i !~ /^\+/; ++i) {
+        n = split($i, names, ",")
+        for (j = 1; j <= n; ++j) if (names[j] == tap) found = 1
+      }
+    }
   END { exit !found }
 ' <<< "$grants"; then
   warden request github "$tap_repo" --extra-permissions actions:write --for 1h \
-    --goal "Start the Homebrew tap update for Buildpool $tag"
+    --goal "[Buildpool $tag] Start the Homebrew tap update"
 fi
 
 tap_token=$(warden github token --repo "$tap_repo" --permissions actions:write)

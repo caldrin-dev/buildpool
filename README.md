@@ -425,7 +425,7 @@ GitHub builds and smoke-tests every archive, attests the files and SHA-256
 manifest, and publishes the signed tag as a release. The Homebrew tap checks
 published releases on its hourly schedule and runs install tests before merging
 the formula update. Check the release workflow and the tap's
-[`bump` workflow](https://github.com/pecheriere/homebrew-tap/actions/workflows/bump.yml)
+[`bump` workflow](https://github.com/caldrin-dev/homebrew-tap/actions/workflows/bump.yml)
 before reporting the release as available via Brew.
 
 To start the tap update immediately after publication, run the notifier with a
@@ -437,8 +437,9 @@ token=$(warden github token --repo caldrin-dev/buildpool) && [ -n "$token" ] && 
   GH_TOKEN="$token" scripts/notify-homebrew vX.Y.Z
 ```
 
-After the tap update merges, install with `brew install pecheriere/tap/buildpool`
-or update an existing install with `brew upgrade pecheriere/tap/buildpool`.
+After the tap update merges, install with `brew install caldrin-dev/tap/buildpool`.
+Existing installations can [keep their local tap name](https://github.com/caldrin-dev/homebrew-tap#existing-installations)
+and upgrade with `brew upgrade buildpool`.
 
 ### Rust library publishing
 
