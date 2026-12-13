@@ -55,6 +55,29 @@ The controller stores up to 2 MiB or 8,192 records per attempt. If live telemetr
 is unavailable, output can arrive at completion. Use the job result for full
 output. Pull workers and macOS VMs do not stream command output.
 
+### CI commands
+
+These commands require a separate CI gateway. Set `BUILDPOOL_CI_SERVER` to its
+Tailscale HTTPS origin and inject `BUILDPOOL_CI_TOKEN` from the secret manager.
+The gateway credential is separate from regular controller and worker access.
+The controller by itself does not provide the gateway.
+
+```sh
+buildpool ci status --pr 123 --json
+buildpool ci watch --run 456 --json
+buildpool ci logs 789 --follow --json
+buildpool ci cancel --run 456
+buildpool ci retry --run 456
+```
+
+The CLI infers the GitHub repository from origin and defaults to the current
+branch. Override these with `--repo owner/name` and `--branch name`. Status
+reports the run ID and the job IDs used by logs. Watch follows one run even
+if the branch moves. It emits changes as JSON lines with `--json` and exits
+0 for success, 1 for failure, 130 for cancellation or 125 on interruption or
+client errors. Retry and cancel send the selected run ID and revision together.
+Retry returns the new run ID. A cancellation receipt can precede worker cleanup.
+
 ### Outbound Linux workers on a Mac
 
 The optional pull listener shares the controller's SQLite queue, maintenance

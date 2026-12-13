@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+mod ci;
 mod logs;
 mod output;
 use output::{print_job_timings, print_json, print_result};
@@ -47,6 +48,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Inspect or control a CI run through the private CI endpoint.
+    #[command(subcommand)]
+    Ci(ci::Command),
     /// Read persisted output or follow a running job.
     Logs(logs::Options),
     /// Poll the private controller from one dedicated local VM slot.
@@ -333,6 +337,7 @@ async fn run(cli: Cli) -> Result<u8> {
         )
     };
     match cli.command {
+        Action::Ci(command) => ci::run(command).await,
         Action::Logs(options) => return logs::run(&remote()?, options).await,
         Action::Worker { slot } => {
             controller::agent::serve(
