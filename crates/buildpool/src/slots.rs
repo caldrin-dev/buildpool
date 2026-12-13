@@ -10,6 +10,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs::{File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -19,19 +20,32 @@ pub struct Slot {
     _lease: Lease,
 }
 
+// A concurrent fork can retain both file descriptions until exec. Explicitly
+// unlock when the executor and receipt handler have both released ownership.
+pub(crate) struct LocalLocks(File, File);
+
+impl Drop for LocalLocks {
+    fn drop(&mut self) {
+        for file in [&self.0, &self.1] {
+            if let Err(error) = file.unlock() {
+                eprintln!("buildpool: releasing local worker lock failed: {error}");
+            }
+        }
+    }
+}
+
 impl Slot {
-    pub(crate) fn hold_until_receipt(&self) -> Result<(File, File)> {
-        let Lease::Files { _lock, _gate, .. } = &self._lease else {
+    pub(crate) fn hold_until_receipt(&self) -> Result<Arc<LocalLocks>> {
+        let Lease::Files { locks, .. } = &self._lease else {
             anyhow::bail!("local slot state required")
         };
-        Ok((_lock.try_clone()?, _gate.try_clone()?))
+        Ok(locks.clone())
     }
 }
 
 enum Lease {
     Files {
-        _lock: File,
-        _gate: File,
+        locks: Arc<LocalLocks>,
         activity: PathBuf,
     },
     Sqlite {
@@ -244,8 +258,7 @@ impl Slots {
                             worker: worker.clone(),
                             number,
                             _lease: Lease::Files {
-                                _lock: file,
-                                _gate: gate,
+                                locks: Arc::new(LocalLocks(file, gate)),
                                 activity,
                             },
                         }));
@@ -420,7 +433,14 @@ mod tests {
         assert_eq!(second.number, 2);
         assert!(first_pool.try_acquire(&worker).unwrap().is_none());
         assert!(first_pool.exclusive(&worker.name).unwrap().is_none());
+        // bp-0jo.3: fork inherits these descriptions until exec. An unrelated
+        // child must not delay slot reuse after the last intentional holder.
+        let receipt = first.hold_until_receipt().unwrap();
+        let _inherited_slot = receipt.0.try_clone().unwrap();
+        let _inherited_gate = receipt.1.try_clone().unwrap();
         drop(first);
+        assert!(second_pool.try_acquire(&worker).unwrap().is_none());
+        drop(receipt);
         assert_eq!(second_pool.try_acquire(&worker).unwrap().unwrap().number, 1);
         drop(second);
         let gate = first_pool.exclusive(&worker.name).unwrap().unwrap();
