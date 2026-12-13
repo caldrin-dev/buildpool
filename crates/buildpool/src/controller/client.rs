@@ -191,6 +191,15 @@ impl Client {
         self.request(Method::GET, &endpoint, None::<&()>).await
     }
 
+    pub async fn logs(&self, id: i64, after: i64) -> Result<super::LogPage> {
+        self.request(
+            Method::GET,
+            &format!("/v1/jobs/{id}/logs?after={after}"),
+            None::<&()>,
+        )
+        .await
+    }
+
     pub async fn job(&self, id: i64) -> Result<JobView> {
         self.request(Method::GET, &format!("/v1/jobs/{id}"), None::<&()>)
             .await

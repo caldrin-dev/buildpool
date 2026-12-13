@@ -516,6 +516,7 @@ impl Pool {
                                 slot.number,
                                 &mut report.timing,
                                 SourceSettings {
+                                    logs: ticket.log_target(number),
                                     worktree: worktree.as_deref().unwrap_or(&job.source),
                                     internal_paths: &internal_paths,
                                     scoped_caches: &self.config.source_scoped_caches,

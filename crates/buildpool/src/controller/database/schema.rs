@@ -29,6 +29,14 @@ CREATE VIEW IF NOT EXISTS job_metrics AS
            json_extract(spec,'$.job.argv') AS argv,
            json_extract(request,'$.platform') AS platform
     FROM jobs;
+CREATE TABLE IF NOT EXISTS job_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    attempt INTEGER NOT NULL,
+    stream TEXT NOT NULL,
+    content TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS logs_by_job ON job_logs(job_id,id);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     job_id INTEGER NOT NULL REFERENCES jobs(id),

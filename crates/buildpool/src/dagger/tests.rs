@@ -69,3 +69,108 @@ async fn session_http_matches_dagger_wire_format_and_keeps_errors() {
     assert!(redirect.to_string().contains("unexpected redirect"));
     server.abort();
 }
+
+#[tokio::test]
+async fn job_logs_redact_across_chunks_and_recover_exec_failure_after_broken_stream() {
+    use crate::{
+        Network, Networks,
+        controller::{Database, pull::LocalTicket},
+    };
+    use base64::engine::general_purpose::STANDARD;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(
+        &dir.path().join("db"),
+        r#"default_platform="linux/amd64"
+[[workers]]
+name="engine"
+platform="linux/amd64"
+provider="mac"
+slots=1"#,
+    )
+    .unwrap();
+    let id = db
+        .submit_local(
+            "pull:test",
+            &LocalTicket {
+                handle: "test".into(),
+                digest: "digest".into(),
+                platform: "linux/amd64".into(),
+                wait_ms: 60000,
+            },
+        )
+        .unwrap();
+    let signer = Egress::load(crate::egress::tests::fixture(dir.path())).unwrap();
+    let authorization = signer
+        .issue(
+            &Networks {
+                run: Network::Allow {
+                    hosts: vec!["example.com".into()],
+                },
+                build: Network::None {},
+            },
+            "job",
+            1,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let secret = authorization.run.as_ref().unwrap().url().to_owned();
+    let stdout = format!("{secret}\nend\n");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = NonZeroU16::new(listener.local_addr().unwrap().port()).unwrap();
+    let observed = db.clone();
+    let app = Router::new().route("/v1/logs", axum::routing::get(move |headers: HeaderMap| async move {
+        let hex = &headers["traceparent"].to_str().unwrap()[3..35];
+        let trace = STANDARD.encode((0..32).step_by(2).map(|i| u8::from_str_radix(&hex[i..i+2],16).unwrap()).collect::<Vec<_>>());
+        let event = |scope:&str, trace:&str, text:&str| {
+            let batch=json!({"resourceLogs":[{"scopeLogs":[{"scope":{"name":scope},"logRecords":[{
+                "traceId":trace, "attributes":[{"key":"stdio.stream","value":{"intValue":"1"}}],
+                "body":{"stringValue":text}
+            }]}]}]});
+            format!("data: {batch}\n\n")
+        };
+        let (a,b)=secret.split_at(secret.len()/2);
+        let scope="dagger.io/engine.buildkit";
+        event("core",&trace,"duplicate\n")+&event(scope,"other","foreign\n")
+            +&event(scope,&trace,a)+&event(scope,&trace,&format!("{b}\n"))+"data: {\n\n"
+    })).route("/query", post(move || async move {
+        let job = observed.job(id).unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while observed.logs(&job, 0).unwrap().entries.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        Json(json!({"errors":[{"message":"exit","path":["exec","stdout"],
+            "extensions":{"_type":"EXEC_ERROR","exitCode":17,"stdout":stdout,"stderr":"error"}}]}))
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut session = Session {
+        client: SessionClient::new(&ConnectParams {
+            port,
+            session_token: "test".into(),
+        })
+        .unwrap(),
+        process: Command::new("true").spawn().unwrap(),
+        authorization,
+    };
+    session.process.wait().await.unwrap();
+    let result = session
+        .execute_logged("{exec}", "/exec", Some((&db, id, 1)))
+        .await
+        .unwrap();
+    assert_eq!(result.exit_code, 17);
+    let page = db.logs(&db.job(id).unwrap().unwrap(), 0).unwrap();
+    let rows = page
+        .entries
+        .iter()
+        .map(|e| (e.stream.as_str(), e.text.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            ("stdout", "[redacted]\n"),
+            ("stdout", "end\n"),
+            ("stderr", "error")
+        ]
+    );
+    server.abort();
+}

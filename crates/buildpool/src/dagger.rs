@@ -23,6 +23,7 @@ use tokio::{
     process::{Child, Command},
 };
 
+mod logs;
 mod paths;
 mod storage;
 
@@ -48,6 +49,7 @@ pub(crate) struct Session {
 }
 
 pub(crate) struct SourceSettings<'a> {
+    pub(crate) logs: Option<(&'a crate::controller::Database, i64, u16)>,
     pub(crate) worktree: &'a Path,
     pub(crate) internal_paths: &'a [PathBuf],
     pub(crate) scoped_caches: &'a HashSet<String>,
@@ -163,9 +165,22 @@ impl SessionClient {
         key: &str,
         variables: &Value,
     ) -> Result<T> {
-        let response = self
-            .http
-            .post(&self.endpoint)
+        self.query_with_trace(query, key, variables, None).await
+    }
+
+    async fn query_with_trace<T: DeserializeOwned>(
+        &self,
+        query: &str,
+        key: &str,
+        variables: &Value,
+        trace: Option<&str>,
+    ) -> Result<T> {
+        let request = self.http.post(&self.endpoint);
+        let request = match trace {
+            Some(id) => request.header("traceparent", id),
+            None => request,
+        };
+        let response = request
             .header(AUTHORIZATION, self.authorization.clone())
             .json(&json!({"query": query, "variables": variables}))
             .send()
@@ -614,15 +629,11 @@ impl Session {
         pointer.push_str("/withExec");
 
         let execution = Instant::now();
-        let result = self.client.query(&operations, &pointer, &Value::Null).await;
+        let result = self
+            .execute_logged(&operations, &pointer, settings.logs)
+            .await;
         timing.execution_request_ms = Some(milliseconds(execution.elapsed()));
-        let result: ExecResult = match result {
-            Ok(result) => result,
-            Err(error) => error
-                .downcast_ref::<QueryError>()
-                .and_then(|error| error.command_failure(&pointer))
-                .ok_or_else(|| anyhow::anyhow!(self.authorization.redact(format!("{error:#}"))))?,
-        };
+        let result = result?;
         if result.exit_code == 0 {
             let export = Instant::now();
             let outcome = if let Some(output) = &job.output {

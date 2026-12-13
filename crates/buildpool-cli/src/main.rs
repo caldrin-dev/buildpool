@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+mod logs;
 mod output;
 use output::{print_job_timings, print_json, print_result};
 mod pull;
@@ -46,6 +47,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Read persisted output or follow a running job.
+    Logs(logs::Options),
     /// Poll the private controller from one dedicated local VM slot.
     Worker {
         /// One-based physical slot number.
@@ -330,6 +333,7 @@ async fn run(cli: Cli) -> Result<u8> {
         )
     };
     match cli.command {
+        Action::Logs(options) => return logs::run(&remote()?, options).await,
         Action::Worker { slot } => {
             controller::agent::serve(
                 &pull::client(cli.server.as_deref(), "BUILDPOOL_WORKER_TOKEN")?,

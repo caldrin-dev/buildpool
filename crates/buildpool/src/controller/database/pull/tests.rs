@@ -71,6 +71,41 @@ fn enqueue_push(db: &Database) -> i64 {
 }
 
 #[test]
+fn terminal_logs_resume_across_attempts_and_restart_without_other_jobs_or_late_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Database::open(&path, CONFIG).unwrap();
+    let id = enqueue_push(&db);
+    let other = enqueue_push(&db);
+    db.claim().unwrap().unwrap();
+    db.append_logs(id, 1, &vec![("stdout", "one".into()); 64])
+        .unwrap();
+    db.append_logs(other, 1, &[("stderr", "other".into())])
+        .unwrap();
+    db.append_logs(id, 2, &[("stderr", "two".into())]).unwrap();
+    db.finish(id, Err(anyhow::anyhow!("failed")), false)
+        .unwrap();
+    db.append_logs(id, 2, &[("stdout", "late".into())]).unwrap();
+    drop(db);
+    let db = Database::open(&path, CONFIG).unwrap();
+    let job = db.job(id).unwrap().unwrap();
+    let first = db.logs(&job, 0).unwrap();
+    assert!(!first.complete);
+    assert_eq!(first.entries.len(), 64);
+    assert!(
+        first
+            .entries
+            .iter()
+            .all(|row| row.attempt == 1 && row.text == "one")
+    );
+    let last = db.logs(&job, first.entries[63].cursor).unwrap();
+    assert!(last.complete);
+    assert_eq!(last.entries.len(), 1);
+    assert_eq!(last.entries[0].attempt, 2);
+    assert_eq!(last.entries[0].text, "two");
+}
+
+#[test]
 fn push_and_pull_share_one_admission_limit_without_queue_head_blocking() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&dir.path().join("db"), CONFIG).unwrap();

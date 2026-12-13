@@ -44,7 +44,16 @@ buildpool config apply buildpool.toml --expect-version 1
 
 The server reads source and Docker contexts from its own filesystem and writes exports there. Those paths must be under `--workspace-root`. Use `buildpool jobs cancel ID` to cancel queued or active work. Queued jobs survive a restart. Jobs in progress at shutdown or found in progress on restart are marked interrupted, with pending cancellation preserved. Config changes require an empty queue and no active jobs. The database keeps all config versions and each job's version.
 
-The HTTP API supports submission and listing at `/v1/jobs`, inspection and cancellation at `/v1/jobs/{id}`, and the job's `/result`, `/attempts`, `/timings`, and `/events` subroutes. The server-sent event stream can resume from `Last-Event-ID`. It carries job and attempt events. Command stdout and stderr are available when the result is ready.
+The HTTP API supports submission and listing at `/v1/jobs`, inspection and cancellation at `/v1/jobs/{id}`, and the job's `/result`, `/attempts`, `/timings`, `/logs`, and `/events` subroutes. The server-sent event stream can resume from `Last-Event-ID`. It carries job and attempt events.
+
+For controller-managed Linux Dagger commands, `buildpool logs 456 --follow --json`
+prints one JSON record per event with cursor, attempt, stream and text. Save the
+last cursor and resume with `--after 123`. Omit `--json` to route command output
+to stdout and stderr. Use `--failed` for a failed job's last 40 lines or line
+fragments (up to 1,024 characters each). A completed failure exits 1 and cancellation exits 130.
+The controller stores up to 2 MiB or 8,192 records per attempt. If live telemetry
+is unavailable, output can arrive at completion. Use the job result for full
+output. Pull workers and macOS VMs do not stream command output.
 
 ### Outbound Linux workers on a Mac
 
