@@ -34,6 +34,8 @@ pub(crate) struct Ticket {
 }
 
 enum Storage {
+    // The remote controller owns admission and history for an outbound lease.
+    Reserved,
     Files {
         root: std::path::PathBuf,
         dir: TempDir,
@@ -46,6 +48,15 @@ enum Storage {
 }
 
 impl Ticket {
+    pub(crate) fn reserved(id: i64, request: Request) -> Self {
+        Self {
+            id: id.to_string(),
+            request,
+            paused_queue_ms: 0,
+            storage: Storage::Reserved,
+        }
+    }
+
     pub fn new(root: &Path, request: Request) -> Result<Self> {
         let queue = root.join("queue");
         fs::create_dir_all(&queue)?;
@@ -88,6 +99,7 @@ impl Ticket {
 
     pub fn waiting(&self) -> Result<()> {
         match &self.storage {
+            Storage::Reserved => Ok(()),
             Storage::Files { dir, .. } => {
                 let mut new = NamedTempFile::new_in(dir.path())?;
                 serde_json::to_writer(new.as_file_mut(), &self.request)?;
@@ -100,6 +112,7 @@ impl Ticket {
 
     pub fn leased(&self, worker: &str, slot: u16) -> Result<()> {
         match &self.storage {
+            Storage::Reserved => Ok(()),
             Storage::Files { dir, .. } => Ok(fs::remove_file(dir.path().join("waiting.json"))?),
             Storage::Sqlite { database, id } => database.running(*id, worker, slot),
         }
@@ -107,6 +120,7 @@ impl Ticket {
 
     pub fn record(&self, attempt: &Attempt) -> Result<()> {
         match &self.storage {
+            Storage::Reserved => Ok(()),
             Storage::Files { root, .. } => history::append(root, attempt),
             Storage::Sqlite { database, id } => database.record(*id, attempt),
         }

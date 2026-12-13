@@ -252,7 +252,7 @@ impl Pool {
         )
     }
 
-    async fn connect(
+    pub(super) async fn connect(
         &self,
         mut slot: Slot,
         target: Option<Target>,

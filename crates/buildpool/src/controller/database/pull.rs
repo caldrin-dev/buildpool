@@ -1,0 +1,472 @@
+//! A local ticket has no remote execution authority. Only its originating
+//! worker can claim it. Local work is never implicitly retryable.
+use super::{
+    Database, JOB_FIELDS, LocalConflict, admission_available, event, finish_in, job_row,
+    maintenance, now_ms, record_in, submission, timestamp_ms,
+};
+use crate::{
+    Attempt, JobResult, Outcome, Provider, Timing,
+    controller::{
+        JobView, StorageResult,
+        pull::{Completion, LEASE_MS, Lease, LocalTicket, Poll},
+    },
+};
+use anyhow::{Result, anyhow, ensure};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::json;
+use std::time::Duration;
+
+#[cfg(test)]
+mod tests;
+
+// Keep the lease identity after release. A fresh, authenticated poll with a
+// new session attests that the agent has cleaned and locked the physical slot.
+// No old session can be awarded a second job, even after controller restart.
+pub(super) const SCHEMA: &str = r"
+CREATE TABLE IF NOT EXISTS pull_jobs (
+    job_id INTEGER PRIMARY KEY REFERENCES jobs(id),
+    worker TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    session TEXT,
+    nonce TEXT,
+    token TEXT,
+    expires_ms INTEGER,
+    receipt BLOB,
+    UNIQUE(worker,handle),
+    UNIQUE(worker,session)
+);
+CREATE INDEX IF NOT EXISTS pull_expiry ON pull_jobs(expires_ms) WHERE expires_ms IS NOT NULL;
+";
+
+fn by_handle(
+    conn: &Connection,
+    worker: &str,
+    ticket: &LocalTicket,
+) -> Result<Option<(i64, String)>> {
+    Ok(conn
+        .query_row(
+            "SELECT id,request FROM pull_jobs p JOIN jobs ON id=p.job_id
+             WHERE p.worker=?1 AND p.handle=?2",
+            params![worker, ticket.handle],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+impl Database {
+    pub(crate) fn submit_local(&self, worker: &str, ticket: &LocalTicket) -> Result<i64> {
+        self.transaction(|tx| {
+            let request = serde_json::to_string(ticket)?;
+            if let Some((id, original)) = by_handle(tx, worker, ticket)? {
+                ensure!(original == request, LocalConflict);
+                return Ok(id);
+            }
+            // Older schedulers attempt to deserialize every queued row as a push job.
+            tx.pragma_update(None, "user_version", 3)?;
+            let spec = json!({"options":{"wait_for_slot":Duration::from_millis(ticket.wait_ms)}});
+            tx.execute(
+                "INSERT INTO jobs(status,config_version,submitted_ms,spec,request)
+                 SELECT 'queued',version,?1,?2,?3 FROM config WHERE id=1",
+                params![timestamp_ms(now_ms()), spec.to_string(), request],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO pull_jobs(job_id,worker,handle) VALUES(?1,?2,?3)",
+                params![id, worker, ticket.handle],
+            )?;
+            event(tx, id, "queued", &json!({}))?;
+            Ok(id)
+        })
+    }
+
+    pub(crate) fn local_job(
+        &self,
+        worker: &str,
+        ticket: &LocalTicket,
+        cancel: bool,
+    ) -> Result<Option<JobView>> {
+        let view = self.transaction(|tx| {
+            let Some((id, original)) = by_handle(tx, worker, ticket)? else {
+                return Ok(None);
+            };
+            if original != serde_json::to_string(ticket)? {
+                return Ok(None);
+            }
+            if cancel {
+                return submission::cancel_in(tx, id);
+            }
+            Ok(Some(tx.query_row(
+                &format!("SELECT {JOB_FIELDS} FROM jobs WHERE id=?1"),
+                [id],
+                job_row,
+            )?))
+        })?;
+        if cancel && view.is_some() {
+            self.notify().notify_waiters();
+        }
+        Ok(view)
+    }
+
+    // The lock and SQLite write transaction may both block. Evaluate the
+    // deadline only once we hold both, so contention cannot revive a lease.
+    fn timed_transaction<T>(
+        &self,
+        clock: impl FnOnce() -> u64,
+        operation: impl FnOnce(&Transaction<'_>, u64) -> Result<T>,
+    ) -> Result<T> {
+        self.transaction(|tx| operation(tx, clock()))
+    }
+
+    pub(crate) fn claim_pull(
+        &self,
+        worker: &str,
+        poll: &Poll,
+        limit: usize,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Option<Lease>> {
+        let (lease, changed) = self.timed_transaction(clock, |tx, now| {
+            let seen: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pull_jobs WHERE worker=?1 AND session=?2)",
+                params![worker, poll.session],
+                |row| row.get(0),
+            )?;
+            if seen {
+                return Ok((replay(tx, worker, poll, now)?, false));
+            }
+            if !admission_available(tx, limit)? || blocked(tx, worker, poll.slot)? {
+                return Ok((None, false));
+            }
+            let Some((id, ticket)) = oldest(tx, worker, &poll.platform, now)? else {
+                return Ok((None, false));
+            };
+            let token = tx.query_row(
+                "UPDATE pull_jobs SET session=?1,nonce=?2,expires_ms=?3,token=lower(hex(randomblob(32)))
+                 WHERE job_id=?4 RETURNING token",
+                params![poll.session, poll.nonce, expiry(now), id],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO leases(worker,slot,job_id) VALUES(?1,?2,?3)",
+                params![worker, poll.slot, id],
+            )?;
+            tx.execute(
+                "UPDATE jobs SET status='running',worker=?1,slot=?2,started_ms=?3 WHERE id=?4",
+                params![worker, poll.slot, timestamp_ms(now), id],
+            )?;
+            event(tx, id, "scheduling", &json!({}))?;
+            event(tx, id, "running", &json!({"worker":worker,"slot":poll.slot}))?;
+            Ok((Some(Lease {
+                job_id: id,
+                token,
+                session: poll.session.clone(),
+                slot: poll.slot,
+                ticket,
+            }), true))
+        })?;
+        if changed {
+            self.notify().notify_waiters();
+        }
+        Ok(lease)
+    }
+
+    pub(crate) fn renew_pull(
+        &self,
+        worker: &str,
+        lease: &Lease,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<bool> {
+        self.timed_transaction(clock, |tx, now| {
+            if !matches!(lookup(tx, worker, lease, now)?, State::Active) {
+                return Ok(false);
+            }
+            renew(tx, lease.job_id, now)?;
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn complete_pull(
+        &self,
+        worker: &str,
+        completion: &Completion,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<bool> {
+        let (accepted, changed) = self.timed_transaction(clock, |tx, now| {
+            let lease = &completion.lease;
+            let receipt = serde_json::to_vec(completion)?;
+            let outcome = match lookup(tx, worker, lease, now)? {
+                State::Unknown => return Ok((false, false)),
+                State::Complete(original) => return Ok((original == receipt, false)),
+                State::Cancelling => Outcome::Cancelled,
+                State::Active => match completion.exit_code {
+                    Some(0) => Outcome::Passed,
+                    Some(_) => Outcome::ExitNonzero,
+                    None => Outcome::InfrastructureError,
+                },
+            };
+            let id = lease.job_id;
+            let accepted = outcome != Outcome::Cancelled;
+            let timing = record(tx, id, now, outcome, completion.timing.clone())?;
+            release(tx, id, accepted.then_some(receipt))?;
+            let result = completion.exit_code.map(|exit_code| StorageResult {
+                command: JobResult {
+                    worker: worker.to_owned(),
+                    slot: lease.slot,
+                    exit_code,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    attempts: 1,
+                    wall_ms: timing.total_ms,
+                    timing,
+                },
+                storage_output_key: None,
+            });
+            finish_in(
+                tx,
+                id,
+                result.ok_or_else(|| anyhow!("local execution failed")),
+                false,
+                now,
+            )?;
+            Ok((accepted, true))
+        })?;
+        if changed {
+            self.notify().notify_waiters();
+        }
+        Ok(accepted)
+    }
+
+    pub(crate) fn expire_pull(&self, clock: impl FnOnce() -> u64) -> Result<()> {
+        let changed = self.timed_transaction(clock, |tx, now| {
+            let interrupted = interrupt(tx, now, false)?;
+            if maintenance::admission_paused(tx)? {
+                return Ok(interrupted);
+            }
+            // SQLite can otherwise evaluate JSON expressions on unrelated
+            // push rows before checking the join, including invalid old rows.
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id FROM jobs JOIN pull_jobs p ON p.job_id=jobs.id
+                 WHERE status='queued' AND CASE WHEN json_valid(request) THEN
+                    ?1-submitted_ms-({}) >= json_extract(request,'$.wait_ms') END",
+                maintenance::QUEUE_CREDIT
+            ))?;
+            let expired = stmt
+                .query_map([timestamp_ms(now)], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for &id in &expired {
+                record(tx, id, now, Outcome::QueueDeadline, Timing::default())?;
+                finish_in(
+                    tx,
+                    id,
+                    Err(anyhow!("job exceeded its queue deadline")),
+                    false,
+                    now,
+                )?;
+            }
+            Ok(interrupted || !expired.is_empty())
+        })?;
+        if changed {
+            self.notify().notify_waiters();
+        }
+        Ok(())
+    }
+}
+
+fn blocked(conn: &Connection, worker: &str, slot: u16) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM gates WHERE name=?1)
+         OR EXISTS(SELECT 1 FROM workers WHERE name=?1 AND (draining OR retiring))
+         OR EXISTS(SELECT 1 FROM worker_maintenance WHERE worker=?1 AND paused_ms IS NOT NULL)
+         OR EXISTS(SELECT 1 FROM leases WHERE worker=?1 AND slot=?2)",
+        params![worker, slot],
+        |row| row.get(0),
+    )?)
+}
+
+fn oldest(
+    conn: &Connection,
+    worker: &str,
+    platform: &str,
+    now: u64,
+) -> Result<Option<(i64, LocalTicket)>> {
+    let row = conn
+        .query_row(
+            &format!(
+                "SELECT id,request FROM jobs JOIN pull_jobs p ON p.job_id=jobs.id
+                 WHERE status='queued' AND CASE WHEN p.worker=?2 AND json_valid(request) THEN
+                    json_extract(request,'$.platform')=?3
+                    AND ?1-submitted_ms-({}) < json_extract(request,'$.wait_ms') END
+                 ORDER BY id LIMIT 1",
+                maintenance::QUEUE_CREDIT
+            ),
+            params![timestamp_ms(now), worker, platform],
+            |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    row.map(|(id, request)| Ok((id, serde_json::from_str(&request)?)))
+        .transpose()
+}
+
+fn expiry(now: u64) -> i64 {
+    timestamp_ms(now.saturating_add(LEASE_MS))
+}
+
+fn renew(tx: &Transaction<'_>, id: i64, now: u64) -> Result<()> {
+    tx.execute(
+        "UPDATE pull_jobs SET expires_ms=max(expires_ms,?1) WHERE job_id=?2",
+        params![expiry(now), id],
+    )?;
+    Ok(())
+}
+
+fn replay(tx: &Transaction<'_>, worker: &str, poll: &Poll, now: u64) -> Result<Option<Lease>> {
+    let row = tx
+        .query_row(
+            "SELECT id,token,request FROM pull_jobs p JOIN jobs ON id=p.job_id
+         JOIN leases l ON l.job_id=id AND l.worker=p.worker AND l.slot=jobs.slot
+         WHERE p.worker=?1 AND p.session=?2 AND p.nonce=?3 AND jobs.slot=?4 AND p.expires_ms>?5
+         AND status='running' AND json_extract(request,'$.platform')=?6",
+            params![
+                worker,
+                poll.session,
+                poll.nonce,
+                poll.slot,
+                timestamp_ms(now),
+                poll.platform
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)),
+        )
+        .optional()?;
+    let Some((job_id, token, request)) = row else {
+        return Ok(None);
+    };
+    renew(tx, job_id, now)?;
+    Ok(Some(Lease {
+        job_id,
+        token,
+        ticket: serde_json::from_str(&request)?,
+        session: poll.session.clone(),
+        slot: poll.slot,
+    }))
+}
+
+enum State {
+    Unknown,
+    Active,
+    Cancelling,
+    Complete(Vec<u8>),
+}
+
+fn lookup(conn: &Connection, worker: &str, lease: &Lease, now: u64) -> Result<State> {
+    Ok(conn.query_row(
+        "SELECT status,p.receipt,p.expires_ms>?1 AND EXISTS(
+            SELECT 1 FROM leases l WHERE l.worker=p.worker AND l.slot=jobs.slot AND l.job_id=id
+         ) FROM pull_jobs p JOIN jobs ON id=p.job_id
+         WHERE p.worker=?2 AND p.job_id=?3 AND p.session=?4 AND jobs.slot=?5 AND p.token=?6 AND request=?7",
+        params![
+            timestamp_ms(now), worker, lease.job_id, lease.session, lease.slot,
+            lease.token, serde_json::to_string(&lease.ticket)?,
+        ],
+        |row| {
+            if let Some(receipt) = row.get(1)? {
+                return Ok(State::Complete(receipt));
+            }
+            if row.get::<_,Option<bool>>(2)? != Some(true) {
+                return Ok(State::Unknown);
+            }
+            Ok(match row.get::<_,String>(0)?.as_str() {
+                "running" => State::Active,
+                "cancelling" => State::Cancelling,
+                _ => State::Unknown,
+            })
+        },
+    ).optional()?.unwrap_or(State::Unknown))
+}
+
+fn release(tx: &Transaction<'_>, id: i64, receipt: Option<Vec<u8>>) -> Result<()> {
+    tx.execute("DELETE FROM leases WHERE job_id=?1", [id])?;
+    tx.execute(
+        "UPDATE pull_jobs SET expires_ms=NULL, receipt=?1 WHERE job_id=?2",
+        params![receipt, id],
+    )?;
+    Ok(())
+}
+
+fn record(
+    tx: &Transaction<'_>,
+    id: i64,
+    now: u64,
+    outcome: Outcome,
+    mut timing: Timing,
+) -> Result<Timing> {
+    let (submitted, started, worker, platform) = tx.query_row(
+        "SELECT submitted_ms,started_ms,worker,json_extract(request,'$.platform') FROM jobs WHERE id=?1",
+        [id],
+        |row| Ok((row.get::<_,i64>(0)?, row.get::<_, Option<i64>>(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let submitted_ms = u64::try_from(submitted)?;
+    let started_ms = started.map(u64::try_from).transpose()?;
+    timing.queue_ms = started_ms
+        .unwrap_or(now)
+        .saturating_sub(submitted_ms)
+        .saturating_add(timing.queue_ms);
+    timing.total_ms = now.saturating_sub(submitted_ms);
+    let attempt = Attempt {
+        job: id.to_string(),
+        attempt: 1,
+        submitted_ms,
+        finished_ms: now,
+        platform,
+        worker,
+        provider: started.map(|_| Provider::Mac),
+        market: None,
+        outcome,
+        timing,
+    };
+    record_in(tx, id, &attempt)?;
+    Ok(attempt.timing)
+}
+
+pub(super) fn restart(tx: &Transaction<'_>, now: u64) -> Result<()> {
+    interrupt(tx, now, true)?;
+    Ok(())
+}
+
+fn interrupt(tx: &Transaction<'_>, now: u64, restarting: bool) -> Result<bool> {
+    let mut stmt = tx.prepare(
+        "SELECT id,status FROM pull_jobs p JOIN jobs ON id=p.job_id WHERE expires_ms<=?1",
+    )?;
+    let cutoff = if restarting {
+        i64::MAX
+    } else {
+        timestamp_ms(now)
+    };
+    let active = stmt
+        .query_map([cutoff], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, status) in &active {
+        let outcome = if status == "cancelling" {
+            Outcome::Cancelled
+        } else {
+            Outcome::Interrupted
+        };
+        record(tx, *id, now, outcome, Timing::default())?;
+        release(tx, *id, None)?;
+        let reason = if restarting {
+            "controller restarted"
+        } else {
+            "worker lease expired"
+        };
+        if outcome == Outcome::Cancelled {
+            finish_in(tx, *id, Err(anyhow!(reason)), false, now)?;
+        } else {
+            tx.execute(
+                "UPDATE jobs SET status='interrupted',finished_ms=?1,error=?2 WHERE id=?3",
+                params![timestamp_ms(now), reason, id],
+            )?;
+            event(tx, *id, "interrupted", &json!({"reason":reason}))?;
+        }
+    }
+    Ok(!active.is_empty())
+}

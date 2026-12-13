@@ -48,6 +48,7 @@ pub(crate) struct Session {
 }
 
 pub(crate) struct SourceSettings<'a> {
+    pub(crate) worktree: &'a Path,
     pub(crate) internal_paths: &'a [PathBuf],
     pub(crate) scoped_caches: &'a HashSet<String>,
     pub(crate) files: Option<&'a SourceFiles>,
@@ -231,6 +232,8 @@ impl Session {
             .arg("--label")
             .arg(format!("buildpool.attempt:{attempt}"));
         for name in [
+            "BUILDPOOL_WORKER_TOKEN",
+            "BUILDPOOL_SUBMIT_TOKEN",
             "DAGGER_ENGINE",
             "_EXPERIMENTAL_DAGGER_RUNNER_HOST",
             "DAGGER_SESSION_PORT",
@@ -559,7 +562,7 @@ impl Session {
         for (name, path) in &job.caches {
             let storage_identity = settings.transfer.map(TransferAccess::cache_identity);
             let source_identity =
-                storage_identity.map_or_else(|| json!(job.source), |key| json!(["s3", key]));
+                storage_identity.map_or_else(|| json!(settings.worktree), |key| json!(["s3", key]));
             let (prefix, identity) = if settings.scoped_caches.contains(name) {
                 // Dagger can reuse old mtimes for a restored tree. Keep build
                 // state for other source contents out of this cache volume.

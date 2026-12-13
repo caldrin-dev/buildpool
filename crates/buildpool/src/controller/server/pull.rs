@@ -1,0 +1,293 @@
+use super::{ApiError, ApiResult, App, authentication_required, not_found, unavailable};
+use crate::{
+    config::valid_name,
+    controller::pull::{Completion, Lease, LocalTicket, Poll, identifier},
+    queue::now_ms,
+};
+use anyhow::{Result, ensure};
+use axum::{
+    Extension, Json, Router,
+    extract::{DefaultBodyLimit, Request, State},
+    http::{StatusCode, header::AUTHORIZATION},
+    middleware::{self, Next},
+    response::Response,
+    routing::post,
+};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{collections::HashSet, net::SocketAddr, num::NonZeroU16, sync::Arc};
+use subtle::ConstantTimeEq;
+use tokio::net::TcpListener;
+
+/// Only expose this listener to the tailnet. The administrative router stays separate.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullListener {
+    listen: SocketAddr,
+    workers: Vec<Identity>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Identity {
+    name: String,
+    platform: String,
+    slots: NonZeroU16,
+    worker_sha256: String,
+    submit_sha256: String,
+}
+
+pub(super) struct Bound {
+    socket: TcpListener,
+    workers: Vec<Arc<Identity>>,
+}
+
+impl Bound {
+    pub(super) fn names(&self) -> Vec<String> {
+        self.workers.iter().map(|id| id.name.clone()).collect()
+    }
+}
+
+fn digest(value: &str) -> String {
+    format!("{:x}", Sha256::digest(value.as_bytes()))
+}
+
+impl PullListener {
+    pub(super) async fn bind(
+        self,
+        admin: &str,
+        maintenance: Option<&str>,
+        observer: Option<&str>,
+    ) -> Result<Bound> {
+        ensure!(
+            self.listen.ip().is_loopback(),
+            "pull listener requires loopback"
+        );
+        ensure!(!self.workers.is_empty(), "empty pull policy");
+        let mut names = HashSet::new();
+        let mut hashes: HashSet<_> = [Some(admin), maintenance, observer]
+            .into_iter()
+            .flatten()
+            .map(digest)
+            .collect();
+        let mut workers = Vec::new();
+        for mut worker in self.workers {
+            ensure!(
+                valid_name(&worker.name) && names.insert(worker.name.clone()),
+                "invalid or duplicate pull worker"
+            );
+            ensure!(
+                matches!(worker.platform.as_str(), "linux/arm64" | "linux/amd64"),
+                "unsupported pull platform"
+            );
+            for hash in [&worker.worker_sha256, &worker.submit_sha256] {
+                ensure!(
+                    identifier(hash) && hashes.insert(hash.clone()),
+                    "invalid or reused pull credential"
+                );
+            }
+            // ':' cannot occur in a configured push worker name.
+            worker.name = format!("pull:{}", worker.name);
+            workers.push(Arc::new(worker));
+        }
+        Ok(Bound {
+            socket: TcpListener::bind(self.listen).await?,
+            workers,
+        })
+    }
+}
+
+pub(super) async fn serve(app: App, listener: Option<Bound>) -> Result<()> {
+    let Some(Bound { socket, workers }) = listener else {
+        return Ok(());
+    };
+    let result = axum::serve(socket, routes(app.clone(), workers))
+        .with_graceful_shutdown(app.shutdown.clone().cancelled_owned())
+        .await;
+    app.shutdown.cancel();
+    Ok(result?)
+}
+
+#[derive(Clone)]
+struct Access {
+    workers: Arc<[Arc<Identity>]>,
+    worker_route: bool,
+}
+
+async fn authorize(State(access): State<Access>, mut request: Request, next: Next) -> Response {
+    let mut values = request.headers().get_all(AUTHORIZATION).iter();
+    let Some(token) = values
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return authentication_required();
+    };
+    if values.next().is_some() || !identifier(token) {
+        return authentication_required();
+    }
+    let hash = digest(token);
+    let mut identity = None;
+    for worker in access.workers.iter() {
+        let expected = if access.worker_route {
+            &worker.worker_sha256
+        } else {
+            &worker.submit_sha256
+        };
+        if bool::from(hash.as_bytes().ct_eq(expected.as_bytes())) {
+            identity = Some(worker.clone());
+        }
+    }
+    let Some(identity) = identity else {
+        return authentication_required();
+    };
+    request.extensions_mut().insert(identity);
+    next.run(request).await
+}
+
+fn routes(app: App, workers: Vec<Arc<Identity>>) -> Router {
+    let access = Access {
+        workers: workers.into(),
+        worker_route: true,
+    };
+    let workers = Router::new()
+        .route("/v1/worker/poll", post(poll))
+        .route("/v1/worker/renew", post(renew))
+        .route("/v1/worker/complete", post(complete))
+        .route_layer(middleware::from_fn_with_state(access.clone(), authorize));
+    Router::new()
+        .route("/v1/local/submit", post(submit))
+        .route("/v1/local/status", post(status))
+        .route("/v1/local/cancel", post(cancel))
+        .route_layer(middleware::from_fn_with_state(
+            Access {
+                worker_route: false,
+                ..access
+            },
+            authorize,
+        ))
+        .merge(workers)
+        .layer(DefaultBodyLimit::max(16384))
+        .with_state(app)
+}
+
+fn check(valid: bool) -> ApiResult<()> {
+    valid
+        .then_some(())
+        .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "invalid pull request".into()))
+}
+
+impl Identity {
+    fn ticket(&self, value: &LocalTicket) -> ApiResult<()> {
+        check(
+            identifier(&value.handle)
+                && identifier(&value.digest)
+                && self.platform == value.platform
+                && (1..=86_400_000).contains(&value.wait_ms),
+        )
+    }
+
+    fn slot(&self, session: &str, slot: u16) -> ApiResult<()> {
+        check(identifier(session) && (1..=self.slots.get()).contains(&slot))
+    }
+
+    fn lease(&self, lease: &Lease) -> ApiResult<()> {
+        self.ticket(&lease.ticket)?;
+        self.slot(&lease.session, lease.slot)?;
+        check(lease.job_id > 0 && identifier(&lease.token))
+    }
+}
+
+type Principal = Extension<Arc<Identity>>;
+
+async fn submit(
+    State(app): State<App>,
+    Extension(id): Principal,
+    Json(ticket): Json<LocalTicket>,
+) -> ApiResult<Json<i64>> {
+    id.ticket(&ticket)?;
+    match app.database.submit_local(&id.name, &ticket) {
+        Ok(job) => Ok(Json(job)),
+        Err(error) if error.is::<crate::controller::database::LocalConflict>() => Err(ApiError(
+            StatusCode::CONFLICT,
+            "ticket already in use".into(),
+        )),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn status(
+    State(app): State<App>,
+    Extension(id): Principal,
+    Json(ticket): Json<LocalTicket>,
+) -> ApiResult<Json<String>> {
+    id.ticket(&ticket)?;
+    Ok(Json(
+        app.database
+            .local_job(&id.name, &ticket, false)?
+            .ok_or_else(not_found)?
+            .status,
+    ))
+}
+
+async fn cancel(
+    State(app): State<App>,
+    Extension(id): Principal,
+    Json(ticket): Json<LocalTicket>,
+) -> ApiResult<Json<bool>> {
+    id.ticket(&ticket)?;
+    let job = app
+        .database
+        .local_job(&id.name, &ticket, true)?
+        .ok_or_else(not_found)?;
+    Ok(Json(matches!(
+        job.status.as_str(),
+        "cancelling" | "cancelled"
+    )))
+}
+
+async fn poll(
+    State(app): State<App>,
+    Extension(id): Principal,
+    Json(poll): Json<Poll>,
+) -> ApiResult<Json<Option<Lease>>> {
+    id.slot(&poll.session, poll.slot)?;
+    check(identifier(&poll.nonce) && id.platform == poll.platform)?;
+    let limit = app.max_in_flight.lock().map_err(|_| unavailable())?;
+    if app.shutdown.is_cancelled() {
+        return Ok(Json(None));
+    }
+    Ok(Json(app.database.claim_pull(
+        &id.name,
+        &poll,
+        limit.get(),
+        now_ms,
+    )?))
+}
+
+async fn renew(
+    State(app): State<App>,
+    Extension(id): Principal,
+    Json(lease): Json<Lease>,
+) -> ApiResult<Json<bool>> {
+    id.lease(&lease)?;
+    Ok(Json(
+        !app.shutdown.is_cancelled() && app.database.renew_pull(&id.name, &lease, now_ms)?,
+    ))
+}
+
+async fn complete(
+    State(app): State<App>,
+    Extension(id): Principal,
+    Json(completion): Json<Completion>,
+) -> ApiResult<Json<bool>> {
+    id.lease(&completion.lease)?;
+    Ok(Json(app.database.complete_pull(
+        &id.name,
+        &completion,
+        now_ms,
+    )?))
+}
+
+#[cfg(test)]
+mod tests;

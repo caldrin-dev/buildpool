@@ -1,0 +1,395 @@
+use super::*;
+use crate::{
+    ContainerSource, Job, Network, Networks, controller::StoredSubmission,
+    controller::database::tests::CONFIG, queue::Request,
+};
+use std::num::NonZeroU32;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+const WORKER: &str = "pull:studio";
+const PLATFORM: &str = "linux/arm64";
+
+fn ticket(handle: &str) -> LocalTicket {
+    LocalTicket {
+        handle: handle.into(),
+        digest: "digest".into(),
+        platform: PLATFORM.into(),
+        wait_ms: 600_000,
+    }
+}
+
+fn poll(session: &str) -> Poll {
+    Poll {
+        session: session.into(),
+        nonce: "nonce".into(),
+        platform: PLATFORM.into(),
+        slot: 1,
+    }
+}
+
+fn completion(lease: Lease) -> Completion {
+    Completion {
+        lease,
+        exit_code: Some(0),
+        timing: Timing::default(),
+    }
+}
+
+fn enqueue_push(db: &Database) -> i64 {
+    let job = Job {
+        source: ".".into(),
+        container: ContainerSource::Image("alpine".into()),
+        argv: vec!["true".into()],
+        env: Default::default(),
+        exclude: vec![],
+        caches: Default::default(),
+        output: None,
+        fresh: true,
+        network: Networks {
+            run: Network::None {},
+            build: Network::None {},
+        },
+    };
+    db.enqueue(
+        &StoredSubmission {
+            job,
+            options: Default::default(),
+            storage: None,
+        },
+        &Request {
+            platform: "linux/amd64".into(),
+            provider: None,
+            spot: false,
+            submitted_ms: now_ms(),
+        },
+    )
+    .unwrap()
+    .id
+}
+
+#[test]
+fn push_and_pull_share_one_admission_limit_without_queue_head_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("db"), CONFIG).unwrap();
+    let offline = db.submit_local("pull:offline", &ticket("a")).unwrap();
+    let local = db.submit_local(WORKER, &ticket("b")).unwrap();
+    let push = enqueue_push(&db);
+    assert_eq!(db.pending().unwrap().len(), 1);
+    assert_eq!(db.claim_limited(1).unwrap().unwrap().id, push);
+    let now = now_ms;
+    assert!(db.claim_pull(WORKER, &poll("a"), 1, now).unwrap().is_none());
+    let wrong = Poll {
+        platform: "linux/amd64".into(),
+        ..poll("a")
+    };
+    assert!(db.claim_pull(WORKER, &wrong, 2, now).unwrap().is_none());
+    let lease = db.claim_pull(WORKER, &poll("a"), 2, now).unwrap().unwrap();
+    assert_eq!(lease.job_id, local);
+    let next = enqueue_push(&db);
+    assert!(db.claim_limited(2).unwrap().is_none());
+    assert!(db.complete_pull(WORKER, &completion(lease), now).unwrap());
+    assert_eq!(db.claim_limited(2).unwrap().unwrap().id, next);
+    assert_eq!(db.job(offline).unwrap().unwrap().status, "queued");
+}
+
+#[test]
+fn unreadable_push_rows_do_not_break_pull_claim_or_expiry() {
+    // bp-0jo.1: SQLite may evaluate predicates before joining pull_jobs.
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("db"), CONFIG).unwrap();
+    let push = enqueue_push(&db);
+    db.transaction(|tx| {
+        tx.execute("UPDATE jobs SET request='{' WHERE id=?1", [push])?;
+        Ok(())
+    })
+    .unwrap();
+    let id = db.submit_local(WORKER, &ticket("local")).unwrap();
+    db.expire_pull(now_ms).unwrap();
+    let lease = db
+        .claim_pull(WORKER, &poll("a"), 1, now_ms)
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.job_id, id);
+    assert_eq!(db.job(push).unwrap().unwrap().status, "queued");
+}
+
+#[test]
+fn exact_ticket_poll_and_receipt_replay_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Database::open(&path, CONFIG).unwrap();
+    let original = ticket("one");
+    let id = db.submit_local(WORKER, &original).unwrap();
+    let altered = LocalTicket {
+        digest: "other".into(),
+        ..original.clone()
+    };
+    assert!(
+        db.submit_local(WORKER, &altered)
+            .unwrap_err()
+            .is::<LocalConflict>()
+    );
+    assert!(db.local_job(WORKER, &altered, true).unwrap().is_none());
+    assert!(
+        db.local_job("pull:other", &original, true)
+            .unwrap()
+            .is_none()
+    );
+    db.submit_local(WORKER, &ticket("two")).unwrap();
+    let instant = now_ms();
+    let now = || instant;
+    let claim = |request: &Poll| db.claim_pull(WORKER, request, 2, now).unwrap();
+    let lease = claim(&poll("one")).unwrap();
+    assert_eq!(lease.job_id, id);
+    assert_eq!(claim(&poll("one")).unwrap(), lease);
+    assert!(claim(&poll("two")).is_none());
+    assert!(
+        claim(&Poll {
+            nonce: "other".into(),
+            ..poll("one")
+        })
+        .is_none()
+    );
+    assert!(
+        claim(&Poll {
+            slot: 2,
+            ..poll("one")
+        })
+        .is_none()
+    );
+    for invalid in [
+        Lease {
+            token: "forged".into(),
+            ..lease.clone()
+        },
+        Lease {
+            ticket: altered,
+            ..lease.clone()
+        },
+        Lease {
+            slot: 2,
+            ..lease.clone()
+        },
+        Lease {
+            session: "two".into(),
+            ..lease.clone()
+        },
+        Lease {
+            job_id: 0,
+            ..lease.clone()
+        },
+    ] {
+        assert!(!db.renew_pull(WORKER, &invalid, now).unwrap());
+        assert!(!db.complete_pull(WORKER, &completion(invalid), now).unwrap());
+    }
+    let mut result = completion(lease);
+    assert!(!db.complete_pull("pull:other", &result, now).unwrap());
+    assert!(db.complete_pull(WORKER, &result, now).unwrap());
+    assert!(claim(&poll("one")).is_none());
+    drop(db);
+    let db = Database::open(&path, CONFIG).unwrap();
+    assert_eq!(db.submit_local(WORKER, &original).unwrap(), id);
+    let after_restart = || instant + 50_000;
+    assert!(db.complete_pull(WORKER, &result, after_restart).unwrap());
+    result.exit_code = Some(1);
+    assert!(!db.complete_pull(WORKER, &result, after_restart).unwrap());
+    assert_eq!(db.job(id).unwrap().unwrap().status, "succeeded");
+    assert_eq!(db.attempts(id).unwrap().len(), 1);
+    assert_eq!(db.result(id).unwrap().unwrap().command.exit_code, 0);
+}
+
+#[test]
+fn time_waiting_for_the_sqlite_writer_counts_against_a_pull_lease() {
+    // bp-0jo.1: requests arrive while active, but acquire the write lock at expiry.
+    enum RequestKind {
+        Replay,
+        Renew,
+        Complete,
+        Sweep,
+    }
+    for kind in [
+        RequestKind::Replay,
+        RequestKind::Renew,
+        RequestKind::Complete,
+        RequestKind::Sweep,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Database::open(&path, CONFIG).unwrap();
+        let id = db.submit_local(WORKER, &ticket("one")).unwrap();
+        let start = now_ms();
+        let lease = db
+            .claim_pull(WORKER, &poll("a"), 1, || start)
+            .unwrap()
+            .unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let time = Arc::new(AtomicU64::new(start + 29_999));
+        let blocked = time.clone();
+        db.0.connection
+            .lock()
+            .unwrap()
+            .busy_handler(Some(move |count| {
+                blocked.store(start + 30_000, Ordering::SeqCst);
+                count == 0 && writer.execute_batch("ROLLBACK").is_ok()
+            }))
+            .unwrap();
+        let clock = || time.load(Ordering::SeqCst);
+        match kind {
+            RequestKind::Replay => assert!(
+                db.claim_pull(WORKER, &poll("a"), 1, clock)
+                    .unwrap()
+                    .is_none()
+            ),
+            RequestKind::Renew => assert!(!db.renew_pull(WORKER, &lease, clock).unwrap()),
+            RequestKind::Complete => {
+                assert!(!db.complete_pull(WORKER, &completion(lease), clock).unwrap())
+            }
+            RequestKind::Sweep => {
+                db.expire_pull(clock).unwrap();
+                assert_eq!(db.job(id).unwrap().unwrap().status, "interrupted");
+            }
+        }
+    }
+}
+
+#[test]
+fn expiry_fences_late_results_and_releases_capacity_only_after_renewed_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("db"), CONFIG).unwrap();
+    let id = db.submit_local(WORKER, &ticket("a")).unwrap();
+    let next = db.submit_local(WORKER, &ticket("b")).unwrap();
+    let now = now_ms();
+    let lease = db
+        .claim_pull(WORKER, &poll("a"), 1, || now)
+        .unwrap()
+        .unwrap();
+    assert!(db.renew_pull(WORKER, &lease, || now + 500).unwrap());
+    db.expire_pull(|| now + 30_499).unwrap();
+    assert_eq!(db.maintenance().unwrap().leases, 1);
+    let expired = || now + 30_500;
+    assert!(!db.renew_pull(WORKER, &lease, expired).unwrap());
+    assert!(
+        !db.complete_pull(WORKER, &completion(lease), expired)
+            .unwrap()
+    );
+    db.expire_pull(expired).unwrap();
+    assert_eq!(db.job(id).unwrap().unwrap().status, "interrupted");
+    assert_eq!(db.attempts(id).unwrap()[0].outcome, Outcome::Interrupted);
+    assert!(
+        db.claim_pull(WORKER, &poll("a"), 1, expired)
+            .unwrap()
+            .is_none()
+    );
+    let fresh = db
+        .claim_pull(WORKER, &poll("b"), 1, expired)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh.job_id, next);
+}
+
+#[test]
+fn restart_fences_active_sessions_and_preserves_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Database::open(&path, CONFIG).unwrap();
+    let mut claims = Vec::new();
+    for (slot, session) in [(1, "running"), (2, "cancelling")] {
+        let ticket = ticket(session);
+        db.submit_local(WORKER, &ticket).unwrap();
+        let request = Poll {
+            slot,
+            ..poll(session)
+        };
+        let lease = db.claim_pull(WORKER, &request, 2, now_ms).unwrap().unwrap();
+        if slot == 2 {
+            db.local_job(WORKER, &ticket, true).unwrap();
+        }
+        claims.push((request, lease));
+    }
+    let queued = db.submit_local(WORKER, &ticket("queued")).unwrap();
+    drop(db);
+    let db = Database::open(&path, CONFIG).unwrap();
+    for (request, lease) in claims {
+        assert!(
+            db.claim_pull(WORKER, &request, 2, now_ms)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!db.renew_pull(WORKER, &lease, now_ms).unwrap());
+        let expected = if request.slot == 2 {
+            Outcome::Cancelled
+        } else {
+            Outcome::Interrupted
+        };
+        assert_eq!(db.attempts(lease.job_id).unwrap()[0].outcome, expected);
+        assert!(
+            !db.complete_pull(WORKER, &completion(lease), now_ms)
+                .unwrap()
+        );
+    }
+    assert_eq!(
+        db.claim_pull(WORKER, &poll("new"), 2, now_ms)
+            .unwrap()
+            .unwrap()
+            .job_id,
+        queued
+    );
+}
+
+#[test]
+fn cancellation_wins_against_an_inflight_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("db"), CONFIG).unwrap();
+    let id = db.submit_local(WORKER, &ticket("a")).unwrap();
+    let lease = db
+        .claim_pull(WORKER, &poll("a"), 1, now_ms)
+        .unwrap()
+        .unwrap();
+    db.cancel(id).unwrap();
+    assert!(!db.renew_pull(WORKER, &lease, now_ms).unwrap());
+    assert!(
+        !db.complete_pull(WORKER, &completion(lease), now_ms)
+            .unwrap()
+    );
+    assert!(db.result(id).unwrap().is_none());
+    assert_eq!(db.job(id).unwrap().unwrap().status, "cancelled");
+    assert_eq!(db.maintenance().unwrap().leases, 0);
+}
+
+#[test]
+fn queue_deadline_excludes_controller_pause_and_applies_without_polls() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("db"), CONFIG).unwrap();
+    let local = LocalTicket {
+        wait_ms: 100,
+        ..ticket("a")
+    };
+    let id = db.submit_local(WORKER, &local).unwrap();
+    let view = db.job(id).unwrap().unwrap();
+    assert_eq!(view.queue_budget_ms, Some(100));
+    let start = u64::try_from(view.submitted_ms).unwrap();
+    let gen_id = NonZeroU32::MIN;
+    db.change_maintenance(gen_id, true, start + 10).unwrap();
+    let claim = |at| db.claim_pull(WORKER, &poll("a"), 1, || start + at).unwrap();
+    let expire = |at| db.expire_pull(|| start + at).unwrap();
+    assert!(claim(20).is_none());
+    expire(200);
+    db.change_maintenance(gen_id, false, start + 210).unwrap();
+    db.change_worker_maintenance(WORKER, gen_id, true, start + 220)
+        .unwrap();
+    assert!(claim(230).is_none());
+    db.change_worker_maintenance(WORKER, gen_id, false, start + 240)
+        .unwrap();
+    expire(299);
+    assert_eq!(db.job(id).unwrap().unwrap().status, "queued");
+    assert!(claim(300).is_none());
+    expire(300);
+    let attempt = db.attempts(id).unwrap().remove(0);
+    assert_eq!(attempt.outcome, Outcome::QueueDeadline);
+    assert!(attempt.timing.connection_ms.is_none());
+    assert!(attempt.worker.is_none());
+}

@@ -19,6 +19,15 @@ pub struct Slot {
     _lease: Lease,
 }
 
+impl Slot {
+    pub(crate) fn hold_until_receipt(&self) -> Result<(File, File)> {
+        let Lease::Files { _lock, _gate, .. } = &self._lease else {
+            anyhow::bail!("local slot state required")
+        };
+        Ok((_lock.try_clone()?, _gate.try_clone()?))
+    }
+}
+
 enum Lease {
     Files {
         _lock: File,
@@ -186,6 +195,28 @@ impl Slots {
         excluded: &[u16],
         fleet: Option<&FleetMembership>,
     ) -> Result<Option<Slot>> {
+        self.acquire_range(worker, excluded, fleet, 1..=worker.slots.get())
+    }
+
+    pub(crate) fn quarantine_path(&self, worker: &Worker, number: u16) -> Result<PathBuf> {
+        let Slots::Files(dir) = self else {
+            anyhow::bail!("local slot state required")
+        };
+        Ok(dir.join(format!("{}.{}.unclean", worker.name, number)))
+    }
+
+    pub(crate) fn try_acquire_number(&self, worker: &Worker, number: u16) -> Result<Option<Slot>> {
+        anyhow::ensure!((1..=worker.slots.get()).contains(&number), "invalid slot");
+        self.acquire_range(worker, &[], None, number..=number)
+    }
+
+    fn acquire_range(
+        &self,
+        worker: &Worker,
+        excluded: &[u16],
+        fleet: Option<&FleetMembership>,
+        range: std::ops::RangeInclusive<u16>,
+    ) -> Result<Option<Slot>> {
         match self {
             Self::Files(dir) => {
                 let Some(gate) = lock(&dir.join(format!("{}.gate", worker.name)), true)? else {
@@ -194,11 +225,14 @@ impl Slots {
                 if self.worker_flags(&worker.name)?.0 {
                     return Ok(None);
                 }
-                for number in 1..=worker.slots.get() {
+                for number in range {
                     if excluded.contains(&number) {
                         continue;
                     }
                     if let Some(file) = lock(&slot_path(dir, worker, number), false)? {
+                        if self.quarantine_path(worker, number)?.try_exists()? {
+                            continue;
+                        }
                         let activity = dir.join(format!("{}.activity", worker.name));
                         touch(&activity)?;
                         // A notice can mark draining while other leases hold

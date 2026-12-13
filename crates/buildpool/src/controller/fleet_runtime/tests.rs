@@ -63,6 +63,24 @@ fn enroll(database: &Database, members: &[Member]) {
 }
 
 #[test]
+fn enrolling_a_fleet_cannot_downgrade_the_pull_job_schema() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::open(&directory.path().join("fleet.sqlite"), CONFIG).unwrap();
+    let ticket = crate::controller::pull::LocalTicket {
+        handle: "local".into(),
+        digest: "digest".into(),
+        platform: "linux/arm64".into(),
+        wait_ms: 1_000,
+    };
+    db.submit_local("pull:studio", &ticket).unwrap();
+    enroll(&db, &[]);
+    let version: u32 = db
+        .read(|conn| Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?))
+        .unwrap();
+    assert_eq!(version, 3);
+}
+
+#[test]
 fn enrolled_fleet_requires_live_identity_at_lease_time_bp_dwb_3_3() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("fleet.sqlite");

@@ -105,7 +105,7 @@ async fn resume_worker(
 }
 
 fn validate_worker(worker: &str) -> ApiResult<()> {
-    if valid_name(worker) {
+    if valid_name(worker.strip_prefix("pull:").unwrap_or(worker)) {
         return Ok(());
     }
     Err(ApiError(
@@ -115,7 +115,10 @@ fn validate_worker(worker: &str) -> ApiResult<()> {
 }
 
 async fn require_known_worker(state: &App, worker: &str, recorded: bool) -> ApiResult<()> {
-    if recorded || state.pool.read().await.knows_worker(worker).await? {
+    if recorded
+        || state.pull_workers.iter().any(|name| name == worker)
+        || state.pool.read().await.knows_worker(worker).await?
+    {
         return Ok(());
     }
     Err(ApiError(StatusCode::NOT_FOUND, "unknown worker".into()))

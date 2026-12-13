@@ -251,5 +251,18 @@ async fn maintenance_drains_claims_and_preserves_queue_after_restart() {
             claim_with_capacity(&state, 0).unwrap().unwrap().id,
             queued[index].id
         );
+        if index == 0 {
+            // A durable scheduling claim occupies the sole slot even before
+            // the executor has registered its in-process future.
+            assert!(claim_with_capacity(&state, 0).unwrap().is_none());
+            state
+                .database
+                .finish(
+                    queued[index].id,
+                    Err(anyhow::anyhow!("admission failed")),
+                    false,
+                )
+                .unwrap();
+        }
     }
 }

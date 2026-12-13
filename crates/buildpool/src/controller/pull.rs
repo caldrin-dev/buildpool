@@ -1,0 +1,152 @@
+//! Opaque local job tickets and outbound execution leases.
+use serde::{Deserialize, Serialize};
+
+/// Worker must stop before this interval has elapsed since its last acknowledged request began.
+pub const LEASE_MS: u64 = 30_000;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LocalTicket {
+    pub handle: String,
+    pub digest: String,
+    pub platform: String,
+    pub wait_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Poll {
+    pub session: String,
+    pub nonce: String,
+    pub slot: u16,
+    pub platform: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Lease {
+    pub job_id: i64,
+    pub token: String,
+    pub session: String,
+    pub slot: u16,
+    pub ticket: LocalTicket,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Completion {
+    pub lease: Lease,
+    pub exit_code: Option<u8>,
+    pub timing: crate::Timing,
+}
+
+use anyhow::{Result, ensure};
+use reqwest::Url;
+
+pub(crate) fn identifier(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// Outbound client for the dedicated worker listener. Never follows redirects.
+#[derive(Clone)]
+pub struct PullClient {
+    base: Url,
+    token: String,
+    http: reqwest::Client,
+}
+
+impl PullClient {
+    pub fn new(url: &str, token: &str) -> Result<Self> {
+        let base = Url::parse(url)?;
+        let host = base.host_str().unwrap_or_default();
+        ensure!(
+            ((base.scheme() == "https" && cfg!(feature = "tls") && host.ends_with(".ts.net"))
+                || (base.scheme() == "http" && matches!(host, "127.0.0.1" | "[::1]")))
+                && base.username().is_empty()
+                && base.password().is_none()
+                && base.path() == "/"
+                && base.query().is_none()
+                && base.fragment().is_none(),
+            "pull endpoint requires Tailscale HTTPS with TLS enabled or numeric loopback HTTP"
+        );
+        ensure!(identifier(token), "invalid pull credential");
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(5))
+            .build()?;
+        Ok(Self {
+            base,
+            token: token.into(),
+            http,
+        })
+    }
+
+    async fn post<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T> {
+        let mut response = self
+            .http
+            .post(self.base.join(path)?)
+            .bearer_auth(&self.token)
+            .json(body)
+            .send()
+            .await?;
+        ensure!(
+            response.status().is_success(),
+            "pull request failed ({})",
+            response.status()
+        );
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                bytes.len() + chunk.len() <= 16384,
+                "oversized pull response"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub async fn submit(&self, ticket: &LocalTicket) -> Result<i64> {
+        self.post("/v1/local/submit", ticket).await
+    }
+
+    pub async fn status(&self, ticket: &LocalTicket) -> Result<String> {
+        self.post("/v1/local/status", ticket).await
+    }
+
+    pub async fn cancel(&self, ticket: &LocalTicket) -> Result<bool> {
+        self.post("/v1/local/cancel", ticket).await
+    }
+
+    pub async fn poll(&self, poll: &Poll) -> Result<Option<Lease>> {
+        let lease: Option<Lease> = self.post("/v1/worker/poll", poll).await?;
+        if let Some(value) = &lease {
+            ensure!(
+                value.session == poll.session
+                    && value.slot == poll.slot
+                    && value.ticket.platform == poll.platform
+                    && value.job_id > 0
+                    && identifier(&value.token)
+                    && identifier(&value.ticket.handle)
+                    && identifier(&value.ticket.digest),
+                "invalid assignment"
+            );
+        }
+        Ok(lease)
+    }
+
+    pub async fn renew(&self, lease: &Lease) -> Result<bool> {
+        self.post("/v1/worker/renew", lease).await
+    }
+
+    pub async fn complete(&self, completion: &Completion) -> Result<bool> {
+        self.post("/v1/worker/complete", completion).await
+    }
+}

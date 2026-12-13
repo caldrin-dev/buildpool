@@ -108,7 +108,7 @@ fn enqueue_in(tx: &Transaction<'_>, spec: &StoredSubmission, request: &Request) 
     )?)
 }
 
-fn cancel_in(tx: &Transaction<'_>, id: i64) -> Result<Option<JobView>> {
+pub(super) fn cancel_in(tx: &Transaction<'_>, id: i64) -> Result<Option<JobView>> {
     let status: Option<String> = tx
         .query_row("SELECT status FROM jobs WHERE id=?1", [id], |row| {
             row.get(0)

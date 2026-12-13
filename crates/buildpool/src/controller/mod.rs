@@ -1,4 +1,6 @@
 //! HTTP controller client and, with the engine feature, server.
+#[cfg(feature = "engine")]
+pub mod agent;
 mod client;
 #[cfg(feature = "engine")]
 mod database;
@@ -9,6 +11,8 @@ mod fleet_runtime;
 #[cfg(feature = "engine")]
 pub(crate) use fleet_replacement::{Replacement, Retirement, RetirementAttempt};
 mod protocol;
+#[cfg(feature = "engine")]
+pub mod pull;
 #[cfg(feature = "engine")]
 mod server;
 #[cfg(feature = "engine")]
@@ -27,6 +31,6 @@ pub use protocol::{
 };
 #[cfg(feature = "engine")]
 pub use server::{
-    ServeOptions, StartupPause, serve, serve_with_maintenance, serve_with_observer,
-    serve_with_startup_pause,
+    PullListener, ServeOptions, StartupPause, serve, serve_with_maintenance, serve_with_observer,
+    serve_with_pull, serve_with_startup_pause,
 };
