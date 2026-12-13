@@ -1,14 +1,17 @@
 """Exercise the Homebrew notifier with offline Warden and GitHub commands."""
 
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 
 class NotifyHomebrewTest(unittest.TestCase):
-    def test_dispatch_uses_a_live_grant_only_for_the_new_tap(self):
+    """Check the notifier at its command-line boundary."""
+
+    def test_dispatch_uses_a_live_grant_only_for_the_new_tap(self) -> None:
+        """Only reuse an active grant that covers the new repository and dispatch."""
         script = Path(__file__).resolve().parents[2] / "scripts/notify-homebrew"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -36,7 +39,10 @@ esac
             request = "request github caldrin-dev/homebrew-tap"
             for offer, expected in (
                 ("caldrin-dev/homebrew-tap +actions:write  grant abc", [dispatch]),
-                ("example/project, caldrin-dev/homebrew-tap +checks:read,actions:write  grant abc", [dispatch]),
+                (
+                    "example/repo, caldrin-dev/homebrew-tap +checks:read,actions:write  grant abc",
+                    [dispatch],
+                ),
                 ("previous/homebrew-tap +actions:write  grant abc", [request, dispatch]),
                 ("caldrin-dev/homebrew-tap-other +actions:write  grant abc", [request, dispatch]),
                 ("caldrin-dev/homebrew-tap +actions:read  grant abc", [request, dispatch]),
@@ -44,8 +50,13 @@ esac
             ):
                 with self.subTest(offer=offer):
                     result = subprocess.run(
-                        [script, "v1.0.0"], capture_output=True, text=True, check=True,
-                        env={"PATH": directory + os.pathsep + os.defpath,
-                             "OFFER": "  github token for " + offer},
+                        [script, "v1.0.0"],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        env={
+                            "PATH": directory + os.pathsep + os.defpath,
+                            "OFFER": "  github token for " + offer,
+                        },
                     )
                     self.assertEqual(result.stdout.splitlines(), expected)
