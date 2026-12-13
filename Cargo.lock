@@ -695,7 +695,7 @@ dependencies = [
  "aws-sdk-sts",
  "aws-sigv4",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "ed25519-dalek",
  "futures",
  "http",
@@ -729,7 +729,7 @@ name = "buildpool-egress"
 version = "0.8.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "buildpool",
  "clap",
  "ed25519-dalek",
