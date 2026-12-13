@@ -117,6 +117,7 @@ slots=1"#,
     let stdout = format!("{secret}\nend\n");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = NonZeroU16::new(listener.local_addr().unwrap().port()).unwrap();
+    let observed = db.clone();
     let app = Router::new().route("/v1/logs", axum::routing::get(move |headers: HeaderMap| async move {
         let hex = &headers["traceparent"].to_str().unwrap()[3..35];
         let trace = STANDARD.encode((0..32).step_by(2).map(|i| u8::from_str_radix(&hex[i..i+2],16).unwrap()).collect::<Vec<_>>());
@@ -132,6 +133,12 @@ slots=1"#,
         event("core",&trace,"duplicate\n")+&event(scope,"other","foreign\n")
             +&event(scope,&trace,a)+&event(scope,&trace,&format!("{b}\n"))+"data: {\n\n"
     })).route("/query", post(move || async move {
+        let job = observed.job(id).unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while observed.logs(&job, 0).unwrap().entries.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
         Json(json!({"errors":[{"message":"exit","path":["exec","stdout"],
             "extensions":{"_type":"EXEC_ERROR","exitCode":17,"stdout":stdout,"stderr":"error"}}]}))
     }));

@@ -49,8 +49,8 @@ The HTTP API supports submission and listing at `/v1/jobs`, inspection and cance
 For controller-managed Linux Dagger commands, `buildpool logs 456 --follow --json`
 prints one JSON record per event with cursor, attempt, stream and text. Save the
 last cursor and resume with `--after 123`. Omit `--json` to route command output
-to stdout and stderr. Use `--failed` for a failed job's last 40 lines (up to
-1,024 characters each). A completed failure exits 1 and cancellation exits 130.
+to stdout and stderr. Use `--failed` for a failed job's last 40 lines or line
+fragments (up to 1,024 characters each). A completed failure exits 1 and cancellation exits 130.
 The controller stores up to 2 MiB or 8,192 records per attempt. If live telemetry
 is unavailable, output can arrive at completion. Use the job result for full
 output. Pull workers and macOS VMs do not stream command output.
