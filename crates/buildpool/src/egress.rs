@@ -197,7 +197,10 @@ impl Egress {
         hosts.sort_unstable();
         hosts.dedup();
         let policy = serde_json::to_vec(&(self.proxy.as_str(), &hosts))?;
-        let cache_key = format!("buildpool-egress-{:x}", Sha256::digest(policy));
+        let cache_key = format!(
+            "buildpool-egress-{}",
+            crate::digest_hex(&Sha256::digest(policy))
+        );
         let claims = Claims {
             job: job.to_owned(),
             attempt: u32::from(attempt),

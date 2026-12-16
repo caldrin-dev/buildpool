@@ -125,7 +125,7 @@ fn digest(directory: &Path, manifest: &[u8]) -> Result<String> {
             bail!("unsupported snapshot file type")
         }
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(crate::digest_hex(&hash.finalize()))
 }
 
 fn bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
