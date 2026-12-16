@@ -19,8 +19,27 @@ const MAX_MANIFEST: u64 = 1024 * 1024;
 pub(super) struct Pending {
     pub ticket: LocalTicket,
     directory: TempDir,
-    _alive: File,
+    _alive: SpoolLock,
     destination: Option<PathBuf>,
+}
+
+// A concurrent fork can keep a duplicate descriptor open until exec.
+// End ownership explicitly when the submitter or executor leaves scope.
+pub(super) struct SpoolLock(File);
+
+impl SpoolLock {
+    pub(super) fn acquire(file: File) -> Result<Self, TryLockError> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for SpoolLock {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.unlock() {
+            eprintln!("buildpool: releasing spool lock failed: {error}");
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -158,7 +177,7 @@ impl Pending {
             .tempdir_in(root)?;
         let dir = directory.path();
         let alive = File::create_new(dir.join("alive"))?;
-        alive.try_lock()?;
+        let alive = SpoolLock::acquire(alive)?;
         File::create_new(dir.join("executing"))?;
         let job = &mut submission.job;
         let worktree = job.source.clone();
@@ -242,7 +261,7 @@ impl Pending {
 
 pub(super) fn alive(dir: &Path) -> bool {
     File::open(dir.join("alive"))
-        .is_ok_and(|f| matches!(f.try_lock(), Err(TryLockError::WouldBlock)))
+        .is_ok_and(|f| matches!(SpoolLock::acquire(f), Err(TryLockError::WouldBlock)))
 }
 
 /// A hard-killed submitter cannot run TempDir cleanup. Only remove our
@@ -267,13 +286,13 @@ pub(super) fn reap(root: &Path) -> Result<()> {
         let Ok(owner) = File::open(dir.join("alive")) else {
             continue;
         };
-        if owner.try_lock().is_err() {
+        let Ok(_owner) = SpoolLock::acquire(owner) else {
             continue;
-        }
+        };
         let Ok(active) = File::open(dir.join("executing")) else {
             continue;
         };
-        if active.try_lock().is_ok() {
+        if let Ok(_active) = SpoolLock::acquire(active) {
             fs::remove_dir_all(dir)?;
         }
     }
