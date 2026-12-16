@@ -213,7 +213,7 @@ async fn assigned(
     let cancellation = stopping.child_token();
     let run = async {
         let active = File::open(dir.join("executing"))?;
-        active.try_lock()?;
+        let _active = spool::SpoolLock::acquire(active)?;
         ensure!(client.renew(&lease).await?, "lease withdrawn");
         // Submission and poll may race. Never trust a controller-supplied job
         // number until the originating process has bound its local ticket.
