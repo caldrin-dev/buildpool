@@ -62,3 +62,6 @@ tempfile = { version = "3", optional = true }
 tokio = { workspace = true, optional = true }
 tokio-util = { version = "0.7", features = ["rt"], optional = true }
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
