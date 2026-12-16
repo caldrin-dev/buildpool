@@ -32,7 +32,7 @@ default-deny and the Foreman client can deploy together.
 
 **[call]** First available means the first *ready, compatible* slot that the scheduler can claim. A stopped instance contributes no ready slots. A worker with the wrong architecture or missing execution capability cannot take the job. If all compatible slots are busy, the submission waits for a slot until its queue deadline.
 
-Direct mode uses OS locks in one shared state directory across invocations. A job normally reserves one slot at a time as it checks readiness. If a short deadline would prevent sequential admission attempts, it checks alternate workers concurrently. The configured slot counts are admission limits. VM budgets and Linux cgroups enforce hardware and process limits.
+Direct mode uses OS locks in one shared state directory across invocations. Each job holds at most one admission lease, including for short deadlines and zero-wait submissions. When a later worker is free, the scheduler leaves at least half the remaining time for fallback and caps the current probe at 15 seconds. The configured slot counts are admission limits. VM budgets and Linux cgroups enforce hardware and process limits.
 
 Linux EC2 profiles can dedicate one Dagger engine to each leased slot. The
 worker verifies the engine's cgroup limits before offering it. The controller

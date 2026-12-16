@@ -16,7 +16,7 @@ buildpool --config buildpool.toml workers
 buildpool --config buildpool.toml run --platform linux/amd64 --image alpine:3.22 -- uname -m
 ```
 
-Run with `--provider mac` or `--provider aws` to constrain placement. Buildpool normally reserves one compatible slot at a time while it connects and checks worker isolation. If the deadline is too close for separate admission attempts, it can check alternate workers concurrently. Configure the same platform on eligible workers when you want either machine to produce the same target binary.
+Run with `--provider mac` or `--provider aws` to constrain placement. Buildpool reserves one compatible slot at a time while it connects and checks worker isolation. When another worker is free, the current worker gets at most 15 seconds or half the remaining admission time, whichever is shorter. Configure the same platform on eligible workers when you want either machine to produce the same target binary.
 
 ## Controller and job history
 

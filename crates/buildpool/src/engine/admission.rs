@@ -8,7 +8,6 @@ use crate::slots::Slot;
 use crate::source_files::SourceFiles;
 use crate::{Job, Market, Provider};
 use anyhow::{Context, Result, bail, ensure};
-use futures::{StreamExt, stream};
 use std::{collections::HashMap, time::Duration};
 use tokio::time::{Instant, sleep_until, timeout};
 
@@ -108,86 +107,68 @@ impl Pool {
                         (candidate, excluded)
                     })
                     .collect();
-                // Preserve first-ready placement when the remaining deadline is
-                // too short to make two separate admission attempts.
-                let trial_count = u32::try_from(eligible.len()).unwrap_or(u32::MAX);
-                let sequential_budget = ADMISSION_WITH_FALLBACK_TIMEOUT.saturating_mul(trial_count);
-                let remaining = deadline.saturating_duration_since(now);
-                let speculative = wait.is_zero() || remaining < sequential_budget;
-                let parallelism = if speculative { 8 } else { 1 };
-                let probes = stream::iter(eligible.iter().enumerate())
-                    .map(|(index, (candidate, excluded))| {
-                        let candidate = *candidate;
-                        let alternatives = &eligible[index + 1..];
-                        async move {
-                            let resource_worker = candidate
-                                .target
-                                .as_ref()
-                                .is_some_and(|target| target.slot_resources.is_some());
-                            let fleet = candidate
-                                .target
-                                .as_ref()
-                                .and_then(|target| target.fleet.as_ref());
-                            let slot = if let Some(fleet) = fleet {
-                                self.slots.try_acquire_for_worker(
-                                    &candidate.worker,
-                                    if resource_worker { excluded } else { &[] },
-                                    Some(fleet),
-                                )?
-                            } else if resource_worker {
-                                self.slots
-                                    .try_acquire_excluding(&candidate.worker, excluded)?
-                            } else {
-                                self.slots.try_acquire(&candidate.worker)?
-                            };
-                            let Some(slot) = slot else {
-                                return Ok(None);
-                            };
-                            let failed_slot = resource_worker.then_some(slot.number);
-                            let mut budget = deadline.saturating_duration_since(Instant::now());
-                            if resource_worker
-                                && excluded.len() + 1 < usize::from(candidate.worker.slots.get())
-                            {
-                                budget = budget.min(ADMISSION_WITH_FALLBACK_TIMEOUT);
-                            }
-                            if !speculative {
-                                for (other, _) in alternatives {
-                                    let worker = &other.worker;
-                                    let free = self.slots.occupied(worker)?
-                                        < u32::from(worker.slots.get());
-                                    if free && !self.slots.worker_flags(&worker.name)?.0 {
-                                        budget = budget.min(ADMISSION_WITH_FALLBACK_TIMEOUT);
-                                        break;
-                                    }
-                                }
-                            }
-                            let connected = timeout(
-                                budget,
-                                self.connect(
-                                    slot,
-                                    candidate.target.clone(),
-                                    job,
-                                    &ticket.id,
-                                    attempt,
-                                    (job_timeout, storage),
-                                ),
-                            )
-                            .await
-                            .context("worker readiness timed out")
-                            .and_then(|result| result);
-                            Ok::<_, anyhow::Error>(Some((
-                                &candidate.worker.name,
-                                failed_slot,
-                                connected,
-                            )))
-                        }
-                    })
-                    .buffer_unordered(parallelism);
-                tokio::pin!(probes);
-                while let Some(result) = probes.next().await {
-                    let Some((name, failed_slot, connected)) = result? else {
+                for (index, (candidate, excluded)) in eligible.iter().enumerate() {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    let resource_worker = candidate
+                        .target
+                        .as_ref()
+                        .is_some_and(|target| target.slot_resources.is_some());
+                    let fleet = candidate
+                        .target
+                        .as_ref()
+                        .and_then(|target| target.fleet.as_ref());
+                    let slot = if let Some(fleet) = fleet {
+                        self.slots.try_acquire_for_worker(
+                            &candidate.worker,
+                            if resource_worker { excluded } else { &[] },
+                            Some(fleet),
+                        )?
+                    } else if resource_worker {
+                        self.slots
+                            .try_acquire_excluding(&candidate.worker, excluded)?
+                    } else {
+                        self.slots.try_acquire(&candidate.worker)?
+                    };
+                    let Some(slot) = slot else {
                         continue;
                     };
+                    let failed_slot = resource_worker.then_some(slot.number);
+                    let mut budget = deadline.saturating_duration_since(Instant::now());
+                    if resource_worker
+                        && excluded.len() + 1 < usize::from(candidate.worker.slots.get())
+                    {
+                        budget = budget.min(ADMISSION_WITH_FALLBACK_TIMEOUT);
+                    }
+                    // Leave time for a free fallback without leasing it. The
+                    // current lease drops on failure before the next iteration.
+                    for (other, _) in &eligible[index + 1..] {
+                        let worker = &other.worker;
+                        if self.slots.occupied(worker)? < u32::from(worker.slots.get())
+                            && !self.slots.worker_flags(&worker.name)?.0
+                        {
+                            budget = budget
+                                .min(ADMISSION_WITH_FALLBACK_TIMEOUT)
+                                .min(deadline.saturating_duration_since(Instant::now()) / 2);
+                            break;
+                        }
+                    }
+                    let connected = timeout(
+                        budget,
+                        self.connect(
+                            slot,
+                            candidate.target.clone(),
+                            job,
+                            &ticket.id,
+                            attempt,
+                            (job_timeout, storage),
+                        ),
+                    )
+                    .await
+                    .context("worker readiness timed out")
+                    .and_then(|result| result);
+                    let name = &candidate.worker.name;
                     match connected {
                         Ok(ready) => {
                             // A notice can arrive while the engine connection is opening.

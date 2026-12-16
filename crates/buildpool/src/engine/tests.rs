@@ -51,7 +51,7 @@ fn a_build_allow_with_an_image_source_is_refused() {
     assert!(message.contains("has no build step"), "{message}");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn one_job_reserves_only_one_slot_during_admission() {
     use std::{os::unix::fs::PermissionsExt, pin::pin};
 
@@ -66,21 +66,34 @@ async fn one_job_reserves_only_one_slot_during_admission() {
     .unwrap();
     let pool = Pool::new(config, dir.path(), dagger).unwrap();
 
-    {
-        let mut run = pin!(pool.run(
-            job(dir.path(), Network::None {}, Network::None {}),
-            RunOptions::default()
-        ));
-        assert!(futures::poll!(run.as_mut()).is_pending());
-        let occupied: Vec<_> = pool
-            .workers()
+    // bp-dcs: short deadlines and immediate admission must also leave the
+    // second worker available while the first handshake is pending.
+    let occupied = || {
+        pool.workers()
             .iter()
             .map(|worker| pool.slots.occupied(worker).unwrap())
-            .collect();
-        assert_eq!(occupied, [1, 0]);
+            .collect::<Vec<_>>()
+    };
+    for (wait_for_slot, advance_ms) in [
+        (RunOptions::default().wait_for_slot, 13_000),
+        (Duration::from_secs(2), 1_100),
+        (Duration::ZERO, 13_000),
+    ] {
+        let mut run = pin!(pool.run(
+            job(dir.path(), Network::None {}, Network::None {}),
+            RunOptions {
+                wait_for_slot,
+                ..RunOptions::default()
+            }
+        ));
+        assert!(futures::poll!(run.as_mut()).is_pending());
+        assert_eq!(occupied(), [1, 0], "wait {wait_for_slot:?}");
+        tokio::time::advance(Duration::from_millis(advance_ms)).await;
+        assert!(futures::poll!(run.as_mut()).is_pending());
+        assert_eq!(occupied(), [0, 1], "fallback with wait {wait_for_slot:?}");
     }
 
-    assert_eq!(pool.slots.occupied(&pool.workers()[0]).unwrap(), 0);
+    assert_eq!(occupied(), [0, 0]);
 }
 
 #[test]
