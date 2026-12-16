@@ -233,11 +233,15 @@ fn only_abandoned_spools_are_reclaimed() -> Result<()> {
     let owner = File::create_new(dir.join("alive"))?;
     let executing = File::create_new(dir.join("executing"))?;
     File::open(&dir)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
-    owner.try_lock()?;
+    // bp-7xe: a concurrent fork can retain both descriptors until exec.
+    let _inherited_owner = owner.try_clone()?;
+    let _inherited_executor = executing.try_clone()?;
+    let owner = spool::SpoolLock::acquire(owner)?;
     spool::reap(&root)?;
     assert!(dir.exists());
-    executing.try_lock()?;
+    let executing = spool::SpoolLock::acquire(executing)?;
     drop(owner);
+    assert!(!spool::alive(&dir));
     spool::reap(&root)?;
     assert!(dir.exists());
     drop(executing);

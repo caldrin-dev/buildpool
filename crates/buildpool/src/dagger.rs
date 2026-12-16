@@ -597,7 +597,7 @@ impl Session {
                 )
             };
             let digest = Sha256::digest(serde_json::to_vec(&identity)?);
-            let key = format!("{prefix}-{digest:x}");
+            let key = format!("{prefix}-{}", crate::digest_hex(&digest));
             let id: String = self
                 .query(
                     &format!("{{ cacheVolume(key: {}) {{ id }} }}", json!(key)),

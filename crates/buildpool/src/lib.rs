@@ -40,3 +40,13 @@ pub use config::{
 pub use engine::Pool;
 pub use history::{Attempt, Outcome, Percentiles, Stats, Timing};
 pub use job::{ContainerSource, Job, JobResult, Network, Networks, Output, RunOptions};
+
+#[cfg(feature = "egress-token")]
+fn digest_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(text, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    text
+}

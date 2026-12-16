@@ -100,10 +100,7 @@ pub fn verify(token: &str, key: &VerifyingKey, now: u64) -> Result<Claims, Token
 /// The SPKI error when the key does not encode to DER, which an Ed25519 public key always does.
 pub fn fingerprint(key: &VerifyingKey) -> Result<String, ed25519_dalek::pkcs8::spki::Error> {
     let der = key.to_public_key_der()?;
-    Ok(Sha256::digest(der.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(crate::digest_hex(&Sha256::digest(der.as_bytes())))
 }
 
 /// The time since the Unix epoch, or `None` when the clock reads before it. Callers fail closed:
