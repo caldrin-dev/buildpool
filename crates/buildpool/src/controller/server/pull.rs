@@ -49,7 +49,7 @@ impl Bound {
 }
 
 fn digest(value: &str) -> String {
-    format!("{:x}", Sha256::digest(value.as_bytes()))
+    crate::digest_hex(&Sha256::digest(value.as_bytes()))
 }
 
 impl PullListener {

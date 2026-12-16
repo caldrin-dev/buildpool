@@ -234,8 +234,10 @@ async fn read_guest(profile: &str, needs_identity: bool) -> Option<Guest> {
         .ok()?;
         let text = String::from_utf8(output).ok()?;
         let id = text.trim();
-        (id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .then(|| format!("colima:{:x}", Sha256::digest(format!("{profile}:{id}"))))
+        (id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| {
+            let digest = Sha256::digest(format!("{profile}:{id}"));
+            format!("colima:{}", crate::digest_hex(&digest))
+        })
     };
     let (metrics, identity) = tokio::join!(capture(&mut metrics, 256 * 1024), identity);
     let mut reading = guest(&String::from_utf8(metrics.ok()?).ok()?, now());

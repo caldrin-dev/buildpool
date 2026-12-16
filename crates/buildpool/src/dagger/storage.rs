@@ -152,7 +152,10 @@ impl Session {
         access: &TransferAccess<'_>,
     ) -> Result<String> {
         let (namespace, credentials) = access.blob_access().await?;
-        let cache = format!("buildpool-storage-{:x}", Sha256::digest(namespace));
+        let cache = format!(
+            "buildpool-storage-{}",
+            crate::digest_hex(&Sha256::digest(namespace))
+        );
         let volume: String = self
             .query_variables(
                 "query($key: String!) { cacheVolume(key: $key) { id } }",
