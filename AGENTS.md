@@ -2,7 +2,7 @@
 
 Read [README.md](README.md) for CLI usage, configuration, and job metrics. Read [DESIGN.md](DESIGN.md) before changing worker scheduling, isolation, or cache behavior. Use [buildpool.example.toml](buildpool.example.toml) as the configuration reference.
 
-Done means: merged on main; for a change to the buildpool binary, a stable release cut per README.md "Stable CLI releases" (phone-approved Warden grant), the Studio controller upgraded to it with caldrin-dev/buildpool-ops `scripts/apply_mac_promotion.py` (promotion applied with `--root`, `--database`, `--bucket`, `--public-key`, `--environment production`), and `buildpool maintenance status` showing the new version with a clean `operations/health.json`; an `ops/studio` change is done after `python3 ops/studio/services.py install`; docs- and test-only changes are done at merge.
+Done means: merged on main; for a change to the buildpool binary, a stable release cut per README.md "Stable CLI releases" (phone-approved Warden grant), the Studio controller upgraded to it per caldrin-dev/buildpool-ops README "Release verification and rollout", and buildpool maintenance status showing the new version with a clean operations/health.json; an ops/studio change is done after python3 ops/studio/services.py install; docs- and test-only changes are done at merge.
 
 ## Code boundaries
 
