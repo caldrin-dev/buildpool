@@ -2,6 +2,8 @@
 
 Read [README.md](README.md) for CLI usage, configuration, and job metrics. Read [DESIGN.md](DESIGN.md) before changing worker scheduling, isolation, or cache behavior. Use [buildpool.example.toml](buildpool.example.toml) as the configuration reference.
 
+Done means: merged on main, rolled out to the Studio controller and worker by the planned restart in README.md "Planned controller restarts" (`python3 ops/studio/services.py install` for `ops/` changes), and the new version confirmed by `buildpool maintenance status` and a clean `~/Library/Application Support/Buildpool/operations/health.json`. A change that ships a stable CLI or worker proxy follows README.md "Stable CLI releases" (project policy `release` key).
+
 ## Code boundaries
 
 - `crates/buildpool` is the reusable Rust library. It owns job execution, worker selection, AWS capacity, persistence, and the controller API and client. `crates/buildpool-cli` translates flags into library calls and displays the result.
