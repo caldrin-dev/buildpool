@@ -237,7 +237,11 @@ impl Identity {
             identifier(&value.handle)
                 && identifier(&value.digest)
                 && self.platform == value.platform
-                && (1..=86_400_000).contains(&value.wait_ms),
+                && (1..=86_400_000).contains(&value.wait_ms)
+                // Only leased AWS slots need controller-signed egress.
+                && value.egress.as_ref().is_none_or(|request| {
+                    self.placement == Placement::Aws && request.validate().is_ok()
+                }),
         )
     }
 
@@ -260,6 +264,12 @@ async fn submit(
     Json(ticket): Json<LocalTicket>,
 ) -> ApiResult<Json<i64>> {
     id.ticket(&ticket)?;
+    if ticket.egress.is_some() && app.pool.read().await.egress().is_none() {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "this controller has no egress signing key for jobs that allow hosts".into(),
+        ));
+    }
     match app.database.submit_local(&id.name, &ticket, id.market()) {
         Ok(job) => Ok(Json(job)),
         Err(error) if error.is::<crate::controller::database::LocalConflict>() => Err(ApiError(

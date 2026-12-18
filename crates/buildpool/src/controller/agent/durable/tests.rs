@@ -136,7 +136,8 @@ async fn open_explains_foreground_and_expired_entries() -> Result<()> {
     let c = controller("running").await?;
     let client = c.client('f')?;
     let root = spool::root(&c.root)?;
-    let foreground = spool::Pending::stage(&root, c.submission(), "linux/arm64".into(), 60_000)?;
+    let foreground =
+        spool::Pending::stage(&root, c.submission(), "linux/arm64".into(), 60_000, false)?;
     foreground.bind(5)?;
     let error = PullJob::open(&client, &c.root, 5).err().context("opened")?;
     assert!(format!("{error:#}").contains("foreground"));

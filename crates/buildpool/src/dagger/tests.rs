@@ -96,11 +96,12 @@ slots=1"#,
                 digest: "digest".into(),
                 platform: "linux/amd64".into(),
                 wait_ms: 60000,
+                egress: None,
             },
             None,
         )
         .unwrap();
-    let signer = Egress::load(crate::egress::tests::fixture(dir.path())).unwrap();
+    let signer = crate::egress::Egress::load(crate::egress::tests::fixture(dir.path())).unwrap();
     let authorization = signer
         .issue(
             &Networks {

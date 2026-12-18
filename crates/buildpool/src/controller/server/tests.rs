@@ -15,7 +15,7 @@ pub(super) fn test_state(root: &FsPath) -> App {
     test_state_with_config(root, CONFIG)
 }
 
-fn test_state_with_config(root: &FsPath, config: &str) -> App {
+pub(super) fn test_state_with_config(root: &FsPath, config: &str) -> App {
     test_state_with_observer(root, config, None)
 }
 

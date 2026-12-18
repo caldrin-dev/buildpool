@@ -1,4 +1,4 @@
-use crate::egress::{Egress, JobEgress, RUN_PROXY_ENV};
+use crate::egress::{Attestation, JobEgress, RUN_PROXY_ENV};
 use crate::source_files::SourceFiles;
 use crate::storage::TransferAccess;
 use crate::{
@@ -361,15 +361,15 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) async fn probe_proxy(&self, worker: &Worker, egress: &Egress) -> Result<()> {
+    pub(crate) async fn probe_proxy(&self, worker: &Worker, expected: &Attestation) -> Result<()> {
         let reply = self
             .probe(
                 worker,
-                &["wget", "-q", "-T", "2", "-O", "-", egress.attest_url()],
+                &["wget", "-q", "-T", "2", "-O", "-", expected.url()],
             )
             .await
             .context("attesting worker egress proxy")?;
-        egress.verify_fingerprint(&reply)
+        expected.verify(&reply)
     }
 
     async fn probe(&self, worker: &Worker, command: &[&str]) -> Result<String> {

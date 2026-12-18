@@ -2,6 +2,8 @@ use super::*;
 use crate::Timing;
 use crate::controller::{pull::PullClient, server::tests::test_state};
 
+mod egress;
+
 fn policy() -> PullListener {
     PullListener {
         listen: "127.0.0.1:0".parse().unwrap(),
@@ -61,6 +63,7 @@ async fn only_an_aws_identity_leases_aws_slots_and_only_to_remote_agents() {
         digest: "2".repeat(64),
         platform: "linux/arm64".into(),
         wait_ms: 60_000,
+        egress: None,
     };
     submitter.submit(&ticket).await.unwrap();
     // AWS demand counts only once the identity's agent polls.
@@ -215,13 +218,18 @@ fn local_polls_and_leases_omit_the_remote_fields_older_peers_reject() {
             digest: "2".repeat(64),
             platform: "linux/arm64".into(),
             wait_ms: 1,
+            egress: None,
         },
         remote: None,
+        egress: None,
     };
     let json = serde_json::to_value(&lease).unwrap();
     assert!(json.get("remote").is_none());
+    assert!(json.get("egress").is_none());
+    assert!(json["ticket"].get("egress").is_none());
     let back: Lease = serde_json::from_value(json).unwrap();
     assert_eq!(back.remote, None);
+    assert!(back.egress.is_none() && back.ticket.egress.is_none());
 }
 
 #[tokio::test]
@@ -277,6 +285,7 @@ async fn pull_listener_scopes_claims_and_receipts_to_authenticated_worker() {
         digest: "2".repeat(64),
         platform: "linux/arm64".into(),
         wait_ms: 60_000,
+        egress: None,
     };
     let mut request = Poll {
         session: "3".repeat(64),

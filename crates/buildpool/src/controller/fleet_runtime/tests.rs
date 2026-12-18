@@ -71,6 +71,7 @@ fn enrolling_a_fleet_cannot_downgrade_the_pull_job_schema() {
         digest: "digest".into(),
         platform: "linux/arm64".into(),
         wait_ms: 1_000,
+        egress: None,
     };
     db.submit_local("pull:studio", &ticket, None).unwrap();
     enroll(&db, &[]);

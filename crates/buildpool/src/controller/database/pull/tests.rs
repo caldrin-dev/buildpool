@@ -18,6 +18,7 @@ fn ticket(handle: &str) -> LocalTicket {
         digest: "digest".into(),
         platform: PLATFORM.into(),
         wait_ms: 600_000,
+        egress: None,
     }
 }
 

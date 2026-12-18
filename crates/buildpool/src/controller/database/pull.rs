@@ -172,6 +172,7 @@ impl Database {
                 slot: poll.slot,
                 ticket,
                 remote: None,
+                egress: None,
             }), true))
         })?;
         if changed {
@@ -193,6 +194,32 @@ impl Database {
             renew(tx, lease.job_id, now)?;
             Ok(true)
         })
+    }
+
+    /// Fails a job the controller claimed but cannot hand out, such as a
+    /// leased job it can no longer sign egress for, and frees its slots at
+    /// once. Returns whether the lease was still active.
+    pub(crate) fn fail_pull(
+        &self,
+        worker: &str,
+        lease: &Lease,
+        reason: &str,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<bool> {
+        let failed = self.timed_transaction(clock, |tx, now| {
+            if !matches!(lookup(tx, worker, lease, now)?, State::Active) {
+                return Ok(false);
+            }
+            let id = lease.job_id;
+            record(tx, id, now, Outcome::InfrastructureError, Timing::default())?;
+            release(tx, id, None, false)?;
+            finish_in(tx, id, Err(anyhow!("{reason}")), false, now)?;
+            Ok(true)
+        })?;
+        if failed {
+            self.notify().notify_waiters();
+        }
+        Ok(failed)
     }
 
     pub(crate) fn complete_pull(
@@ -375,6 +402,8 @@ fn replay(tx: &Transaction<'_>, worker: &str, poll: &Poll, now: u64) -> Result<O
         session: poll.session.clone(),
         slot: poll.slot,
         remote: remote.as_deref().map(serde_json::from_str).transpose()?,
+        // The server signs a remote lease's egress after the claim.
+        egress: None,
     }))
 }
 

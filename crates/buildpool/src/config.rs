@@ -84,10 +84,24 @@ pub(crate) struct EgressSettings {
     pub(crate) proxy: String,
 }
 
+/// A pull agent's trust for leased AWS slots: the controller's egress public
+/// key (standard base64 Ed25519) and the workers' proxy. Public values only.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LeasedEgressSettings {
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) public_key: String,
+    #[serde(default = "egress_proxy")]
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) proxy: String,
+}
+
 pub(crate) struct FileSettings {
     pub(crate) pool: Config,
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     pub(crate) egress: Option<EgressSettings>,
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) leased_egress: Option<LeasedEgressSettings>,
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     pub(crate) source_file_cache: bool,
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
@@ -405,6 +419,11 @@ impl Config {
             .map(toml::Value::try_into)
             .transpose()
             .context("parsing Buildpool egress settings")?;
+        let leased_egress: Option<LeasedEgressSettings> = table
+            .remove("leased_egress")
+            .map(toml::Value::try_into)
+            .transpose()
+            .context("parsing Buildpool leased_egress settings")?;
         let source_file_cache = table
             .remove("source_file_cache")
             .map(toml::Value::try_into)
@@ -420,9 +439,14 @@ impl Config {
             .try_into()
             .context("parsing Buildpool configuration")?;
         config.validate()?;
+        ensure!(
+            leased_egress.is_none() || config.workers.iter().any(Worker::leases_aws),
+            "[leased_egress] belongs in a pull agent config with a tailscale:// worker"
+        );
         Ok(FileSettings {
             pool: config,
             egress,
+            leased_egress,
             source_file_cache,
             storage,
         })

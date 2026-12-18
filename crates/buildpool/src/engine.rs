@@ -1,6 +1,6 @@
 use crate::aws::{Aws, InstanceState, Tunnel};
 use crate::dagger::{self, Session, SourceSettings};
-use crate::egress::Egress;
+use crate::egress::{self, Egress};
 use crate::fleet::{self, Inventory, Target};
 use crate::queue::{Request, Ticket, milliseconds, now_ms};
 use crate::slots::{Slot, Slots};
@@ -30,6 +30,8 @@ pub struct Pool {
     readiness: Option<readiness::Readiness>,
     config: Config,
     egress: Option<Egress>,
+    /// A pull agent's pinned trust for the egress of leased AWS slots.
+    leased_egress: Option<egress::Pinned>,
     slots: Slots,
     source_files: Option<SourceFiles>,
     storage: Option<Storage>,
@@ -68,6 +70,9 @@ pub(crate) enum Placement<'a> {
         slot: Slot,
         worktree: PathBuf,
         target: Target,
+        /// The controller's egress authorization, checked against the job
+        /// before the session opens. Boxed to keep the common variants small.
+        egress: Option<Box<crate::controller::pull::EgressGrant>>,
     },
 }
 
@@ -78,6 +83,7 @@ impl Pool {
             config,
             readiness: None,
             egress: None,
+            leased_egress: None,
             slots: Slots::open(state)?,
             source_files: None,
             storage: None,
@@ -94,6 +100,11 @@ impl Pool {
             .with_context(|| format!("validating {}", path.display()))?;
         let mut pool = Self::new(config.pool, state, dagger)?;
         pool.egress = config.egress.map(Egress::load).transpose()?;
+        pool.leased_egress = config
+            .leased_egress
+            .as_ref()
+            .map(egress::Pinned::load)
+            .transpose()?;
         Ok(pool)
     }
 
@@ -132,6 +143,7 @@ impl Pool {
             readiness: readiness::Readiness::load(&config.pool, workspace_root)?,
             config: config.pool,
             egress,
+            leased_egress: None,
             slots: Slots::Sqlite(database),
             source_files,
             storage,
@@ -146,6 +158,11 @@ impl Pool {
 
     pub fn workers(&self) -> &[Worker] {
         &self.config.workers
+    }
+
+    /// The controller's egress signer, when one is configured.
+    pub(crate) fn egress(&self) -> Option<&Egress> {
+        self.egress.as_ref()
     }
 
     pub(crate) fn fleet_group_name(&self, fleet: &str) -> Option<&str> {
@@ -241,6 +258,17 @@ impl Pool {
     }
 
     pub(crate) fn prepare(&self, job: &mut Job, options: &RunOptions) -> Result<()> {
+        self.prepare_for(job, options, false)
+    }
+
+    /// `leased`: a pull agent will run the job on an AWS slot its controller
+    /// leases, with egress credentials that controller signs.
+    pub(crate) fn prepare_for(
+        &self,
+        job: &mut Job,
+        options: &RunOptions,
+        leased: bool,
+    ) -> Result<()> {
         ensure!(
             !job.argv.is_empty() && !job.argv[0].is_empty(),
             "a command is required"
@@ -273,11 +301,22 @@ impl Pool {
                 || job.network.build == Network::None {},
             "a job with an image has no build step, so its build network must be none"
         );
-        ensure!(
-            self.egress.is_some()
-                || (job.network.run == Network::None {} && job.network.build == Network::None {}),
-            "Buildpool requires an egress signing key for jobs that allow hosts"
-        );
+        let allows_hosts =
+            job.network.run != Network::None {} || job.network.build != Network::None {};
+        // A pull agent leasing AWS slots receives each job's credentials from
+        // its controller and checks them against its pinned public key.
+        if leased {
+            ensure!(
+                self.leased_egress.is_some() || !allows_hosts,
+                "a pull agent leasing AWS slots needs [leased_egress] public_key, \
+                 the controller's egress public key, for jobs that allow hosts"
+            );
+        } else {
+            ensure!(
+                self.egress.is_some() || !allows_hosts,
+                "Buildpool requires an egress signing key for jobs that allow hosts"
+            );
+        }
         ensure!(
             !job.env
                 .keys()
@@ -406,19 +445,26 @@ impl Pool {
         cancel: &CancellationToken,
         placement: Placement<'_>,
     ) -> Result<controller::StorageResult> {
-        let (transfer, mut reserved, worktree, mut leased_target) = match placement {
-            Placement::Scheduled(transfer) => (transfer, None, None, None),
+        let (transfer, mut reserved, worktree, mut leased_target, granted) = match placement {
+            Placement::Scheduled(transfer) => (transfer, None, None, None, None),
             Placement::Local { slot, worktree } => {
                 ensure!(options.spot_retries.is_none(), "reserved work cannot retry");
-                (None, Some(slot), Some(worktree), None)
+                (None, Some(slot), Some(worktree), None, None)
             }
             Placement::Remote {
                 slot,
                 worktree,
                 target,
+                egress,
             } => {
                 ensure!(options.spot_retries.is_none(), "reserved work cannot retry");
-                (None, Some(slot), Some(worktree), Some(target))
+                (
+                    None,
+                    Some(slot),
+                    Some(worktree),
+                    Some(target),
+                    egress.map(|grant| *grant),
+                )
             }
         };
         // Only a local VM keeps state across sessions. A leased AWS engine gets
@@ -474,7 +520,7 @@ impl Pool {
                     _ = cancel.cancelled() => Err(anyhow::anyhow!("job cancelled while waiting for a slot")),
                     outcome = async {
                         if let Some(slot) = reserved.take() {
-                            self.connect(slot, leased_target.take(), &job, &ticket.id, number, (options.timeout, false)).await
+                            self.connect(slot, leased_target.take(), &job, &ticket.id, number, (options.timeout, false, granted.as_ref())).await
                         } else {
                             self.acquire(&job, ticket, number, wait, options.timeout, transfer.is_some()).await
                         }
