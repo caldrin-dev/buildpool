@@ -151,3 +151,36 @@ fn uses_a_signer_only_from_the_runtime_config() {
         matches!(managed, Err(error) if error.to_string().contains("egress signing key must be outside"))
     );
 }
+
+const LEASED: &str = "default_platform = 'linux/amd64'
+[[workers]]
+name = 'aws'
+provider = 'aws'
+platform = 'linux/amd64'
+slots = 2
+engine = ";
+
+#[test]
+fn a_leased_aws_worker_needs_a_suffix_and_port_and_stays_out_of_controllers() {
+    for engine in [
+        "'tailscale://tail.ts.net'",
+        "'tailscale://tail.ts.net:0'",
+        "'tailscale://example.org:8080'",
+        "'tailscale://:8080'",
+    ] {
+        assert!(
+            Config::parse(&format!("{LEASED}{engine}")).is_err(),
+            "{engine}"
+        );
+    }
+    let mac = LEASED.replace("provider = 'aws'", "provider = 'mac'");
+    assert!(Config::parse(&format!("{mac}'tailscale://tail.ts.net:8080'")).is_err());
+    let config = format!("{LEASED}'tailscale://tail.ts.net:8080'");
+    let worker = &Config::parse(&config).unwrap().workers[0];
+    assert_eq!(worker.leased_engine().unwrap(), ("tail.ts.net", 8080));
+    let dir = tempfile::tempdir().unwrap();
+    let db = controller::Database::open(&dir.path().join("controller.sqlite"), &config).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let managed = Pool::managed(&config, db, "dagger".into(), &root);
+    assert!(matches!(managed, Err(error) if error.to_string().contains("pull agent config")));
+}

@@ -20,6 +20,21 @@ pub struct Poll {
     pub nonce: String,
     pub slot: u16,
     pub platform: String,
+    /// The agent drives a leased AWS engine. Omitted for local agents, which
+    /// older controllers still accept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote: bool,
+}
+
+/// The AWS slot a controller leased for one pull claim.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Remote {
+    pub worker: String,
+    pub slot: u16,
+    pub endpoint: String,
+    pub market: crate::Market,
+    pub slot_resources: Option<crate::SlotResources>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -30,6 +45,8 @@ pub struct Lease {
     pub session: String,
     pub slot: u16,
     pub ticket: LocalTicket,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<Remote>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -135,7 +152,8 @@ impl PullClient {
                     && value.job_id > 0
                     && identifier(&value.token)
                     && identifier(&value.ticket.handle)
-                    && identifier(&value.ticket.digest),
+                    && identifier(&value.ticket.digest)
+                    && value.remote.is_some() == poll.remote,
                 "invalid assignment"
             );
         }

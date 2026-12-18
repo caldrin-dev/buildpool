@@ -43,6 +43,7 @@ impl Pool {
                 target: None,
             })
             .filter(|candidate| matches_request(candidate, request, spot_first))
+            .filter(|candidate| !candidate.worker.leases_aws())
             .filter(|candidate| candidate.worker.platform != "darwin/arm64"
                 || matches!(&job.container, crate::ContainerSource::Image(image)
                     if candidate.worker.engine.as_deref().and_then(|e| e.strip_prefix("tart://")) == Some(image.as_str())))
@@ -275,7 +276,10 @@ impl Pool {
         let (session, tunnel, verify_proxy, dagger_session_ms) =
             timeout(connection_timeout, async {
                 let mut tunnel = None;
-                if let Some(target) = &target {
+                // A leased pull slot arrives with the endpoint its controller assigned.
+                if let Some(target) = &target
+                    && slot.worker.engine.is_none()
+                {
                     let aws = self
                         .config
                         .aws
@@ -358,7 +362,7 @@ fn is_spot(candidate: &Candidate) -> bool {
         .is_some_and(|target| target.market == Market::Spot)
 }
 
-fn matches_request(candidate: &Candidate, request: &Request, spot_first: bool) -> bool {
+pub(super) fn matches_request(candidate: &Candidate, request: &Request, spot_first: bool) -> bool {
     let worker = &candidate.worker;
     if worker.platform != request.platform
         || request

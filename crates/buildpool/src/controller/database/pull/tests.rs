@@ -27,6 +27,7 @@ fn poll(session: &str) -> Poll {
         nonce: "nonce".into(),
         platform: PLATFORM.into(),
         slot: 1,
+        remote: false,
     }
 }
 
@@ -109,8 +110,8 @@ fn terminal_logs_resume_across_attempts_and_restart_without_other_jobs_or_late_r
 fn push_and_pull_share_one_admission_limit_without_queue_head_blocking() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&dir.path().join("db"), CONFIG).unwrap();
-    let offline = db.submit_local("pull:offline", &ticket("a")).unwrap();
-    let local = db.submit_local(WORKER, &ticket("b")).unwrap();
+    let offline = db.submit_local("pull:offline", &ticket("a"), None).unwrap();
+    let local = db.submit_local(WORKER, &ticket("b"), None).unwrap();
     let push = enqueue_push(&db);
     assert_eq!(db.pending().unwrap().len(), 1);
     assert_eq!(db.claim_limited(1).unwrap().unwrap().id, push);
@@ -141,7 +142,7 @@ fn unreadable_push_rows_do_not_break_pull_claim_or_expiry() {
         Ok(())
     })
     .unwrap();
-    let id = db.submit_local(WORKER, &ticket("local")).unwrap();
+    let id = db.submit_local(WORKER, &ticket("local"), None).unwrap();
     db.expire_pull(now_ms).unwrap();
     let lease = db
         .claim_pull(WORKER, &poll("a"), 1, now_ms)
@@ -157,13 +158,13 @@ fn exact_ticket_poll_and_receipt_replay_only() {
     let path = dir.path().join("db");
     let db = Database::open(&path, CONFIG).unwrap();
     let original = ticket("one");
-    let id = db.submit_local(WORKER, &original).unwrap();
+    let id = db.submit_local(WORKER, &original, None).unwrap();
     let altered = LocalTicket {
         digest: "other".into(),
         ..original.clone()
     };
     assert!(
-        db.submit_local(WORKER, &altered)
+        db.submit_local(WORKER, &altered, None)
             .unwrap_err()
             .is::<LocalConflict>()
     );
@@ -173,7 +174,7 @@ fn exact_ticket_poll_and_receipt_replay_only() {
             .unwrap()
             .is_none()
     );
-    db.submit_local(WORKER, &ticket("two")).unwrap();
+    db.submit_local(WORKER, &ticket("two"), None).unwrap();
     let instant = now_ms();
     let now = || instant;
     let claim = |request: &Poll| db.claim_pull(WORKER, request, 2, now).unwrap();
@@ -226,7 +227,7 @@ fn exact_ticket_poll_and_receipt_replay_only() {
     assert!(claim(&poll("one")).is_none());
     drop(db);
     let db = Database::open(&path, CONFIG).unwrap();
-    assert_eq!(db.submit_local(WORKER, &original).unwrap(), id);
+    assert_eq!(db.submit_local(WORKER, &original, None).unwrap(), id);
     let after_restart = || instant + 50_000;
     assert!(db.complete_pull(WORKER, &result, after_restart).unwrap());
     result.exit_code = Some(1);
@@ -254,7 +255,7 @@ fn time_waiting_for_the_sqlite_writer_counts_against_a_pull_lease() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let db = Database::open(&path, CONFIG).unwrap();
-        let id = db.submit_local(WORKER, &ticket("one")).unwrap();
+        let id = db.submit_local(WORKER, &ticket("one"), None).unwrap();
         let start = now_ms();
         let lease = db
             .claim_pull(WORKER, &poll("a"), 1, || start)
@@ -295,8 +296,8 @@ fn time_waiting_for_the_sqlite_writer_counts_against_a_pull_lease() {
 fn expiry_fences_late_results_and_releases_capacity_only_after_renewed_deadline() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&dir.path().join("db"), CONFIG).unwrap();
-    let id = db.submit_local(WORKER, &ticket("a")).unwrap();
-    let next = db.submit_local(WORKER, &ticket("b")).unwrap();
+    let id = db.submit_local(WORKER, &ticket("a"), None).unwrap();
+    let next = db.submit_local(WORKER, &ticket("b"), None).unwrap();
     let now = now_ms();
     let lease = db
         .claim_pull(WORKER, &poll("a"), 1, || now)
@@ -334,7 +335,7 @@ fn restart_fences_active_sessions_and_preserves_cancellation() {
     let mut claims = Vec::new();
     for (slot, session) in [(1, "running"), (2, "cancelling")] {
         let ticket = ticket(session);
-        db.submit_local(WORKER, &ticket).unwrap();
+        db.submit_local(WORKER, &ticket, None).unwrap();
         let request = Poll {
             slot,
             ..poll(session)
@@ -345,7 +346,7 @@ fn restart_fences_active_sessions_and_preserves_cancellation() {
         }
         claims.push((request, lease));
     }
-    let queued = db.submit_local(WORKER, &ticket("queued")).unwrap();
+    let queued = db.submit_local(WORKER, &ticket("queued"), None).unwrap();
     drop(db);
     let db = Database::open(&path, CONFIG).unwrap();
     for (request, lease) in claims {
@@ -379,7 +380,7 @@ fn restart_fences_active_sessions_and_preserves_cancellation() {
 fn cancellation_wins_against_an_inflight_success() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&dir.path().join("db"), CONFIG).unwrap();
-    let id = db.submit_local(WORKER, &ticket("a")).unwrap();
+    let id = db.submit_local(WORKER, &ticket("a"), None).unwrap();
     let lease = db
         .claim_pull(WORKER, &poll("a"), 1, now_ms)
         .unwrap()
@@ -403,7 +404,7 @@ fn queue_deadline_excludes_controller_pause_and_applies_without_polls() {
         wait_ms: 100,
         ..ticket("a")
     };
-    let id = db.submit_local(WORKER, &local).unwrap();
+    let id = db.submit_local(WORKER, &local, None).unwrap();
     let view = db.job(id).unwrap().unwrap();
     assert_eq!(view.queue_budget_ms, Some(100));
     let start = u64::try_from(view.submitted_ms).unwrap();

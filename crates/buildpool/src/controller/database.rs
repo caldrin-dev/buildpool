@@ -25,6 +25,7 @@ mod logs;
 pub(super) mod maintenance;
 pub(super) mod observer;
 mod pull;
+pub(crate) use pull::Offer;
 mod schema;
 pub(super) mod submission;
 #[cfg(test)]
@@ -221,6 +222,7 @@ impl Database {
         ensure!(version <= 3, "database uses a newer schema version");
         conn.execute_batch(schema::SCHEMA)?;
         conn.execute_batch(pull::SCHEMA)?;
+        pull::migrate(&conn)?;
         conn.execute_batch(submission::SCHEMA)?;
         conn.execute_batch(super::fleet_runtime::SCHEMA)?;
         conn.execute_batch(super::fleet_replacement::SCHEMA)?;
@@ -604,9 +606,8 @@ impl Database {
                  WHERE (status='scheduling' OR (status='queued' AND NOT ?1))
                  AND NOT EXISTS (SELECT 1 FROM pull_jobs WHERE job_id=jobs.id) ORDER BY id",
             )?;
-            let rows = stmt.query_map([maintenance::admission_paused(conn)?], |row| {
-                row.get::<_, String>(0)
-            })?;
+            let paused = maintenance::admission_paused(conn)?;
+            let rows = stmt.query_map([paused], |row| row.get::<_, String>(0))?;
             let mut requests = Vec::new();
             for row in rows {
                 if let Ok(request) = serde_json::from_str::<Request>(&row?)
@@ -615,6 +616,7 @@ impl Database {
                     requests.push(request);
                 }
             }
+            requests.extend(pull::pending_remote(conn, paused, now_ms())?);
             Ok(requests)
         })
     }
