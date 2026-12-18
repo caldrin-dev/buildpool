@@ -104,7 +104,7 @@ someone signs in again.
 
 ```ini
 [profile buildpool]
-role_arn = arn:aws:iam::432314851952:role/buildpool
+role_arn = arn:aws:iam::<account-id>:role/buildpool
 source_profile = buildpool-operator
 region = us-east-2
 
