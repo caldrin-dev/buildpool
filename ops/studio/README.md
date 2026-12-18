@@ -85,7 +85,8 @@ newer dnsmasq. `guest-dns.sh` removes that dnsmasq and points the guest at
 the network's resolver from Lima's cloud-init data, which is fixed. The
 egress firewall allows DNS only to that address. The worker runs the script
 before it forwards the engine socket, so a mismatch stops the worker with a
-`guest-dns:` error in `~/Library/Logs/Buildpool/worker.log` and never serves jobs. The Linux
+`guest-dns:` error in the worker's error log under `~/Library/Logs/Buildpool`
+and never serves jobs. The Linux
 provisioner runs it before the bootstrap writes the firewall.
 `services.py install` copies the current worker scripts to an installed
 Studio. The worker uses them at its next start.

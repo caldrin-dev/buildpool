@@ -25,22 +25,23 @@ if [[ ! $resolver =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     exit 1
 fi
 
-changed=0
 if [[ $(dpkg-query -W -f '${Status}' dnsmasq 2>/dev/null || true) == "install ok installed" ]]; then
     # Colima rewrites resolv.conf while this package is installed.
     systemctl disable --now dnsmasq
-    DEBIAN_FRONTEND=noninteractive apt-get purge -y -q dnsmasq >/dev/null
-    changed=1
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 purge -y -q dnsmasq \
+        </dev/null >/dev/null
 fi
 want="nameserver $resolver"
 if [[ -L /etc/resolv.conf ]] || [[ $(grep '^nameserver' /etc/resolv.conf 2>/dev/null) != "$want" ]]; then
     printf '# Managed by Buildpool ops/studio/guest-dns.sh\n%s\n' "$want" >/etc/resolv.conf.buildpool
     mv -f /etc/resolv.conf.buildpool /etc/resolv.conf
-    changed=1
 fi
 
 if ((firewall)); then
-    rules=$(nft list chain inet buildpool egress_output)
+    if ! rules=$(nft list chain inet buildpool egress_output 2>/dev/null); then
+        echo "guest-dns: egress firewall is not loaded" >&2
+        exit 1
+    fi
     pattern="ip daddr (\\{ )?${resolver//./\\.}( \\})? meta l4proto \\{ tcp, udp \\} th dport 53 accept"
     if ! grep -Eq "$pattern" <<<"$rules"; then
         echo "guest-dns: egress firewall does not allow DNS to $resolver; reprovision the guest firewall" >&2
@@ -49,8 +50,13 @@ if ((firewall)); then
 fi
 
 # Docker copies resolv.conf into a host-network container when it starts.
-if ((changed)) && [[ -n $engine ]] && docker container inspect "$engine" >/dev/null 2>&1; then
-    docker restart "$engine" >/dev/null
+# Restart a running engine whose copy is stale. Leave a stopped one stopped:
+# its owner checks it before starting it.
+if [[ -n $engine ]] && [[ $(docker container inspect -f '{{.State.Running}}' "$engine" 2>/dev/null || true) == true ]]; then
+    copy=$(docker container inspect -f '{{.ResolvConfPath}}' "$engine")
+    if [[ $(grep '^nameserver' "$copy" 2>/dev/null) != "$want" ]]; then
+        docker restart "$engine" >/dev/null
+    fi
 fi
 
 if ! timeout 10 getent ahostsv4 registry-1.docker.io >/dev/null; then

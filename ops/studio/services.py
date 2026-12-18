@@ -251,7 +251,8 @@ def refresh_worker_scripts(source, base=BASE):
     # takes effect at the next restart or reboot without stopping the worker.
     if not (base / "run-worker.sh").exists():
         return
-    for name, mode in [("run-worker.sh", 0o700), ("guest-dns.sh", 0o600)]:
+    # run-worker.sh reads guest-dns.sh, so that one goes first.
+    for name, mode in [("guest-dns.sh", 0o600), ("run-worker.sh", 0o700)]:
         staged = base / (name + ".new")
         shutil.copyfile(source / name, staged)
         staged.chmod(mode)

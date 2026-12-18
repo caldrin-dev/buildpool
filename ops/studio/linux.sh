@@ -11,7 +11,11 @@ vm=(ssh -F "$COLIMA_HOME/_lima/colima-buildpool/ssh.config" lima-colima-buildpoo
 if test -e "$profile"; then
     colima status -p buildpool >/dev/null 2>&1 || colima start buildpool --activate=false
     "${vm[@]}" sudo bash -s -- dagger-engine < ops/studio/guest-dns.sh
-    "${vm[@]}" 'set -e; systemctl is-active buildpool-firewall buildpool-egress; test -S /var/lib/buildpool-engine/engine.sock; ! findmnt -t virtiofs'
+    # The engine creates its socket a few seconds after a restart. The loop runs in the guest.
+    # shellcheck disable=SC2016
+    "${vm[@]}" 'set -e; systemctl is-active buildpool-firewall buildpool-egress
+        for _ in $(seq 30); do test -S /var/lib/buildpool-engine/engine.sock && break; sleep 1; done
+        test -S /var/lib/buildpool-engine/engine.sock; ! findmnt -t virtiofs'
     exit 0
 fi
 colima start buildpool --activate=false --template=false --cpus 12 --memory 24 --disk 160 \
