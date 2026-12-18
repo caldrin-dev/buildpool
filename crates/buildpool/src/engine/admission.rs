@@ -1,8 +1,8 @@
 use super::{Connected, Pool};
 use crate::aws::Tunnel;
 use crate::config::Transport;
-use crate::dagger::Session;
 use crate::controller::pull::EgressGrant;
+use crate::dagger::Session;
 use crate::egress::{self, JobEgress};
 use crate::fleet::{self, Candidate, Target};
 use crate::queue::{Request, Ticket, milliseconds};

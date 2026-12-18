@@ -555,8 +555,7 @@ pub(super) fn consume(dir: &Path, ticket: &LocalTicket, id: i64) -> Result<Manif
     let (job, expires): (i64, u64) = serde_json::from_slice(&bounded(&dir.join("job"), 64)?)?;
     ensure!(job == id, "job identity mismatch");
     ensure!(now_ms() <= expires, "local authorization expired");
-    let expected: LocalTicket =
-        serde_json::from_slice(&bounded(&dir.join("ticket"), MAX_TICKET)?)?;
+    let expected: LocalTicket = serde_json::from_slice(&bounded(&dir.join("ticket"), MAX_TICKET)?)?;
     ensure!(&expected == ticket, "local ticket mismatch");
     let bytes = bounded(&dir.join("manifest"), MAX_MANIFEST)?;
     let manifest: Manifest = serde_json::from_slice(&bytes)?;

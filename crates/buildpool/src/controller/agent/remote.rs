@@ -29,7 +29,9 @@ pub(super) fn grant(
             "the controller sent no egress authorization for this job's allowed hosts; \
              leased AWS slots need a controller that issues it"
         ),
-        (None, Some(_)) => bail!("the controller sent egress authorization this job did not ask for"),
+        (None, Some(_)) => {
+            bail!("the controller sent egress authorization this job did not ask for")
+        }
     }
 }
 
@@ -153,8 +155,16 @@ mod tests {
             remote: None,
             egress: grant_sent.then(|| grant_value.clone()),
         };
-        assert!(grant(&lease(None, false), &none, timeout).unwrap().is_none());
-        assert!(grant(&lease(Some(&allow), true), &allow, timeout).unwrap().is_some());
+        assert!(
+            grant(&lease(None, false), &none, timeout)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            grant(&lease(Some(&allow), true), &allow, timeout)
+                .unwrap()
+                .is_some()
+        );
         // An older controller sends no grant: refuse cleanly.
         let refused = grant(&lease(Some(&allow), false), &allow, timeout).unwrap_err();
         assert!(refused.to_string().contains("no egress authorization"));

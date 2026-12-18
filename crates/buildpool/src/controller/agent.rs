@@ -121,9 +121,8 @@ pub async fn submit(
     let (submission, platform, wait_ms, budget) = admit(pool, submission)?;
     let root = spool::root(state)?;
     let leased = local(pool)?.leases_aws();
-    let stage = spawn_blocking(move || {
-        spool::Pending::stage(&root, submission, platform, wait_ms, leased)
-    });
+    let stage =
+        spawn_blocking(move || spool::Pending::stage(&root, submission, platform, wait_ms, leased));
     tokio::pin!(shutdown);
     let pending = tokio::select! {
         biased;
