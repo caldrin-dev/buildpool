@@ -140,8 +140,12 @@ stopped. Before starting the agent, drain the controller's macOS worker
 through the maintenance API, by its worker name, and wait until it runs no
 jobs. A
 controller and an agent at this version on the same Tart home share per-slot
-locks, so neither starts a guest on a slot the other holds, but a job sent to
-a held slot fails instead of waiting. An older controller takes no such locks.
+locks, so neither starts a guest on a slot the other holds. A controller sends
+the job to another free slot and retries a held one every few seconds until
+the job's queue deadline; if every slot stays held, the job fails with an
+error that names each held slot and the clone its holder recorded. An agent
+leases no work on a held slot, and treats a lock it cannot read as held. An
+older controller takes no such locks.
 Remove darwin identities before rolling a controller back to a version
 without them, which rejects them.
 

@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 
-TART = "/opt/homebrew/bin/tart"
+TART = os.environ.get("BUILDPOOL_TART", "/opt/homebrew/bin/tart")
 HOME = Path(os.environ.get("TART_HOME", "/Volumes/Containers/buildpool-tart"))
 CLONE = re.compile(r"bp-job-[0-9a-f]{32}")
 GUEST = r"""

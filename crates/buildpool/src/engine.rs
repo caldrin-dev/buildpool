@@ -35,6 +35,7 @@ pub struct Pool {
     storage: Option<Storage>,
     dagger: PathBuf,
     aws: OnceCell<Aws>,
+    tart: tart::Host,
 }
 
 /// One controller observation of managed AWS capacity.
@@ -83,7 +84,15 @@ impl Pool {
             storage: None,
             dagger,
             aws: OnceCell::new(),
+            tart: tart::Host::default(),
         })
+    }
+
+    /// Point Tart work at a test home and binary instead of the host's.
+    #[cfg(test)]
+    pub(crate) fn with_tart(mut self, home: PathBuf, binary: PathBuf) -> Self {
+        self.tart = tart::Host::new(home, binary);
+        self
     }
 
     /// Load worker settings and the optional egress signer from a config file.
@@ -137,6 +146,7 @@ impl Pool {
             storage,
             dagger,
             aws: OnceCell::new(),
+            tart: tart::Host::default(),
         })
     }
 
@@ -396,9 +406,17 @@ impl Pool {
         );
         let slot = self.slots.try_acquire_number(worker, number)?;
         // A supervisor left by a previous agent may still be stopping its
-        // guest. Lease nothing until it releases the Tart slot.
-        if worker.platform == "darwin/arm64" && tart::slot_held(&tart::home(), worker, number)? {
-            return Ok(None);
+        // guest. Lease nothing until it releases the Tart slot. A lock that
+        // cannot be read counts as held, so the agent keeps serving.
+        if slot.is_some() && worker.platform == "darwin/arm64" {
+            match self.tart.slot_hold(worker, number) {
+                Ok(tart::Hold::Free) => {}
+                Ok(tart::Hold::Held { .. }) => return Ok(None),
+                Err(error) => {
+                    eprintln!("buildpool: treating Tart slot {number} as held: {error:#}");
+                    return Ok(None);
+                }
+            }
         }
         Ok(slot)
     }
@@ -546,6 +564,7 @@ impl Pool {
                         transfer: None,
                     };
                     let run = tart::execute(
+                        &self.tart,
                         &job,
                         &slot,
                         &settings,

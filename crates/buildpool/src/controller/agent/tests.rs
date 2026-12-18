@@ -197,6 +197,31 @@ slots = 2"#;
     };
     assert!(admit(&pool, online).is_err());
     assert!(admit(&pool, submission(&root)).is_err());
+
+    // A macOS slot is a local file slot that also needs its Tart lock free.
+    use std::os::unix::fs::PermissionsExt;
+    let home = root.join("tart-home");
+    let locks = home.join("buildpool-slots");
+    fs::create_dir_all(&locks)?;
+    let pool = pool.with_tart(home, PathBuf::from("/nonexistent/tart"));
+    let worker = local(&pool)?;
+    assert_eq!(pool.reserve_local(worker, 2)?.unwrap().number, 2);
+    assert!(pool.reserve_local(worker, 3).is_err());
+    let path = locks.join("buildpool-golden-gate-2.lock");
+    let lock = fs::File::create(&path)?;
+    lock.lock()?;
+    assert!(
+        pool.reserve_local(worker, 2)?.is_none(),
+        "a supervisor holds it"
+    );
+    assert!(pool.reserve_local(worker, 1)?.is_some());
+    lock.unlock()?;
+    assert!(pool.reserve_local(worker, 2)?.is_some());
+    // An unreadable lock counts as held instead of stopping the agent.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
+    assert!(pool.reserve_local(worker, 2)?.is_none());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    assert!(pool.reserve_local(worker, 2)?.is_some());
     Ok(())
 }
 

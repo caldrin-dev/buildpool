@@ -38,48 +38,94 @@ pub(super) fn validate(job: &Job, config: &Config) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn home() -> PathBuf {
-    std::env::var_os("TART_HOME")
-        .unwrap_or_else(|| "/Volumes/Containers/buildpool-tart".into())
-        .into()
+/// Where Tart keeps its VMs, and Buildpool its slot locks and caches.
+#[derive(Clone, Debug)]
+pub(crate) struct Host {
+    home: PathBuf,
+    binary: PathBuf,
 }
 
-/// Whether a supervisor, or the VM it started, still holds this slot. Every
-/// Buildpool process sharing the Tart home shares these locks, so a restarted
-/// agent or a controller never starts a second guest on a busy slot.
-pub(super) fn slot_held(home: &Path, worker: &Worker, slot: u16) -> Result<bool> {
-    let base = base(worker).context("missing Tart base")?;
-    let path = home
-        .join("buildpool-slots")
-        .join(format!("{base}-{slot}.lock"));
-    let file = match std::fs::File::open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error).with_context(|| format!("opening {}", path.display())),
-    };
-    match file.try_lock() {
-        Ok(()) => Ok(false),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
-        Err(std::fs::TryLockError::Error(error)) => {
-            Err(error).with_context(|| format!("locking {}", path.display()))
+impl Default for Host {
+    fn default() -> Self {
+        Self {
+            home: std::env::var_os("TART_HOME")
+                .unwrap_or_else(|| "/Volumes/Containers/buildpool-tart".into())
+                .into(),
+            binary: "/opt/homebrew/bin/tart".into(),
         }
     }
 }
 
-fn driver() -> Command {
-    let mut cmd = Command::new("/usr/bin/python3");
-    cmd.env_clear()
-        .env("HOME", std::env::var_os("HOME").unwrap_or_default())
-        .env("PATH", "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("TART_HOME", home())
-        .env("TART_NO_AUTO_PRUNE", "1")
-        .args(["-I", "-c", include_str!("tart.py")]);
-    cmd
+/// Who holds a Tart slot's lock.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Hold {
+    Free,
+    /// A supervisor or its VM holds the slot. `clone` is the clone it
+    /// recorded, if any, so that an orphaned guest can be found and stopped.
+    Held {
+        clone: Option<String>,
+    },
 }
 
-pub(super) async fn ready(worker: &Worker) -> Result<()> {
+impl Host {
+    #[cfg(test)]
+    pub(crate) fn new(home: PathBuf, binary: PathBuf) -> Self {
+        Self { home, binary }
+    }
+
+    /// Whether a supervisor, or the VM it started, still holds this slot.
+    /// Every Buildpool process sharing the Tart home shares these locks, so a
+    /// restarted agent or a controller never starts a second guest on a busy
+    /// slot.
+    pub(super) fn slot_hold(&self, worker: &Worker, slot: u16) -> Result<Hold> {
+        let base = base(worker).context("missing Tart base")?;
+        let path = self
+            .home
+            .join("buildpool-slots")
+            .join(format!("{base}-{slot}.lock"));
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Hold::Free),
+            Err(error) => return Err(error).with_context(|| format!("opening {}", path.display())),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(Hold::Free),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(Hold::Held {
+                clone: recorded_clone(&file),
+            }),
+            Err(std::fs::TryLockError::Error(error)) => {
+                Err(error).with_context(|| format!("locking {}", path.display()))
+            }
+        }
+    }
+
+    fn driver(&self) -> Command {
+        let mut cmd = Command::new("/usr/bin/python3");
+        cmd.env_clear()
+            .env("HOME", std::env::var_os("HOME").unwrap_or_default())
+            .env("PATH", "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("TART_HOME", &self.home)
+            .env("BUILDPOOL_TART", &self.binary)
+            .env("TART_NO_AUTO_PRUNE", "1")
+            .args(["-I", "-c", include_str!("tart.py")]);
+        cmd
+    }
+}
+
+/// The clone name a holder recorded in its lock file. Read without the lock,
+/// so it can be stale or partly written; only a well-formed name is shown.
+fn recorded_clone(file: &std::fs::File) -> Option<String> {
+    use std::io::Read;
+    let mut record = String::new();
+    file.take(64).read_to_string(&mut record).ok()?;
+    let id = record.strip_prefix("bp-job-")?;
+    (id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(record)
+}
+
+pub(super) async fn ready(host: &Host, worker: &Worker) -> Result<()> {
     ensure!(cfg!(target_os = "macos"), "Tart requires a macOS host");
-    let status = driver()
+    let status = host
+        .driver()
         .arg(base(worker).context("missing Tart base")?)
         .kill_on_drop(true)
         .status()
@@ -114,6 +160,7 @@ fn request(
 }
 
 pub(super) async fn execute(
+    host: &Host,
     job: &Job,
     slot: &Slot,
     settings: &SourceSettings<'_>,
@@ -156,7 +203,7 @@ pub(super) async fn execute(
         std::fs::write(work.path().join("request"), serde_json::to_vec(&request)?)?;
         // EOF tells the supervisor to destroy its clone even if the controller exits.
         let child = process.insert(
-            driver()
+            host.driver()
                 .arg(base(&slot.worker).context("missing Tart base")?)
                 .arg(work.path())
                 .stdin(Stdio::piped())
@@ -368,13 +415,24 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let (bin, log) = fake_tart(tmp.path())?;
         let worker = worker();
-        assert!(!slot_held(tmp.path(), &worker, 1)?, "no lock file yet");
+        let host = Host::new(tmp.path().into(), bin.clone());
+        assert_eq!(host.slot_hold(&worker, 1)?, Hold::Free, "no lock file yet");
         let slots = tmp.path().join("buildpool-slots");
         std::fs::create_dir(&slots)?;
-        let lock = std::fs::File::create(slots.join("buildpool-golden-gate-1.lock"))?;
+        let path = slots.join("buildpool-golden-gate-1.lock");
+        let lock = std::fs::File::create(&path)?;
         lock.lock()?;
-        assert!(slot_held(tmp.path(), &worker, 1)?);
-        assert!(!slot_held(tmp.path(), &worker, 2)?);
+        assert_eq!(host.slot_hold(&worker, 1)?, Hold::Held { clone: None });
+        let clone = format!("bp-job-{}", "c".repeat(32));
+        for (record, shown) in [
+            (clone.as_str(), Some(clone.clone())),
+            ("bp-job-../../etc", None),
+            ("golden-gate", None),
+        ] {
+            std::fs::write(&path, record)?;
+            assert_eq!(host.slot_hold(&worker, 1)?, Hold::Held { clone: shown });
+        }
+        assert_eq!(host.slot_hold(&worker, 2)?, Hold::Free);
         let work = tmp.path().join("work");
         std::fs::create_dir(&work)?;
         std::fs::write(
@@ -394,7 +452,7 @@ mod tests {
         );
         assert!(!log.exists(), "no clone was created");
         lock.unlock()?;
-        assert!(!slot_held(tmp.path(), &worker, 1)?);
+        assert_eq!(host.slot_hold(&worker, 1)?, Hold::Free);
         Ok(())
     }
 
