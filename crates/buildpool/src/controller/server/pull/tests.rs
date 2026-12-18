@@ -293,6 +293,7 @@ async fn a_macos_identity_runs_only_its_own_platform_on_its_own_mac() {
         digest: "2".repeat(64),
         platform: "linux/arm64".into(),
         wait_ms: 60_000,
+        egress: None,
     };
     assert!(submitter.submit(&ticket).await.is_err());
     ticket.platform = "darwin/arm64".into();
