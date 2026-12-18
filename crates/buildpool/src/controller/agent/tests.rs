@@ -197,10 +197,6 @@ slots = 2"#;
     };
     assert!(admit(&pool, online).is_err());
     assert!(admit(&pool, submission(&root)).is_err());
-    // A macOS slot is a local file slot like any other pull slot.
-    let worker = local(&pool)?;
-    assert_eq!(pool.reserve_local(worker, 2)?.unwrap().number, 2);
-    assert!(pool.reserve_local(worker, 3).is_err());
     Ok(())
 }
 

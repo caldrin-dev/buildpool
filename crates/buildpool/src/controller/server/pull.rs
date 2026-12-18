@@ -4,7 +4,7 @@ use crate::{
     controller::pull::{Completion, Lease, LocalTicket, Poll, identifier},
     queue::now_ms,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Request, State},
@@ -128,15 +128,20 @@ impl PullListener {
             );
             // macOS guests run only on the agent's own Tart base, never on a
             // leased AWS slot, and a Mac runs at most two of them.
-            ensure!(
-                match worker.platform.as_str() {
-                    "linux/arm64" | "linux/amd64" => true,
-                    "darwin/arm64" =>
-                        worker.placement == Placement::Local && worker.slots.get() <= 2,
-                    _ => false,
-                },
-                "unsupported pull platform"
-            );
+            match worker.platform.as_str() {
+                "linux/arm64" | "linux/amd64" => {}
+                "darwin/arm64" => {
+                    ensure!(
+                        worker.placement == Placement::Local,
+                        "a darwin/arm64 pull worker must use local placement"
+                    );
+                    ensure!(
+                        worker.slots.get() <= 2,
+                        "a darwin/arm64 pull worker has at most two slots"
+                    );
+                }
+                _ => bail!("unsupported pull platform"),
+            }
             ensure!(
                 !worker.spot || worker.placement == Placement::Aws,
                 "only an AWS pull worker can use Spot capacity"

@@ -394,7 +394,13 @@ impl Pool {
             matches!(&self.slots, Slots::Files(_)),
             "a pull worker needs file slots"
         );
-        self.slots.try_acquire_number(worker, number)
+        let slot = self.slots.try_acquire_number(worker, number)?;
+        // A supervisor left by a previous agent may still be stopping its
+        // guest. Lease nothing until it releases the Tart slot.
+        if worker.platform == "darwin/arm64" && tart::slot_held(&tart::home(), worker, number)? {
+            return Ok(None);
+        }
+        Ok(slot)
     }
 
     pub(crate) async fn execute_ticket(
@@ -518,9 +524,9 @@ impl Pool {
                 .map(|_| format!("{}-slot-{}", slot.worker.name, slot.number));
 
             // On a worker crash or unconfirmed shutdown, the next poll must
-            // fail closed until local cleanup has been verified. A Tart
-            // supervisor destroys its own clone once its parent exits, so a
-            // macOS slot needs no marker, as on a controller.
+            // fail closed until local cleanup has been verified. A macOS slot
+            // needs no marker: its Tart slot lock stays held until the guest
+            // stops, and the slot's next supervisor deletes a leftover clone.
             let quarantine = if local_engine && session.is_some() {
                 let path = self.slots.quarantine_path(&slot.worker, slot.number)?;
                 std::fs::File::create_new(&path)?.sync_all()?;

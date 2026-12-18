@@ -251,15 +251,27 @@ async fn a_macos_identity_runs_only_its_own_platform_on_its_own_mac() {
         config.workers[0].slots = NonZeroU16::new(2).unwrap();
         config
     };
+    let refusal = async |config: PullListener| {
+        let Err(error) = config.bind("admin", None, None).await else {
+            panic!("policy accepted");
+        };
+        error.to_string()
+    };
     let mut aws = macos();
     aws.workers[0].placement = Placement::Aws;
-    assert!(aws.bind("admin", None, None).await.is_err());
+    assert_eq!(
+        refusal(aws).await,
+        "a darwin/arm64 pull worker must use local placement"
+    );
     let mut crowded = macos();
     crowded.workers[0].slots = NonZeroU16::new(3).unwrap();
-    assert!(crowded.bind("admin", None, None).await.is_err());
+    assert_eq!(
+        refusal(crowded).await,
+        "a darwin/arm64 pull worker has at most two slots"
+    );
     let mut foreign = macos();
     foreign.workers[0].platform = "windows/amd64".into();
-    assert!(foreign.bind("admin", None, None).await.is_err());
+    assert_eq!(refusal(foreign).await, "unsupported pull platform");
 
     let dir = tempfile::tempdir().unwrap();
     let app = test_state(dir.path());

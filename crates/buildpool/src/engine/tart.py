@@ -1,8 +1,10 @@
 """Embedded Tart supervisor. Only the lease's filtered snapshot and caches are shared."""
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -16,6 +18,7 @@ import uuid
 
 TART = "/opt/homebrew/bin/tart"
 HOME = Path(os.environ.get("TART_HOME", "/Volumes/Containers/buildpool-tart"))
+CLONE = re.compile(r"bp-job-[0-9a-f]{32}")
 GUEST = r"""
 import json, os, pathlib, shutil, subprocess, sys
 share = pathlib.Path('/Volumes/My Shared Files')
@@ -95,6 +98,41 @@ def mounts(base, request, tree):
     return result
 
 
+def claim(base, slot):
+    """Hold the slot for the whole run, so that no second guest starts on it."""
+    slots = HOME / "buildpool-slots"
+    slots.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(slots / f"{base}-{int(slot)}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    # Retry briefly: a scheduler's probe holds the lock for an instant.
+    for _ in range(20):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            time.sleep(0.1)
+    os.close(fd)
+    raise RuntimeError(f"Tart slot {slot} is still held by another supervisor")
+
+
+def record(lock, name):
+    os.ftruncate(lock, 0)
+    os.pwrite(lock, name.encode(), 0)
+    os.fsync(lock)
+
+
+def sweep(lock):
+    """Delete the clone that the slot's last holder recorded but never removed.
+
+    Holding the lock proves that no supervisor or VM still uses it. Clones
+    recorded nowhere, such as those of an older controller, are left alone.
+    """
+    stale = os.pread(lock, 64, 0).decode(errors="replace")
+    if CLONE.fullmatch(stale) and sp.run([TART, "get", stale], stdout=sp.DEVNULL,
+                                         stderr=sp.DEVNULL, timeout=30).returncode == 0:
+        tart("delete", stale)
+    record(lock, "")
+
+
 def regular(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -113,6 +151,8 @@ def export(artifact, destination):
 def run(base, work):
     request = json.loads((work / "request").read_text())
     job = request["job"]
+    lock = claim(base, request["slot"])
+    sweep(lock)
     source, result = work / "input", work / "result"
     source.mkdir()
     result.mkdir()
@@ -126,10 +166,15 @@ def run(base, work):
     # A disconnected datagram pair supplies no route to the host or other guests.
     nic, sink = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
     try:
+        # Record the clone before creating it, so that if this supervisor is
+        # killed the slot's next holder deletes it.
+        record(lock, name)
         tart("clone", base, name)
+        # Tart inherits the slot lock: the slot stays held while the VM runs,
+        # even if this supervisor dies first.
         vm = sp.Popen([TART, "run", name, "--no-graphics", "--no-audio", "--no-clipboard",
                         "--no-usb-accessories", f"--net-fd={nic.fileno()}", *shares],
-                       pass_fds=(nic.fileno(),), stdin=sp.DEVNULL)
+                       pass_fds=(nic.fileno(), lock), stdin=sp.DEVNULL)
         while vm.poll() is None and elapsed(start) < 180000:
             try:
                 ready = sp.run([TART, "exec", name, "/bin/test", "-r",
@@ -159,6 +204,7 @@ def run(base, work):
         nic.close()
         sink.close()
         tart("delete", name)
+        record(lock, "")
     # Guest files are untrusted. Read only after the VM has stopped.
     with regular(result / "exit") as data:
         reply["exit_code"] = int(data.read(8))

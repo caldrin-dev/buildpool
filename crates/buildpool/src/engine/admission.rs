@@ -252,6 +252,11 @@ impl Pool {
                 "Tart requires a local submission"
             );
             super::tart::ready(&slot.worker).await?;
+            ensure!(
+                !super::tart::slot_held(&super::tart::home(), &slot.worker, slot.number)?,
+                "Tart slot {} is still held by a stopping supervisor or another Buildpool process",
+                slot.number
+            );
             return Ok(Connected {
                 session: None,
                 _tunnel: None,

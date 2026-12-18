@@ -134,10 +134,16 @@ most two guests at a time. Its agent config holds one worker with
 controller's macOS rules: the configured base image, no network, caches under
 `/workspace` (kept per base, slot and submitting worktree, as on a
 controller), and a disposable clone per job that is deleted on completion or
-cancellation. Their output is spooled when the command finishes. Drain the
-controller's macOS worker before starting the agent, so the two never
-compete for guests. Remove darwin identities before rolling a controller
-back to a version without them, which rejects them.
+cancellation. Their output is spooled when the command finishes, so a
+cancelled or timed-out macOS job has no logs; its result says why it
+stopped. Before starting the agent, drain the controller's macOS worker
+through the maintenance API, by its worker name, and wait until it runs no
+jobs. A
+controller and an agent at this version on the same Tart home share per-slot
+locks, so neither starts a guest on a slot the other holds, but a job sent to
+a held slot fails instead of waiting. An older controller takes no such locks.
+Remove darwin identities before rolling a controller back to a version
+without them, which rejects them.
 
 On the Mac, use a dedicated config containing one static Mac Linux worker
 with a Unix socket, the macOS Tart worker above, or the leased AWS worker above. Drain the previous owner before transferring that engine.
