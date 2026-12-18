@@ -98,7 +98,7 @@ pub struct Completion {
     pub timing: crate::Timing,
 }
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use reqwest::Url;
 
 pub(crate) fn identifier(value: &str) -> bool {
@@ -106,6 +106,40 @@ pub(crate) fn identifier(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// A controller's non-success reply to a pull request.
+#[derive(Debug)]
+struct Refused(reqwest::StatusCode);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "pull request failed ({})", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// A controller that rejects a ticket asking for egress (400 from a release
+/// that does not know the field, 422 from one without a signer) gets an
+/// explanation. Other failures, such as an outage, read as they are.
+fn explain_refusal(ticket: &LocalTicket, error: anyhow::Error) -> anyhow::Error {
+    let rejected = error
+        .downcast_ref::<Refused>()
+        .is_some_and(|Refused(status)| {
+            matches!(
+                *status,
+                reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+            )
+        });
+    if ticket.egress.is_some() && rejected {
+        error.context(
+            "submitting a job with an egress allowlist for a leased AWS slot; \
+             the controller must issue egress authorization for pull leases",
+        )
+    } else {
+        error
+    }
 }
 
 /// Outbound client for the dedicated worker listener. Never follows redirects.
@@ -155,11 +189,9 @@ impl PullClient {
             .json(body)
             .send()
             .await?;
-        ensure!(
-            response.status().is_success(),
-            "pull request failed ({})",
-            response.status()
-        );
+        if !response.status().is_success() {
+            return Err(Refused(response.status()).into());
+        }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             ensure!(
@@ -185,14 +217,9 @@ impl PullClient {
     }
 
     pub async fn submit(&self, ticket: &LocalTicket) -> Result<i64> {
-        let submitted = self.post("/v1/local/submit", ticket).await;
-        if ticket.egress.is_some() {
-            return submitted.context(
-                "submitting a job with an egress allowlist for a leased AWS slot; \
-                 the controller must issue egress authorization for pull leases",
-            );
-        }
-        submitted
+        self.post("/v1/local/submit", ticket)
+            .await
+            .map_err(|error| explain_refusal(ticket, error))
     }
 
     pub async fn status(&self, ticket: &LocalTicket) -> Result<String> {

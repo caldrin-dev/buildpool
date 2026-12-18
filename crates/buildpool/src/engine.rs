@@ -1,6 +1,6 @@
 use crate::aws::{Aws, InstanceState, Tunnel};
 use crate::dagger::{self, Session, SourceSettings};
-use crate::egress::Egress;
+use crate::egress::{self, Egress};
 use crate::fleet::{self, Inventory, Target};
 use crate::queue::{Request, Ticket, milliseconds, now_ms};
 use crate::slots::{Slot, Slots};
@@ -30,6 +30,8 @@ pub struct Pool {
     readiness: Option<readiness::Readiness>,
     config: Config,
     egress: Option<Egress>,
+    /// A pull agent's pinned trust for the egress of leased AWS slots.
+    leased_egress: Option<egress::Pinned>,
     slots: Slots,
     source_files: Option<SourceFiles>,
     storage: Option<Storage>,
@@ -81,6 +83,7 @@ impl Pool {
             config,
             readiness: None,
             egress: None,
+            leased_egress: None,
             slots: Slots::open(state)?,
             source_files: None,
             storage: None,
@@ -97,6 +100,11 @@ impl Pool {
             .with_context(|| format!("validating {}", path.display()))?;
         let mut pool = Self::new(config.pool, state, dagger)?;
         pool.egress = config.egress.map(Egress::load).transpose()?;
+        pool.leased_egress = config
+            .leased_egress
+            .as_ref()
+            .map(egress::Pinned::load)
+            .transpose()?;
         Ok(pool)
     }
 
@@ -135,6 +143,7 @@ impl Pool {
             readiness: readiness::Readiness::load(&config.pool, workspace_root)?,
             config: config.pool,
             egress,
+            leased_egress: None,
             slots: Slots::Sqlite(database),
             source_files,
             storage,
@@ -249,6 +258,17 @@ impl Pool {
     }
 
     pub(crate) fn prepare(&self, job: &mut Job, options: &RunOptions) -> Result<()> {
+        self.prepare_for(job, options, false)
+    }
+
+    /// `leased`: a pull agent will run the job on an AWS slot its controller
+    /// leases, with egress credentials that controller signs.
+    pub(crate) fn prepare_for(
+        &self,
+        job: &mut Job,
+        options: &RunOptions,
+        leased: bool,
+    ) -> Result<()> {
         ensure!(
             !job.argv.is_empty() && !job.argv[0].is_empty(),
             "a command is required"
@@ -281,14 +301,22 @@ impl Pool {
                 || job.network.build == Network::None {},
             "a job with an image has no build step, so its build network must be none"
         );
+        let allows_hosts =
+            job.network.run != Network::None {} || job.network.build != Network::None {};
         // A pull agent leasing AWS slots receives each job's credentials from
-        // its controller instead of holding the key.
-        ensure!(
-            self.egress.is_some()
-                || self.workers().iter().any(Worker::leases_aws)
-                || (job.network.run == Network::None {} && job.network.build == Network::None {}),
-            "Buildpool requires an egress signing key for jobs that allow hosts"
-        );
+        // its controller and checks them against its pinned public key.
+        if leased {
+            ensure!(
+                self.leased_egress.is_some() || !allows_hosts,
+                "a pull agent leasing AWS slots needs [leased_egress] public_key, \
+                 the controller's egress public key, for jobs that allow hosts"
+            );
+        } else {
+            ensure!(
+                self.egress.is_some() || !allows_hosts,
+                "Buildpool requires an egress signing key for jobs that allow hosts"
+            );
+        }
         ensure!(
             !job.env
                 .keys()

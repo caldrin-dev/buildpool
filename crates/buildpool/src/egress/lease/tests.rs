@@ -1,5 +1,5 @@
 use super::*;
-use crate::egress::tests::fixture;
+use crate::egress::{TOKEN_GRACE, tests::fixture};
 use ed25519_dalek::SigningKey;
 
 fn allow(hosts: &[&str]) -> Network {
@@ -14,6 +14,13 @@ fn networks(run: Network, build: Network) -> Networks {
 
 fn signer(directory: &tempfile::TempDir) -> Egress {
     Egress::load(fixture(directory.path())).unwrap()
+}
+
+/// What an agent configured for this controller pins.
+fn pinned(signer: &Egress) -> Pinned {
+    let pinned = crate::egress::tests::pinned();
+    assert_eq!(pinned.key, signer.key.verifying_key());
+    pinned
 }
 
 const TIMEOUT: Duration = Duration::from_secs(600);
@@ -67,8 +74,13 @@ fn the_controller_signs_exactly_the_ticket_for_that_job_and_its_timeout() {
     assert_eq!(claims.job, "42");
     assert_eq!(claims.attempt, 1);
     assert_eq!(claims.hosts, ["index.crates.io", "static.crates.io"]);
+    // Signed at claim time: the timeout, the leased setup budget and the
+    // grace, so setup never eats into the job's own timeout.
     let lifetime = claims.expires_at - before;
-    assert!((900..=902).contains(&lifetime), "{lifetime}");
+    let expected = (TIMEOUT + LEASED_SETUP + TOKEN_GRACE).as_secs();
+    assert!((expected..=expected + 2).contains(&lifetime), "{lifetime}");
+    // A grant used at the end of the setup budget still covers the timeout.
+    assert!(claims.expires_at >= before + (LEASED_SETUP + TIMEOUT).as_secs());
     // Tokens never appear in debug output.
     assert!(!format!("{grant:?}").contains(grant.run.as_ref().unwrap()));
 }
@@ -77,9 +89,10 @@ fn the_controller_signs_exactly_the_ticket_for_that_job_and_its_timeout() {
 fn the_agent_accepts_a_grant_for_its_own_job() {
     let directory = tempfile::tempdir().unwrap();
     let signer = signer(&directory);
+    let pinned = pinned(&signer);
     let network = networks(allow(&["index.crates.io"]), allow(&["example.org"]));
     let grant = signer.grant(&job_request(&network), 42).unwrap();
-    let (egress, attestation) = accept(&grant, &network, "42", 1, TIMEOUT).unwrap();
+    let (egress, attestation) = accept(&grant, Some(&pinned), &network, "42", 1, TIMEOUT).unwrap();
     let run = egress.run.as_ref().unwrap();
     assert_eq!(&run.token, grant.run.as_ref().unwrap());
     assert!(egress.build.is_some());
@@ -93,13 +106,51 @@ fn the_agent_accepts_a_grant_for_its_own_job() {
 }
 
 #[test]
+fn unsorted_and_duplicate_job_hosts_match_their_canonical_grant() {
+    let directory = tempfile::tempdir().unwrap();
+    let signer = signer(&directory);
+    let pinned = pinned(&signer);
+    let job = networks(
+        allow(&["static.crates.io", "index.crates.io", "static.crates.io"]),
+        Network::None {},
+    );
+    let sorted = networks(
+        allow(&["index.crates.io", "static.crates.io"]),
+        Network::None {},
+    );
+    for asked in [&job, &sorted] {
+        let grant = signer.grant(&job_request(asked), 42).unwrap();
+        let (egress, _) = accept(&grant, Some(&pinned), &job, "42", 1, TIMEOUT).unwrap();
+        assert!(egress.run.is_some());
+    }
+}
+
+#[test]
+fn timeouts_at_both_bounds_are_signed_and_accepted() {
+    let directory = tempfile::tempdir().unwrap();
+    let signer = signer(&directory);
+    let pinned = pinned(&signer);
+    let network = networks(allow(&["index.crates.io"]), Network::None {});
+    for timeout in [
+        Duration::from_millis(1),
+        Duration::from_millis(MAX_TIMEOUT_MS),
+    ] {
+        let asked = request(&network, timeout).unwrap().unwrap();
+        asked.validate().unwrap();
+        let grant = signer.grant(&asked, 42).unwrap();
+        accept(&grant, Some(&pinned), &network, "42", 1, timeout).unwrap();
+    }
+}
+
+#[test]
 fn the_agent_refuses_a_grant_that_does_not_match_its_job() {
     let directory = tempfile::tempdir().unwrap();
     let signer = signer(&directory);
+    let pinned = pinned(&signer);
     let network = networks(allow(&["index.crates.io"]), Network::None {});
     let grant = signer.grant(&job_request(&network), 42).unwrap();
     let refused = |grant: &EgressGrant, network: &Networks, job: &str, attempt: u16| {
-        accept(grant, network, job, attempt, TIMEOUT).is_err()
+        accept(grant, Some(&pinned), network, job, attempt, TIMEOUT).is_err()
     };
     // A controller widening the hosts, or signing another phase.
     let wider = networks(
@@ -118,10 +169,6 @@ fn the_agent_refuses_a_grant_that_does_not_match_its_job() {
     let mut missing = grant.clone();
     missing.run = None;
     assert!(refused(&missing, &network, "42", 1));
-    // Tokens signed by another key than the one the proxy will attest.
-    let mut forged = grant.clone();
-    forged.key = STANDARD.encode(SigningKey::from_bytes(&[3; 32]).verifying_key().as_bytes());
-    assert!(refused(&forged, &network, "42", 1));
     let mut short_key = grant.clone();
     short_key.key = STANDARD.encode([1; 16]);
     assert!(refused(&short_key, &network, "42", 1));
@@ -133,20 +180,98 @@ fn the_agent_refuses_a_grant_that_does_not_match_its_job() {
 }
 
 #[test]
-fn the_agent_refuses_expired_or_overlong_credentials() {
+fn the_agent_trusts_only_its_pinned_key_and_proxy() {
     let directory = tempfile::tempdir().unwrap();
     let signer = signer(&directory);
+    let pinned = pinned(&signer);
+    let network = networks(allow(&["index.crates.io"]), Network::None {});
+    let grant = signer.grant(&job_request(&network), 42).unwrap();
+    let error = |grant: &EgressGrant, pinned: Option<&Pinned>| {
+        format!(
+            "{:#}",
+            accept(grant, pinned, &network, "42", 1, TIMEOUT).unwrap_err()
+        )
+    };
+    // A controller substituting its own key and tokens signed with it.
+    let other = SigningKey::from_bytes(&[3; 32]);
+    let hosts = vec!["index.crates.io".to_owned()];
+    let expires_at = now() + TIMEOUT.as_secs() + 60;
+    let substituted = EgressGrant {
+        key: STANDARD.encode(other.verifying_key().as_bytes()),
+        run: Some(egress_token::sign(
+            &egress_token::Claims {
+                job: "42".into(),
+                attempt: 1,
+                hosts: hosts.clone(),
+                expires_at,
+            },
+            &other,
+        )),
+        ..grant.clone()
+    };
+    assert!(error(&substituted, Some(&pinned)).contains("public_key this agent trusts"));
+    // The pinned key named, but tokens signed by another key.
+    let forged = EgressGrant {
+        key: grant.key.clone(),
+        ..substituted
+    };
+    assert!(error(&forged, Some(&pinned)).contains("refusing"));
+    // A proxy on another host or port, or with another scheme.
+    for proxy in [
+        "http://10.87.0.2:3128/",
+        "http://buildpool-i-0123456789abcdef0.example.ts.net:3128/",
+        "http://10.87.0.1:8080/",
+        "https://10.87.0.1:3128/",
+    ] {
+        let redirected = EgressGrant {
+            proxy: proxy.into(),
+            ..grant.clone()
+        };
+        assert!(
+            accept(&redirected, Some(&pinned), &network, "42", 1, TIMEOUT).is_err(),
+            "{proxy}"
+        );
+    }
+    // An agent without a pinned key refuses every grant.
+    assert!(error(&grant, None).contains("[leased_egress] public_key"));
+    assert!(
+        Pinned::load(&LeasedEgressSettings {
+            public_key: "not base64".into(),
+            proxy: "http://10.87.0.1:3128".into(),
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn the_agent_refuses_expired_short_or_overlong_credentials() {
+    let directory = tempfile::tempdir().unwrap();
+    let signer = signer(&directory);
+    let pinned = pinned(&signer);
     let network = networks(allow(&["index.crates.io"]), Network::None {});
     let hosts = vec!["index.crates.io".to_owned()];
     let with_expiry = |expires_at| EgressGrant {
         run: Some(signer.sign(&hosts, "42", 1, expires_at)),
         ..signer.grant(&job_request(&network), 42).unwrap()
     };
-    let expired = with_expiry(now() - 1);
-    assert!(accept(&expired, &network, "42", 1, TIMEOUT).is_err());
-    // A lease credential may not outlive the job's own timeout and grace.
-    let overlong = with_expiry(now() + 3 * 86_400);
-    assert!(accept(&overlong, &network, "42", 1, TIMEOUT).is_err());
-    let fitting = with_expiry(now() + TIMEOUT.as_secs());
-    assert!(accept(&fitting, &network, "42", 1, TIMEOUT).is_ok());
+    let accepted = |expires_at| {
+        accept(
+            &with_expiry(expires_at),
+            Some(&pinned),
+            &network,
+            "42",
+            1,
+            TIMEOUT,
+        )
+        .is_ok()
+    };
+    assert!(!accepted(now() - 1));
+    // Credentials that would lapse before the job's timeout.
+    assert!(!accepted(now() + TIMEOUT.as_secs() - 30));
+    // A lease credential may not outlive what a claim made now could sign.
+    assert!(!accepted(now() + 3 * 86_400));
+    let longest = (TIMEOUT + LEASED_SETUP + TOKEN_GRACE + CLOCK_SKEW).as_secs();
+    assert!(!accepted(now() + longest + 5));
+    assert!(accepted(now() + longest - 5));
+    assert!(accepted(now() + TIMEOUT.as_secs() + 5));
 }

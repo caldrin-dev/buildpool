@@ -301,8 +301,14 @@ impl Pool {
                 }
                 let (authorization, attestation) = match (granted, &self.egress) {
                     (Some(grant), _) => {
-                        let (authorization, attestation) =
-                            egress::accept(grant, &job.network, job_id, attempt, job_timeout)?;
+                        let (authorization, attestation) = egress::accept(
+                            grant,
+                            self.leased_egress.as_ref(),
+                            &job.network,
+                            job_id,
+                            attempt,
+                            job_timeout,
+                        )?;
                         (authorization, Some(attestation))
                     }
                     (None, Some(egress)) => (

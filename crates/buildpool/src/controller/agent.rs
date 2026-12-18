@@ -105,7 +105,7 @@ fn admit(pool: &Pool, submission: Submission) -> Result<(Submission, String, u64
         "local timeout exceeds one day"
     );
     let budget = options.wait_for_slot + options.timeout + Duration::from_secs(60);
-    pool.prepare(&mut submission.job, options)?;
+    pool.prepare_for(&mut submission.job, options, worker.leases_aws())?;
     Ok((submission, platform, wait_ms, budget))
 }
 
@@ -251,7 +251,7 @@ async fn assigned(
         let id = lease.job_id;
         let manifest = spawn_blocking(move || spool::consume(&local, &ticket, id)).await??;
         let Submission { mut job, options } = manifest.submission;
-        pool.prepare(&mut job, &options)?;
+        pool.prepare_for(&mut job, &options, worker.leases_aws())?;
         ensure!(
             !cancellation.is_cancelled() && spool::alive(&dir) && client.renew(&lease).await?,
             "lease no longer valid"

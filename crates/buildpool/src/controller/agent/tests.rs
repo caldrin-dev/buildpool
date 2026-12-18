@@ -82,6 +82,35 @@ fn local_authorization_binds_snapshot_and_job_once() -> Result<()> {
 }
 
 #[test]
+fn a_leased_ticket_carries_the_largest_allowlist_through_the_spool() -> Result<()> {
+    let tmp = fixture()?;
+    let root = tmp.path().canonicalize()?;
+    let spool = spool::root(&root)?;
+    let network = Networks {
+        run: crate::egress::tests::largest_allowlist('r'),
+        build: crate::egress::tests::largest_allowlist('b'),
+    };
+    let job = || {
+        let mut job = submission(&root);
+        job.job.network = network.clone();
+        job
+    };
+    let local = spool::Pending::stage(&spool, job(), "linux/arm64".into(), 60_000, false)?;
+    assert!(local.ticket.egress.is_none());
+    let leased = spool::Pending::stage(&spool, job(), "linux/arm64".into(), 60_000, true)?;
+    let timeout = RunOptions::default().timeout;
+    assert_eq!(
+        leased.ticket.egress,
+        crate::egress::request(&network, timeout)?
+    );
+    let dir = spool.join(&leased.ticket.handle);
+    assert_eq!(spool::ticket(&dir)?, leased.ticket);
+    leased.bind(13)?;
+    spool::consume(&dir, &leased.ticket, 13)?;
+    Ok(())
+}
+
+#[test]
 fn changed_snapshot_or_manifest_cannot_be_consumed() -> Result<()> {
     let tmp = fixture()?;
     let root = tmp.path().canonicalize()?;

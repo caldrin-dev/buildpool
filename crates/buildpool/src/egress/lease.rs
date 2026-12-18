@@ -1,18 +1,24 @@
 //! Egress for AWS slots leased to pull agents. Workers' proxies trust only the
 //! controller's key, so the controller signs a leased job's credentials. The
-//! agent checks them against its own spooled job before use, so a controller
-//! cannot widen what the job reaches and the agent never holds the key.
+//! agent never holds the private key. It pins the controller's public key and
+//! the workers' proxy in its own config, and checks each token against its
+//! own spooled job before use. A controller therefore cannot widen a job's
+//! hosts, substitute a key or redirect the proxy. What stays trusted: the
+//! controller with that key, and each worker's bootstrap, which configures
+//! its proxy to trust the key.
 use super::{
     Attestation, Egress, JobEgress, ProxyAccess, access, canonical, expires_at, proxy_url,
 };
 use crate::{
     Network, Networks,
+    config::LeasedEgressSettings,
     controller::pull::{EgressGrant, EgressRequest},
     egress_token,
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::VerifyingKey;
+use reqwest::Url;
 use std::time::Duration;
 
 /// Pull work is never retried, so a leased execution is always attempt 1.
@@ -20,6 +26,38 @@ const LEASED_ATTEMPT: u16 = 1;
 /// How far the agent's clock may trail the controller's.
 const CLOCK_SKEW: Duration = Duration::from_secs(60);
 const MAX_TIMEOUT_MS: u64 = 86_400_000;
+/// Time a leased job may spend between its claim and its command: renewals,
+/// reading the spooled snapshot, opening the session and uploading source.
+/// Leased credentials are signed at claim time, so they carry this on top of
+/// the job's timeout and the usual grace.
+const LEASED_SETUP: Duration = Duration::from_secs(15 * 60);
+
+/// What a pull agent leasing AWS slots trusts for egress: the controller's
+/// public key and the workers' proxy, both from the agent's own config.
+#[derive(Debug)]
+pub(crate) struct Pinned {
+    proxy: Url,
+    key: VerifyingKey,
+}
+
+impl Pinned {
+    pub(crate) fn load(settings: &LeasedEgressSettings) -> Result<Self> {
+        Ok(Self {
+            proxy: proxy_url(&settings.proxy)?,
+            key: public_key(&settings.public_key).context("invalid [leased_egress] public_key")?,
+        })
+    }
+}
+
+/// A standard base64 Ed25519 public key.
+fn public_key(value: &str) -> Result<VerifyingKey> {
+    let key: [u8; 32] = STANDARD
+        .decode(value)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .context("invalid egress public key")?;
+    VerifyingKey::from_bytes(&key).context("invalid egress public key")
+}
 
 fn allows_hosts(network: &Networks) -> bool {
     network.run != Network::None {} || network.build != Network::None {}
@@ -55,11 +93,11 @@ impl EgressRequest {
 
 impl Egress {
     /// Signs one leased job's egress: exactly the hosts its ticket asked for
-    /// per phase, the job's only attempt, valid for its timeout plus the usual
-    /// grace from now.
+    /// per phase, the job's only attempt, valid from now for its timeout, the
+    /// leased setup time and the usual grace.
     pub(crate) fn grant(&self, request: &EgressRequest, job: i64) -> Result<EgressGrant> {
         request.validate()?;
-        let expires_at = expires_at(Duration::from_millis(request.timeout_ms))?;
+        let expires_at = expires_at(Duration::from_millis(request.timeout_ms) + LEASED_SETUP)?;
         let job = job.to_string();
         let sign = |network: &Network| match network {
             Network::Allow { hosts } => {
@@ -77,35 +115,45 @@ impl Egress {
 }
 
 /// Checks a grant against the job this agent is about to run and turns it
-/// into proxy access. Each token must verify under the grant's key, name this
-/// job and attempt, carry exactly the job's hosts for its phase, and expire no
-/// later than the job's own timeout allows. The worker's proxy must then
-/// attest the same key before the job starts.
+/// into proxy access. The grant must name the pinned key and proxy. Each
+/// token must verify under that key, name this job and attempt, carry exactly
+/// the job's hosts for its phase, last at least the job's timeout from now,
+/// and expire no later than a claim made now could sign. An agent clock more
+/// than a minute behind the controller's refuses every grant: it fails
+/// closed. The worker's proxy must then attest the same key before the job
+/// starts.
 pub(crate) fn accept(
     grant: &EgressGrant,
+    pinned: Option<&Pinned>,
     network: &Networks,
     job: &str,
     attempt: u16,
     timeout: Duration,
 ) -> Result<(JobEgress, Attestation)> {
-    let proxy = proxy_url(&grant.proxy)?;
-    let key: [u8; 32] = STANDARD
-        .decode(&grant.key)
-        .ok()
-        .and_then(|bytes| bytes.try_into().ok())
-        .context("invalid egress public key")?;
-    let key = VerifyingKey::from_bytes(&key).context("invalid egress public key")?;
+    let Pinned { proxy, key } = pinned.context(
+        "this agent has no [leased_egress] public_key, so it cannot check the \
+         controller's egress authorization for jobs that allow hosts",
+    )?;
+    ensure!(
+        public_key(&grant.key)? == *key,
+        "the controller's egress key is not the [leased_egress] public_key this agent trusts"
+    );
+    ensure!(
+        proxy_url(&grant.proxy)? == *proxy,
+        "the controller named an egress proxy other than this agent's [leased_egress] proxy"
+    );
     let now = egress_token::unix_now()
         .context("the system clock reads before the Unix epoch")?
         .as_secs();
-    let latest = expires_at(timeout.saturating_add(CLOCK_SKEW))?;
+    let earliest = now.saturating_add(timeout.as_secs());
+    let latest = expires_at(timeout.saturating_add(LEASED_SETUP + CLOCK_SKEW))?;
     let phase = |network: &Network, token: Option<&String>| -> Result<Option<ProxyAccess>> {
         let (hosts, token) = match (network, token) {
             (Network::None {}, None) => return Ok(None),
             (Network::Allow { hosts }, Some(token)) => (canonical(hosts), token),
             _ => bail!("egress authorization does not match this job's networks"),
         };
-        let claims = egress_token::verify(token, &key, now)
+        let claims = egress_token::verify(token, key, now)
             .map_err(anyhow::Error::new)
             .context("refusing the controller's egress authorization")?;
         ensure!(
@@ -116,13 +164,17 @@ pub(crate) fn accept(
             claims.expires_at <= latest,
             "egress authorization outlives this job's timeout"
         );
-        access(&proxy, &hosts, token.clone()).map(Some)
+        ensure!(
+            claims.expires_at >= earliest,
+            "egress authorization would lapse before this job's timeout"
+        );
+        access(proxy, &hosts, token.clone()).map(Some)
     };
     let egress = JobEgress {
         run: phase(&network.run, grant.run.as_ref())?,
         build: phase(&network.build, grant.build.as_ref())?,
     };
-    Ok((egress, Attestation::new(&proxy, &key)?))
+    Ok((egress, Attestation::new(proxy, key)?))
 }
 
 #[cfg(test)]

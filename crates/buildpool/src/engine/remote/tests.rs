@@ -157,7 +157,7 @@ fn leased(database: &crate::controller::Database) -> crate::controller::pull::Le
     database
         .submit_local(worker, &ticket, Some(Market::OnDemand))
         .unwrap();
-    let (job, _) = database
+    let (job, ..) = database
         .pull_waiting(worker, "linux/amd64")
         .unwrap()
         .unwrap();

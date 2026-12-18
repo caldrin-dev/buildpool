@@ -65,7 +65,7 @@ fn a_normal_completion_needs_no_drain_verification_under_rollout() {
     db.submit_local(WORKER, &other, Some(Market::Spot)).unwrap();
     let mut second = poll("b");
     second.slot = 2;
-    let (job, _) = db.pull_waiting(WORKER, PLATFORM).unwrap().unwrap();
+    let (job, ..) = db.pull_waiting(WORKER, PLATFORM).unwrap().unwrap();
     db.claim_remote_pull(WORKER, 8, &second, 8, Some((job, &[offer()])), now_ms)
         .unwrap()
         .unwrap();
@@ -103,9 +103,11 @@ fn waiting_demand_keeps_its_market_and_age_and_is_capped_per_identity() {
         Ok(())
     })
     .unwrap();
-    let (_, waiting) = db.pull_waiting(WORKER, PLATFORM).unwrap().unwrap();
+    let (_, waiting, egress) = db.pull_waiting(WORKER, PLATFORM).unwrap().unwrap();
     assert!(waiting.spot && waiting.age_seconds() >= 120);
     assert_eq!(waiting.submitted_ms, submitted);
+    // The ticket asks for no egress, so a controller without a signer serves it.
+    assert!(!egress);
     // No agent has polled yet, so nothing scales.
     assert!(db.pending().unwrap().is_empty());
     let mut second = ticket();
@@ -200,7 +202,7 @@ fn all_leases(db: &Database) -> i64 {
 /// Claims as the server does: offers are made for the ticket `pull_waiting` chose.
 fn claim(db: &Database, session: &str, offers: &[Offer]) -> Option<Lease> {
     let waiting = db.pull_waiting(WORKER, PLATFORM).unwrap();
-    let waiting = waiting.map(|(job, _)| (job, offers));
+    let waiting = waiting.map(|(job, ..)| (job, offers));
     db.claim_remote_pull(WORKER, 8, &poll(session), 8, waiting, now_ms)
         .unwrap()
 }
@@ -215,7 +217,7 @@ fn demand_excludes_running_leases_and_stops_when_agents_stop_polling() {
         db.submit_local(WORKER, &queued, Some(Market::Spot))
             .unwrap();
     }
-    let (job, _) = db.pull_waiting(WORKER, PLATFORM).unwrap().unwrap();
+    let (job, ..) = db.pull_waiting(WORKER, PLATFORM).unwrap().unwrap();
     db.claim_remote_pull(WORKER, 2, &poll("p"), 8, Some((job, &[offer()])), now_ms)
         .unwrap()
         .unwrap();

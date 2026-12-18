@@ -23,7 +23,7 @@ const PROXY_USER: &str = "buildpool";
 pub(crate) const RUN_PROXY_ENV: &str = "BUILDPOOL_RUN_EGRESS";
 
 mod lease;
-pub(crate) use lease::{accept, request};
+pub(crate) use lease::{Pinned, accept, request};
 
 pub(crate) struct Egress {
     proxy: Url,
@@ -288,6 +288,27 @@ pub(crate) mod tests {
             signing_key,
             proxy: "http://10.87.0.1:3128".into(),
         }
+    }
+
+    /// The agent's pin for the fixture's key and default proxy.
+    pub(crate) fn pinned() -> Pinned {
+        Pinned::load(&crate::config::LeasedEgressSettings {
+            public_key: STANDARD
+                .encode(SigningKey::from_bytes(&[9; 32]).verifying_key().as_bytes()),
+            proxy: "http://10.87.0.1:3128".into(),
+        })
+        .unwrap()
+    }
+
+    /// The largest allowlist a network accepts: 32 hosts, 2048 bytes in all.
+    pub(crate) fn largest_allowlist(prefix: char) -> Network {
+        let hosts: Vec<String> = (0..32)
+            .map(|i| format!("{prefix}{i:02}{}.example", "a".repeat(53)))
+            .collect();
+        assert_eq!(hosts.iter().map(String::len).sum::<usize>(), 2048);
+        let network = Network::Allow { hosts };
+        network.validate().unwrap();
+        network
     }
 
     fn allow(hosts: &[&str]) -> Network {

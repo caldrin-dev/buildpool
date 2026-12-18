@@ -196,6 +196,32 @@ impl Database {
         })
     }
 
+    /// Fails a job the controller claimed but cannot hand out, such as a
+    /// leased job it can no longer sign egress for, and frees its slots at
+    /// once. Returns whether the lease was still active.
+    pub(crate) fn fail_pull(
+        &self,
+        worker: &str,
+        lease: &Lease,
+        reason: &str,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<bool> {
+        let failed = self.timed_transaction(clock, |tx, now| {
+            if !matches!(lookup(tx, worker, lease, now)?, State::Active) {
+                return Ok(false);
+            }
+            let id = lease.job_id;
+            record(tx, id, now, Outcome::InfrastructureError, Timing::default())?;
+            release(tx, id, None, false)?;
+            finish_in(tx, id, Err(anyhow!("{reason}")), false, now)?;
+            Ok(true)
+        })?;
+        if failed {
+            self.notify().notify_waiters();
+        }
+        Ok(failed)
+    }
+
     pub(crate) fn complete_pull(
         &self,
         worker: &str,
