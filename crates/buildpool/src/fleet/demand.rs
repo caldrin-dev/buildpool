@@ -1,11 +1,6 @@
 //! Assign queued AWS demand to fixed instances and fleets.
-use super::{AwsView, allows_on_demand};
-use crate::{
-    Market,
-    aws::InstanceState,
-    config::{AwsConfig, Transport},
-    queue::Request,
-};
+use super::{AwsView, allows_on_demand, reachable, spot_first};
+use crate::{Market, aws::InstanceState, config::AwsConfig, queue::Request};
 
 #[derive(Clone, Copy)]
 pub(super) struct Capacity {
@@ -55,13 +50,6 @@ impl Demand {
     }
 }
 
-/// Whether `request` may count toward an entry on `transport`. A pull lease
-/// reaches its engine over Tailscale only, as `Pool::pull_offers` requires, so
-/// pull demand never scales an entry behind SSM. Push demand reaches both.
-fn reachable(request: &Request, transport: Transport<'_>) -> bool {
-    !request.pull || matches!(transport, Transport::Tailscale(_))
-}
-
 pub(super) fn assign(
     requests: &[Request],
     config: &AwsConfig,
@@ -72,6 +60,7 @@ pub(super) fn assign(
     let mut instances: Vec<Demand> = view.instances.iter().map(|_| Demand::default()).collect();
     let mut fleets: Vec<Demand> = view.fleets.iter().map(|_| Demand::default()).collect();
     for request in requests {
+        let spot_first = spot_first(config, request);
         let group_choices: Vec<usize> = view
             .fleets
             .iter()
@@ -92,11 +81,7 @@ pub(super) fn assign(
                 fleet.market == Market::OnDemand
                     && fleet.platform == request.platform
                     && reachable(request, config.fleet_transport(fleet))
-                    && allows_on_demand(
-                        request,
-                        !group_choices.is_empty(),
-                        fleet.fallback_after_seconds,
-                    )
+                    && allows_on_demand(request, spot_first, fleet.fallback_after_seconds)
                     && capacities[*i].ceiling > 0
             })
             .map(|(i, _)| i);
@@ -120,7 +105,7 @@ pub(super) fn assign(
             .filter(|(i, (instance, _))| {
                 instance.platform == request.platform
                     && reachable(request, config.instance_transport(instance))
-                    && group_choices.is_empty()
+                    && !spot_first
                     && instances[*i].count < instance_capacity[*i]
             })
             .min_by_key(|(_, (_, state))| match state {

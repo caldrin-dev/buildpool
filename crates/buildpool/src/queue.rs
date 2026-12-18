@@ -16,7 +16,8 @@ pub(crate) struct Request {
     pub submitted_ms: u64,
     /// Demand from a queued pull ticket. A pull lease reaches an engine over
     /// Tailscale only, so this demand never scales an entry behind SSM.
-    #[serde(default)]
+    /// Never stored: the queue JSON stays as 0.11.0 wrote it.
+    #[serde(skip)]
     pub pull: bool,
 }
 

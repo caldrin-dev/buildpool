@@ -61,7 +61,11 @@ fn candidate(id: &str, market: Market, group: Option<&str>) -> Candidate {
 /// A pool whose cached inventory, refreshed at `refreshed_ms`, holds an SSM
 /// instance, an On-Demand fallback member and a Spot member, in that order.
 fn pool(dir: &Path, refreshed_ms: u64) -> Pool {
-    let pool = Pool::new(Config::parse(CONFIG).unwrap(), dir, "dagger".into()).unwrap();
+    pool_with(CONFIG, dir, refreshed_ms)
+}
+
+fn pool_with(config: &str, dir: &Path, refreshed_ms: u64) -> Pool {
+    let pool = Pool::new(Config::parse(config).unwrap(), dir, "dagger".into()).unwrap();
     let config = pool.config.aws.as_ref().unwrap();
     let inventory = Inventory::fixture(
         config,
@@ -122,6 +126,26 @@ fn an_aged_spot_ticket_falls_back_to_on_demand_after_spot() {
             "buildpool-i-0000000000000000d.tail.ts.net",
         ]
     );
+}
+
+#[test]
+fn a_spot_ticket_is_not_spot_first_when_its_only_spot_fleet_is_behind_ssm() {
+    let config = CONFIG.replace(
+        "slots_per_instance = 2\nmax_instances = 2\n",
+        "slots_per_instance = 2\nmax_instances = 2\ntransport = 'ssm'\n",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_with(&config, dir.path(), now_ms());
+    // The Spot fleet is unreachable for a pull lease, so the ticket is not
+    // Spot-first: the Tailscale On-Demand member is offered at once.
+    for age in [0, 600] {
+        let offers = pool.pull_offers(&request("linux/amd64", age)).unwrap();
+        assert_eq!(
+            hosts(&offers),
+            ["buildpool-i-0000000000000000d.tail.ts.net"],
+            "age {age}"
+        );
+    }
 }
 
 #[test]
