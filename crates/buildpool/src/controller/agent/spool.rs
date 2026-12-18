@@ -46,19 +46,47 @@ impl Drop for SpoolLock {
 /// authorization lasts until the deadline, unless the controller cancels it.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Durable {
+pub(super) struct Durable {
     keep_until_ms: u64,
-    destination: Option<PathBuf>,
+    /// An entry still without a job number by then never reached the
+    /// controller, and is released.
+    bind_by_ms: u64,
+    /// The controller and credential the job belongs to.
+    pub scope: String,
+    /// Whether the first submission handed the job over. Only a submitter
+    /// that kept the job in the foreground cancels it when interrupted.
+    pub detached: bool,
+    pub destination: Option<PathBuf>,
 }
 
-fn durable(dir: &Path) -> Option<Durable> {
+pub(super) fn durable(dir: &Path) -> Option<Durable> {
     let bytes = bounded(&dir.join("durable"), 8192).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
 /// Whether a durable entry's authorization is still current.
 pub(super) fn retained(dir: &Path) -> bool {
-    durable(dir).is_some_and(|value| now_ms() <= value.keep_until_ms)
+    durable(dir).is_some_and(|value| {
+        let now = now_ms();
+        now <= value.keep_until_ms && (now <= value.bind_by_ms || dir.join("job").is_file())
+    })
+}
+
+/// Agents that predate durable entries treat them as abandoned and delete
+/// them. The marker says every agent serving this spool keeps them.
+const DURABLE_MARKER: &str = "durable-v1";
+
+pub(super) fn advertise_durable(root: &Path) -> Result<()> {
+    match File::create_new(root.join(DURABLE_MARKER)) {
+        Ok(file) => file.sync_all()?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+pub(super) fn durable_supported(root: &Path) -> bool {
+    root.join(DURABLE_MARKER).is_file()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -250,9 +278,14 @@ impl Pending {
 
     /// Let the entry outlive this process until `keep_until_ms`. The
     /// destination is kept beside the manifest, outside the executor's view.
-    pub fn persist(&self, keep_until_ms: u64) -> Result<()> {
+    pub fn persist(&self, keep_until_ms: u64, scope: String, detached: bool) -> Result<()> {
         let value = Durable {
             keep_until_ms,
+            bind_by_ms: now_ms()
+                .saturating_add(self.ticket.wait_ms)
+                .saturating_add(60_000),
+            scope,
+            detached,
             destination: self.destination.clone(),
         };
         save(self.dir(), "durable", &serde_json::to_vec(&value)?)
@@ -352,22 +385,68 @@ pub(super) fn collect_durable(dir: &Path, succeeded: bool) -> Result<JobResult> 
         .open(dir.join("collect"))?;
     guard.lock()?;
     let published = dir.join("published").is_file();
-    let destination = value.destination.as_deref().filter(|_| !published);
+    let destination = match value.destination.as_deref() {
+        // An earlier collector may have stopped between publishing and
+        // recording it. Its exact copy counts as published.
+        Some(destination) if !published && !identical(&dir.join("artifact"), destination)? => {
+            Some(destination)
+        }
+        _ => None,
+    };
     let result = collect(dir, destination, succeeded)?;
     if !published {
         save(dir, "published", b"")?;
-        for snapshot in ["source", "context", "artifact"] {
-            let path = dir.join(snapshot);
-            match path.symlink_metadata() {
-                Ok(meta) if meta.is_dir() => fs::remove_dir_all(path)?,
-                Ok(_) => fs::remove_file(path)?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+        remove_all(dir, &["source", "context", "artifact"])?;
     }
     guard.unlock()?;
     Ok(result)
+}
+
+fn identical(left: &Path, right: &Path) -> Result<bool> {
+    let (Ok(a), Ok(b)) = (left.symlink_metadata(), right.symlink_metadata()) else {
+        return Ok(false);
+    };
+    if !a.is_file() || !b.is_file() || a.len() != b.len() {
+        return Ok(false);
+    }
+    let hash = |path: &Path| -> Result<_> {
+        let mut hash = Sha256::new();
+        let mut file = File::open(path)?;
+        let mut buffer = [0; 16_384];
+        loop {
+            match file.read(&mut buffer)? {
+                0 => return Ok(hash.finalize()),
+                n => hash.update(&buffer[..n]),
+            }
+        }
+    };
+    Ok(hash(left)? == hash(right)?)
+}
+
+fn remove_all(dir: &Path, names: &[&str]) -> Result<()> {
+    for name in names {
+        let path = dir.join(name);
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(path)?,
+            Ok(_) => fs::remove_file(path)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Drop the source and build context once the executor has used them.
+pub(super) fn release_snapshot(dir: &Path) -> Result<()> {
+    remove_all(dir, &["source", "context"])
+}
+
+/// Whether an executor is still working on this entry. Probe it only after
+/// the controller reports a terminal status: an executor that starts then
+/// would find its lease withdrawn anyway.
+pub(super) fn executing(dir: &Path) -> bool {
+    File::open(dir.join("executing"))
+        .is_ok_and(|f| matches!(SpoolLock::acquire(f), Err(TryLockError::WouldBlock)))
 }
 
 pub(super) fn alive(dir: &Path) -> bool {

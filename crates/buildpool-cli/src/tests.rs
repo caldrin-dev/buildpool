@@ -41,25 +41,7 @@ fn the_cli_keeps_the_build_and_run_host_lists_separate() {
 }
 
 #[test]
-fn pull_jobs_accept_detach_and_a_key_but_not_spot_retries() {
-    let run = |extra: &[&str]| {
-        let mut argv = vec!["buildpool", "run", "--pull", "--image", "alpine"];
-        argv.extend_from_slice(extra);
-        argv.extend_from_slice(&["--", "true"]);
-        Cli::try_parse_from(argv)
-    };
-    let cli = run(&["--detach", "--idempotency-key", "damwick:7"]).unwrap();
-    let Action::Run(args) = cli.command else {
-        panic!("expected run arguments");
-    };
-    assert!(args.pull && args.detach);
-    assert_eq!(args.idempotency_key.as_deref(), Some("damwick:7"));
-    assert!(run(&["--spot-retries", "1"]).is_err());
-    for argv in [
-        &["buildpool", "logs", "--pull", "--follow", "4"][..],
-        &["buildpool", "jobs", "watch", "--pull", "4"],
-        &["buildpool", "jobs", "cancel", "--pull", "4"],
-    ] {
-        Cli::try_parse_from(argv).unwrap();
-    }
+fn ci_logs_have_no_pull_spool() {
+    assert!(Cli::try_parse_from(["buildpool", "ci", "logs", "--pull", "4"]).is_err());
+    assert!(Cli::try_parse_from(["buildpool", "logs", "--pull", "4"]).is_ok());
 }

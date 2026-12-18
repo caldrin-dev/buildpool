@@ -51,25 +51,40 @@ pub(super) async fn run(
         let result = agent::submit(client, pool, how.state, submission, shutdown()?).await?;
         return result.map_or(Ok(130), |result| print_result(result, how.timings));
     }
-    let job =
-        agent::submit_durable(client, pool, how.state, submission, how.key.as_deref()).await?;
+    let submit = |detached| {
+        agent::submit_durable(
+            client,
+            pool,
+            how.state,
+            submission,
+            how.key.as_deref(),
+            detached,
+        )
+    };
     if how.detach {
-        println!("{}", job.id());
+        println!("{}", submit(true).await?.id());
         return Ok(0);
     }
+    // Listen before submitting, so an interrupt during submission still
+    // cancels the job this process owns.
     let stop = shutdown()?;
+    let job = submit(false).await?;
     tokio::select! {
-        code = finish(client, &job, how.timings) => code,
+        biased;
         () = stop => {
-            job.cancel(client).await?;
+            // A replay of a key first submitted detached only watches it.
+            if !job.detached() {
+                job.cancel(client).await?;
+            }
             Ok(130)
         }
+        code = finish(client, &job, how.timings) => code,
     }
 }
 
 /// Attach to a detached job and collect its result; never cancels it.
 pub(super) async fn watch(client: &PullClient, state: &Path, id: i64, timings: bool) -> Result<u8> {
-    let job = PullJob::open(state, id)?;
+    let job = PullJob::open(client, state, id)?;
     let stop = shutdown()?;
     tokio::select! {
         code = finish(client, &job, timings) => code,
@@ -78,9 +93,13 @@ pub(super) async fn watch(client: &PullClient, state: &Path, id: i64, timings: b
 }
 
 pub(super) async fn cancel(client: &PullClient, state: &Path, id: i64) -> Result<()> {
-    let job = PullJob::open(state, id)?;
-    job.cancel(client).await?;
-    print_json(&serde_json::json!({"id": id, "status": job.status(client).await?}))
+    let job = PullJob::open(client, state, id)?;
+    let accepted = job.cancel(client).await?;
+    print_json(&serde_json::json!({
+        "id": id,
+        "accepted": accepted,
+        "status": job.status(client).await?,
+    }))
 }
 
 async fn finish(client: &PullClient, job: &PullJob, timings: bool) -> Result<u8> {

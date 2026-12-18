@@ -52,7 +52,7 @@ enum Action {
     #[command(subcommand)]
     Ci(ci::Command),
     /// Read persisted output or follow a running job.
-    Logs(logs::Options),
+    Logs(logs::Local),
     /// Poll the private controller from one dedicated local VM slot.
     Worker {
         /// One-based physical slot number.
@@ -344,12 +344,15 @@ async fn run(cli: Cli) -> Result<u8> {
     };
     match cli.command {
         Action::Ci(command) => ci::run(command).await,
-        Action::Logs(options) if options.pull => {
-            let job = controller::agent::PullJob::open(&state, options.id)?;
+        Action::Logs(logs::Local {
+            options,
+            pull: true,
+        }) => {
             let client = pull::submitter(cli.server.as_deref())?;
+            let job = controller::agent::PullJob::open(&client, &state, options.id)?;
             return logs::run(&logs::Source::Pull(&client, job), options).await;
         }
-        Action::Logs(options) => {
+        Action::Logs(logs::Local { options, .. }) => {
             return logs::run(&logs::Source::Controller(&remote()?), options).await;
         }
         Action::Worker { slot } => {

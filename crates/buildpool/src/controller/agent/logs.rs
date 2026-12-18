@@ -35,7 +35,24 @@ pub(crate) fn append_log(path: &Path, attempt: u16, rows: &[(&str, String)]) -> 
     if rows.is_empty() {
         return Ok(());
     }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)?;
     let mut batch = Vec::new();
+    // An interrupted earlier write left a partial line: end it, so this
+    // batch starts on a line of its own and the fragment is skipped.
+    let length = file.metadata()?.len();
+    if length > 0 {
+        let mut last = [0_u8];
+        file.seek(SeekFrom::Start(length - 1))?;
+        file.read_exact(&mut last)?;
+        if last != *b"\n" {
+            batch.push(b'\n');
+        }
+    }
     for (stream, text) in rows {
         serde_json::to_writer(
             &mut batch,
@@ -47,18 +64,15 @@ pub(crate) fn append_log(path: &Path, attempt: u16, rows: &[(&str, String)]) -> 
         )?;
         batch.push(b'\n');
     }
-    OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .open(path)?
-        .write_all(&batch)?;
+    file.write_all(&batch)?;
     Ok(())
 }
 
-/// A cursor is the byte offset just past an entry. The status is read by the
-/// caller before the file, so a terminal page holds every line written.
-pub(super) fn page(path: &Path, after: i64, status: String, terminal: bool) -> Result<LogPage> {
+/// A cursor is the byte offset just past an entry. The caller reads the
+/// status, and checks that no executor still writes, before the file: a
+/// settled page holds every line written, and a trailing fragment is a torn
+/// write that will never complete.
+pub(super) fn page(path: &Path, after: i64, status: String, settled: bool) -> Result<LogPage> {
     let offset = u64::try_from(after).map_err(|_| anyhow::anyhow!("invalid log cursor"))?;
     let mut file = match File::open(path) {
         Ok(file) => file,
@@ -66,7 +80,7 @@ pub(super) fn page(path: &Path, after: i64, status: String, terminal: bool) -> R
             return Ok(LogPage {
                 entries: Vec::new(),
                 status,
-                complete: terminal,
+                complete: settled,
             });
         }
         Err(error) => return Err(error.into()),
@@ -92,7 +106,10 @@ pub(super) fn page(path: &Path, after: i64, status: String, terminal: bool) -> R
             break;
         }
         cursor += read as u64;
-        let stored: Stored = serde_json::from_slice(&line)?;
+        // A fragment ended by the next append's repair is not an entry.
+        let Ok(stored) = serde_json::from_slice::<Stored>(&line) else {
+            continue;
+        };
         entries.push(LogEntry {
             cursor: i64::try_from(cursor)?,
             attempt: stored.attempt,
@@ -105,7 +122,7 @@ pub(super) fn page(path: &Path, after: i64, status: String, terminal: bool) -> R
     Ok(LogPage {
         entries,
         status,
-        complete: complete && terminal,
+        complete: complete && settled,
     })
 }
 

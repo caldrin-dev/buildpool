@@ -3,7 +3,10 @@ use super::{
     Submission,
     pull::{Completion, LEASE_MS, Lease, LocalTicket, Poll, PullClient},
 };
-use crate::{JobResult, Pool, Provider, Worker, engine::Placement, queue::Ticket, slots::Slot};
+use crate::{
+    ContainerSource, JobResult, Pool, Provider, Worker, engine::Placement, queue::Ticket,
+    slots::Slot,
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::File,
@@ -24,7 +27,7 @@ mod spool;
 #[cfg(test)]
 mod tests;
 
-pub use durable::{PullJob, RETENTION, submit_durable};
+pub use durable::{KeyConflict, PullJob, RETENTION, submit_durable};
 pub(crate) use logs::append_log;
 
 fn random_id() -> Result<String> {
@@ -49,22 +52,45 @@ fn local(pool: &Pool) -> Result<&Worker> {
     Ok(worker)
 }
 
-/// Validate a submission against the local worker. Returns the prepared
-/// submission, its platform, queue deadline and overall budget.
-fn admit(pool: &Pool, mut submission: Submission) -> Result<(Submission, String, u64, Duration)> {
+/// Resolve every path against this process and fill in the local worker's
+/// defaults, so a submission means the same thing to any later reader, in any
+/// working directory. Idempotent.
+fn normalize(pool: &Pool, mut submission: Submission) -> Result<Submission> {
     let worker = local(pool)?;
     let options = &mut submission.options;
-    let platform = options
+    options
         .platform
         .get_or_insert_with(|| worker.platform.clone());
+    options.provider.get_or_insert(Provider::Mac);
+    let job = &mut submission.job;
+    job.source = job
+        .source
+        .canonicalize()
+        .context("resolving source directory")?;
+    if let ContainerSource::DockerContext(path) = &mut job.container {
+        *path = path
+            .canonicalize()
+            .context("resolving Docker build context")?;
+    }
+    if let Some(output) = &mut job.output {
+        output.destination = std::path::absolute(&output.destination)?;
+    }
+    Ok(submission)
+}
+
+/// Validate a submission against the local worker. Returns the prepared
+/// submission, its platform, queue deadline and overall budget.
+fn admit(pool: &Pool, submission: Submission) -> Result<(Submission, String, u64, Duration)> {
+    let worker = local(pool)?;
+    let mut submission = normalize(pool, submission)?;
+    let options = &mut submission.options;
     ensure!(
-        *platform == worker.platform
-            && options.provider != Some(Provider::Aws)
+        options.platform.as_ref() == Some(&worker.platform)
+            && options.provider == Some(Provider::Mac)
             && options.spot_retries.is_none(),
         "pull submission must match the local worker"
     );
-    let platform = platform.clone();
-    options.provider = Some(Provider::Mac);
+    let platform = worker.platform.clone();
     let wait_ms = u64::try_from(options.wait_for_slot.as_millis())?;
     ensure!(
         (1..=86_400_000).contains(&wait_ms),
@@ -137,6 +163,7 @@ pub async fn serve(
 ) -> Result<()> {
     let worker = local(pool)?;
     let root = spool::root(state)?;
+    spool::advertise_durable(&root)?;
     let stopping = CancellationToken::new();
     let mut cleanup = Instant::now();
     tokio::pin!(shutdown);
@@ -232,6 +259,8 @@ async fn assigned(
         let local = dir.clone();
         spawn_blocking(move || {
             spool::result(&local, &result)?;
+            // A consumed ticket never executes again; its snapshot is spent.
+            spool::release_snapshot(&local)?;
             Ok::<_, anyhow::Error>(result)
         })
         .await?

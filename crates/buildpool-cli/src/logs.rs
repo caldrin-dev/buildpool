@@ -28,13 +28,20 @@ impl Source<'_> {
     }
 }
 
+/// `logs` on the controller, or on this machine's pull spool.
+#[derive(clap::Args)]
+pub(super) struct Local {
+    #[command(flatten)]
+    pub(super) options: Options,
+    /// Read a detached pull job's output from this machine's spool.
+    #[arg(long)]
+    pub(super) pull: bool,
+}
+
 #[derive(clap::Args)]
 pub(super) struct Options {
     #[arg(value_parser=clap::value_parser!(i64).range(1..))]
     pub(super) id: i64,
-    /// Read a detached pull job's output from this machine's spool.
-    #[arg(long)]
-    pub(super) pull: bool,
     /// Keep reading until the job reaches a terminal state.
     #[arg(long, short)]
     follow: bool,

@@ -1,7 +1,7 @@
 //! Detached and keyed pull submissions. A durable entry outlives its
 //! submitting process, so any local process of the same user can later watch,
 //! read logs from or cancel the job by number. Ohio still sees only the ticket.
-use super::{LocalTicket, PullClient, Submission, logs, spool};
+use super::{LocalTicket, PullClient, Submission, logs, random_id, spool};
 use crate::{
     JobResult, Pool,
     controller::{LogPage, protocol::valid_submission_key},
@@ -11,8 +11,10 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    fs, io,
-    os::unix::fs::DirBuilderExt,
+    fmt,
+    fs::{self, File},
+    io::{self, Read},
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -22,6 +24,24 @@ use tokio::{task::spawn_blocking, time::sleep};
 /// How long a finished detached job stays available to watchers and to
 /// replays of its idempotency key.
 pub const RETENTION: Duration = Duration::from_secs(86_400);
+
+#[cfg(test)]
+mod tests;
+
+/// How long a finished job may take to show its local completion receipt.
+const RECEIPT_WAIT: Duration = Duration::from_secs(12);
+
+/// The idempotency key already names a different submission.
+#[derive(Debug)]
+pub struct KeyConflict;
+
+impl fmt::Display for KeyConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("idempotency key already belongs to a different submission")
+    }
+}
+
+impl std::error::Error for KeyConflict {}
 
 /// Wait until the controller reports a terminal state, and for a finished
 /// job until the executor's local receipt is present.
@@ -43,13 +63,18 @@ pub(super) async fn settle(
             "succeeded" | "failed" => {
                 // The status transaction commits before the worker receives
                 // its response. A status alone never authorizes an export.
-                tokio::time::timeout(Duration::from_secs(12), async {
+                tokio::time::timeout(RECEIPT_WAIT, async {
                     while !spool::acknowledged(dir) {
                         sleep(Duration::from_millis(25)).await;
                     }
                 })
                 .await
-                .context("no local completion receipt")?;
+                .with_context(|| {
+                    format!(
+                        "the controller reports the job {status}, but the worker on this \
+                         machine never recorded that completion, so its result is withheld"
+                    )
+                })?;
                 return Ok(Some(status == "succeeded"));
             }
             "interrupted" => bail!("local job interrupted"),
@@ -63,31 +88,64 @@ pub struct PullJob {
     id: i64,
     pub(super) dir: PathBuf,
     ticket: LocalTicket,
+    detached: bool,
 }
 
 impl PullJob {
-    /// Find a detached or keyed job in the local spool. Foreground jobs belong
-    /// to their submitting process and cannot be attached.
-    pub fn open(state: &Path, id: i64) -> Result<Self> {
+    /// Find a detached or keyed job this client's controller numbered.
+    /// Foreground jobs belong to their submitting process and cannot be
+    /// attached.
+    pub fn open(client: &PullClient, state: &Path, id: i64) -> Result<Self> {
         ensure!(id > 0, "invalid job identifier");
         let root = spool::root(state)?;
+        let scope = client.identity();
+        let mut reason = None;
         for entry in fs::read_dir(&root)? {
             let dir = entry?.path();
             let named = dir
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(crate::controller::pull::identifier);
-            if named && dir.is_dir() && spool::bound(&dir).ok().flatten() == Some(id) {
-                ensure!(spool::retained(&dir), "job {id} is not a detached pull job");
-                let ticket = spool::ticket(&dir)?;
-                return Ok(Self { id, dir, ticket });
+            // Numbers from different controllers may coincide: keep looking.
+            if !named || !dir.is_dir() || spool::bound(&dir).ok().flatten() != Some(id) {
+                continue;
+            }
+            match spool::durable(&dir) {
+                None => {
+                    reason = Some("is a foreground job; only its submitting process follows it")
+                }
+                Some(value) if value.scope != scope => {}
+                Some(_) if !spool::retained(&dir) => reason = Some("has passed its retention"),
+                Some(_) => return Self::at(id, dir),
             }
         }
-        bail!("no detached pull job {id} on this machine")
+        match reason {
+            Some(reason) => bail!("pull job {id} {reason}"),
+            None => bail!("no detached pull job {id} for this controller on this machine"),
+        }
+    }
+
+    fn at(id: i64, dir: PathBuf) -> Result<Self> {
+        let detached = spool::durable(&dir)
+            .context("not a detached local job")?
+            .detached;
+        let ticket = spool::ticket(&dir)?;
+        Ok(Self {
+            id,
+            dir,
+            ticket,
+            detached,
+        })
     }
 
     pub fn id(&self) -> i64 {
         self.id
+    }
+
+    /// Whether the job was first submitted detached. A foreground replay of
+    /// its key must not cancel it.
+    pub fn detached(&self) -> bool {
+        self.detached
     }
 
     pub async fn status(&self, client: &PullClient) -> Result<String> {
@@ -99,14 +157,16 @@ impl PullJob {
         client.cancel(&self.ticket).await
     }
 
-    /// The same page contract as the controller's job log endpoint.
+    /// The same page contract as the controller's job log endpoint. A page is
+    /// complete once the job is terminal and no executor still writes.
     pub async fn logs(&self, client: &PullClient, after: i64) -> Result<LogPage> {
         let status = self.status(client).await?;
         let terminal = matches!(
             status.as_str(),
             "succeeded" | "failed" | "cancelled" | "interrupted"
         );
-        logs::page(&self.dir.join("logs"), after, status, terminal)
+        let settled = terminal && !spool::executing(&self.dir);
+        logs::page(&self.dir.join("logs"), after, status, settled)
     }
 
     /// The executor's error, when the job produced no command result.
@@ -128,17 +188,29 @@ impl PullJob {
 
 /// Submit a job that outlives this process and return once the controller
 /// has numbered it. With a key, a repeated identical call returns the same job
-/// and a different call under the same key is rejected.
+/// and a different call under the same key fails with [`KeyConflict`].
+///
+/// `detached` records whether this first submission hands the job over;
+/// replays keep the first submission's choice.
 pub async fn submit_durable(
     client: &PullClient,
     pool: &Pool,
     state: &Path,
     submission: Submission,
     key: Option<&str>,
+    detached: bool,
 ) -> Result<PullJob> {
     let root = spool::root(state)?;
+    ensure!(
+        spool::durable_supported(&root),
+        "the pull worker for {} has not run this version; upgrade and restart it \
+         before submitting detached or keyed jobs",
+        root.display()
+    );
+    let submission = super::normalize(pool, submission)?;
+    let scope = client.identity();
     let key = key
-        .map(|key| Key::new(&root, &client.identity(), key, &submission))
+        .map(|key| Key::new(&root, &scope, key, &submission))
         .transpose()?;
     if let Some(key) = &key
         && let Some(handle) = key.replay()?
@@ -150,19 +222,34 @@ pub async fn submit_durable(
     let stage_root = root.clone();
     let pending = spawn_blocking(move || {
         let pending = spool::Pending::stage(&stage_root, submission, platform, wait_ms)?;
-        pending.persist(keep_until)?;
+        pending.persist(keep_until, scope, detached)?;
         Ok::<_, anyhow::Error>(pending)
     })
     .await??;
     let handle = pending.ticket.handle.clone();
     let dir = pending.release();
-    if let Some(key) = &key
-        && let Some(winner) = key.claim(&handle)?
-    {
-        fs::remove_dir_all(&dir)?;
-        return number(client, &root, &winner).await;
+    if let Some(key) = &key {
+        match key.claim(&handle) {
+            Ok(None) => {}
+            Ok(Some(winner)) => {
+                fs::remove_dir_all(&dir)?;
+                return number(client, &root, &winner).await;
+            }
+            Err(error) => return Err(discard(&dir, error)),
+        }
     }
-    number(client, &root, &handle).await
+    match number(client, &root, &handle).await {
+        // Without a key, nothing can find this entry again.
+        Err(error) if key.is_none() => Err(discard(&dir, error)),
+        numbered => numbered,
+    }
+}
+
+fn discard(dir: &Path, error: anyhow::Error) -> anyhow::Error {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => error,
+        Err(cleanup) => error.context(format!("could not remove {}: {cleanup}", dir.display())),
+    }
 }
 
 /// Submit a staged ticket (idempotent by handle) and bind its number.
@@ -180,7 +267,7 @@ async fn number(client: &PullClient, root: &Path, handle: &str) -> Result<PullJo
             id
         }
     };
-    Ok(PullJob { id, dir, ticket })
+    PullJob::at(id, dir)
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -190,8 +277,10 @@ struct Record {
     fingerprint: String,
 }
 
-/// An idempotency key, scoped to the submitting credential and bound to the
-/// exact request as the caller gave it.
+/// An idempotency key, scoped to the controller and submitting credential.
+/// A new credential starts with no keys. The fingerprint covers the normalized
+/// request (absolute paths, platform, command, environment and options), not
+/// the contents of the source tree.
 struct Key {
     path: PathBuf,
     fingerprint: String,
@@ -199,7 +288,7 @@ struct Key {
 }
 
 impl Key {
-    fn new(root: &Path, identity: &str, key: &str, submission: &Submission) -> Result<Self> {
+    fn new(root: &Path, scope: &str, key: &str, submission: &Submission) -> Result<Self> {
         ensure!(valid_submission_key(key), "invalid idempotency key");
         let keys = root.join("keys");
         match fs::DirBuilder::new().mode(0o700).create(&keys) {
@@ -208,7 +297,7 @@ impl Key {
         }
         let name = Sha256::new()
             .chain_update(b"buildpool-pull-key/v1\0")
-            .chain_update(identity.as_bytes())
+            .chain_update(scope.as_bytes())
             .chain_update(b"\0")
             .chain_update(key.as_bytes())
             .finalize();
@@ -225,23 +314,46 @@ impl Key {
 
     /// The handle a previous identical submission staged, if it is retained.
     fn replay(&self) -> Result<Option<String>> {
-        let bytes = match fs::read(&self.path) {
-            Ok(bytes) => bytes,
+        let mut bytes = Vec::new();
+        let seen = match File::open(&self.path) {
+            Ok(file) => {
+                let seen = file.metadata()?;
+                file.take(4096).read_to_end(&mut bytes)?;
+                seen
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
         let record: Record = serde_json::from_slice(&bytes)?;
-        ensure!(
-            record.fingerprint == self.fingerprint,
-            "idempotency key already belongs to a different submission"
-        );
+        if record.fingerprint != self.fingerprint {
+            return Err(KeyConflict.into());
+        }
         let dir = self.root.join(&record.handle);
         if crate::controller::pull::identifier(&record.handle) && spool::retained(&dir) {
             return Ok(Some(record.handle));
         }
         // The entry has passed its retention and the reaper owns it.
-        fs::remove_file(&self.path)?;
+        self.forget(&seen)?;
         Ok(None)
+    }
+
+    /// Remove the record read as `seen`, never one a concurrent submitter
+    /// has claimed since.
+    fn forget(&self, seen: &fs::Metadata) -> Result<()> {
+        let aside = self.path.with_extension(random_id()?);
+        match fs::rename(&self.path, &aside) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        }
+        let moved = aside.symlink_metadata()?;
+        if (moved.dev(), moved.ino()) != (seen.dev(), seen.ino()) {
+            match fs::hard_link(&aside, &self.path) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                result => result?,
+            }
+        }
+        fs::remove_file(&aside)?;
+        Ok(())
     }
 
     /// Bind the key to `handle`, or return the handle a concurrent caller bound.
@@ -255,7 +367,10 @@ impl Key {
         serde_json::to_writer(file.as_file_mut(), &record)?;
         file.as_file().sync_all()?;
         match file.persist_noclobber(&self.path) {
-            Ok(_) => Ok(None),
+            Ok(_) => {
+                File::open(dir)?.sync_all()?;
+                Ok(None)
+            }
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => self
                 .replay()?
                 .context("idempotency key released concurrently")
@@ -286,7 +401,10 @@ pub(super) fn reap_keys(root: &Path) -> Result<()> {
             .and_then(|meta| meta.modified())
             .is_ok_and(|time| time.elapsed().unwrap_or_default().as_secs() < 60);
         if !live && !fresh {
-            fs::remove_file(path)?;
+            match fs::remove_file(path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+                _ => {}
+            }
         }
     }
     Ok(())
