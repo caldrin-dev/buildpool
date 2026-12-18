@@ -38,6 +38,7 @@ fn planned_pauses_do_not_consume_a_queued_jobs_slot_budget() {
                 provider: None,
                 spot: true,
                 submitted_ms: when,
+                pull: false,
             },
         )
         .unwrap()

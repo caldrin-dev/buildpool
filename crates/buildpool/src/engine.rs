@@ -311,6 +311,7 @@ impl Pool {
             provider: options.provider,
             spot: options.spot_retries.is_some(),
             submitted_ms: now_ms(),
+            pull: false,
         }
     }
 

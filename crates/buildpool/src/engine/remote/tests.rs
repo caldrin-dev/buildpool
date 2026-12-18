@@ -88,6 +88,7 @@ fn request(platform: &str, age_seconds: u64) -> Request {
         provider: Some(Provider::Aws),
         spot: true,
         submitted_ms: now_ms() - age_seconds * 1_000,
+        pull: true,
     }
 }
 

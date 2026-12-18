@@ -107,7 +107,16 @@ fn assigns_backlog_to_standby_when_running_slots_are_reserved() {
         provider: Some(Provider::Aws),
         spot: false,
         submitted_ms: now_ms(),
+        pull: false,
     };
+    let config = crate::Config::parse(
+        "default_platform = 'linux/amd64'\n[aws]\nregion = 'us-east-2'\n\
+         [[aws.instances]]\nname = 'pilot'\ninstance_id = 'i-00000000000000001'\n\
+         platform = 'linux/amd64'\nslots = 2\n",
+    )
+    .unwrap()
+    .aws
+    .unwrap();
     let mut view = AwsView {
         instances: vec![
             (&pilot, InstanceState::Running),
@@ -122,11 +131,17 @@ fn assigns_backlog_to_standby_when_running_slots_are_reserved() {
             .iter()
             .map(|(instance, state)| instance_available(instance, *state, &slots).unwrap())
             .collect::<Vec<_>>();
-        assign(std::slice::from_ref(&request), view, &available, &[])
-            .0
-            .into_iter()
-            .map(|demand| demand.count)
-            .collect::<Vec<_>>()
+        assign(
+            std::slice::from_ref(&request),
+            &config,
+            view,
+            &available,
+            &[],
+        )
+        .0
+        .into_iter()
+        .map(|demand| demand.count)
+        .collect::<Vec<_>>()
     };
 
     let pilot_worker = instance_worker(&pilot);
@@ -192,6 +207,7 @@ max_instances = 1"#,
         provider: Some(Provider::Aws),
         spot: true,
         submitted_ms: now_ms(),
+        pull: false,
     };
     let ready = Capacity {
         desired: 1,
@@ -204,11 +220,17 @@ max_instances = 1"#,
     };
     let booting = Capacity { ready: 0, ..ready };
     let demand = |request: &Request, spot: Capacity| {
-        assign(std::slice::from_ref(request), &view, &[], &[ready, spot])
-            .1
-            .into_iter()
-            .map(|demand| demand.count)
-            .collect::<Vec<_>>()
+        assign(
+            std::slice::from_ref(request),
+            &config,
+            &view,
+            &[],
+            &[ready, spot],
+        )
+        .1
+        .into_iter()
+        .map(|demand| demand.count)
+        .collect::<Vec<_>>()
     };
 
     assert_eq!(demand(&request, ready), [0, 1]);
@@ -218,6 +240,105 @@ max_instances = 1"#,
     assert_eq!(demand(&request, booting), [1, 0]);
     request.spot = false;
     assert_eq!(demand(&request, ready), [1, 0]);
+}
+
+#[test]
+fn pull_demand_counts_only_toward_entries_reachable_over_tailscale() {
+    let config = crate::Config::parse(
+        "default_platform = 'linux/amd64'\n[aws]\nregion = 'us-east-2'\n\
+         tailscale_dns_suffix = 'example.ts.net'\n\
+         [[aws.instances]]\nname = 'ci-linux'\ninstance_id = 'i-00000000000000001'\n\
+         platform = 'linux/amd64'\nslots = 2\ntransport = 'ssm'\n\
+         [[aws.fleets]]\nname = 'ci-on-demand'\ngroup = 'ci-on-demand'\n\
+         market = 'on-demand'\nplatform = 'linux/amd64'\nslots_per_instance = 2\n\
+         max_instances = 1\ntransport = 'ssm'\n\
+         [[aws.fleets]]\nname = 'dev-on-demand'\ngroup = 'dev-on-demand'\n\
+         market = 'on-demand'\nplatform = 'linux/amd64'\nslots_per_instance = 2\n\
+         max_instances = 1\n",
+    )
+    .unwrap()
+    .aws
+    .unwrap();
+    let group = || Group {
+        desired: 0,
+        min: 0,
+        max: 1,
+        members: vec![],
+        counts_instances: true,
+    };
+    let view = AwsView {
+        instances: vec![(&config.instances[0], InstanceState::Stopped)],
+        fleets: vec![(&config.fleets[0], group()), (&config.fleets[1], group())],
+        held: BTreeSet::new(),
+    };
+    let capacity = Capacity {
+        desired: 0,
+        ready: 0,
+        busy_slots: 0,
+        draining_slots: 0,
+        slots: 2,
+        floor: 0,
+        ceiling: 1,
+    };
+    let demand = |pull: bool| {
+        let request = Request {
+            platform: "linux/amd64".into(),
+            provider: Some(Provider::Aws),
+            spot: false,
+            submitted_ms: now_ms(),
+            pull,
+        };
+        let (instances, fleets) = assign(
+            std::slice::from_ref(&request),
+            &config,
+            &view,
+            &[2],
+            &[capacity, capacity],
+        );
+        (
+            instances
+                .iter()
+                .map(|demand| demand.count)
+                .collect::<Vec<_>>(),
+            fleets.iter().map(|demand| demand.count).collect::<Vec<_>>(),
+        )
+    };
+
+    // Both fleets are at zero, so push demand lands on the SSM instance.
+    assert_eq!(demand(false), (vec![1], vec![0, 0]));
+    // Pull demand skips the SSM instance and the SSM fleet listed before the
+    // Tailscale fleet, and scales only the Tailscale fleet.
+    assert_eq!(demand(true), (vec![0], vec![0, 1]));
+}
+
+#[test]
+fn pull_demand_is_dropped_when_only_ssm_entries_remain() {
+    let config = crate::Config::parse(
+        "default_platform = 'linux/amd64'\n[aws]\nregion = 'us-east-2'\n\
+         tailscale_dns_suffix = 'example.ts.net'\n\
+         [[aws.instances]]\nname = 'ci-linux'\ninstance_id = 'i-00000000000000001'\n\
+         platform = 'linux/amd64'\nslots = 2\ntransport = 'ssm'\n",
+    )
+    .unwrap()
+    .aws
+    .unwrap();
+    let view = AwsView {
+        instances: vec![(&config.instances[0], InstanceState::Stopped)],
+        fleets: vec![],
+        held: BTreeSet::new(),
+    };
+    let demand = |pull: bool| {
+        let request = Request {
+            platform: "linux/amd64".into(),
+            provider: Some(Provider::Aws),
+            spot: false,
+            submitted_ms: now_ms(),
+            pull,
+        };
+        assign(std::slice::from_ref(&request), &config, &view, &[2], &[]).0[0].count
+    };
+    assert_eq!(demand(false), 1);
+    assert_eq!(demand(true), 0);
 }
 
 #[test]

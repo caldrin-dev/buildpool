@@ -372,7 +372,8 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
         .iter()
         .map(|(instance, state)| instance_available(instance, *state, slots))
         .collect::<Result<Vec<_>>>()?;
-    let (instance_demand, fleet_demand) = assign(&requests, &view, &instance_capacity, &capacities);
+    let (instance_demand, fleet_demand) =
+        assign(&requests, config, &view, &instance_capacity, &capacities);
 
     let mut candidates = Vec::new();
     for ((instance, state), demand) in view.instances.iter().zip(instance_demand) {

@@ -104,6 +104,7 @@ fn request(platform: String, market: &str, submitted: i64) -> Result<Request> {
         provider: Some(Provider::Aws),
         spot: parse_market(market)? == Market::Spot,
         submitted_ms: u64::try_from(submitted)?,
+        pull: true,
     })
 }
 

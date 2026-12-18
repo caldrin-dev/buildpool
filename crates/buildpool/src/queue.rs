@@ -14,6 +14,10 @@ pub(crate) struct Request {
     pub provider: Option<Provider>,
     pub spot: bool,
     pub submitted_ms: u64,
+    /// Demand from a queued pull ticket. A pull lease reaches an engine over
+    /// Tailscale only, so this demand never scales an entry behind SSM.
+    #[serde(default)]
+    pub pull: bool,
 }
 
 impl Request {
