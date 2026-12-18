@@ -3,12 +3,15 @@ use super::{
     Submission,
     pull::{Completion, LEASE_MS, Lease, LocalTicket, Poll, PullClient},
 };
-use crate::{JobResult, Pool, Provider, Worker, engine::Placement, queue::Ticket, slots::Slot};
+use crate::{
+    ContainerSource, JobResult, Pool, Provider, Worker, engine::Placement, queue::Ticket,
+    slots::Slot,
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::File,
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -18,10 +21,15 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod durable;
+mod logs;
 mod remote;
 mod spool;
 #[cfg(test)]
 mod tests;
+
+pub use durable::{KeyConflict, PullJob, RETENTION, submit_durable};
+pub(crate) use logs::append_log;
 
 fn random_id() -> Result<String> {
     let mut bytes = [0_u8; 32];
@@ -48,30 +56,45 @@ fn local(pool: &Pool) -> Result<&Worker> {
     Ok(worker)
 }
 
-/// Queue one locally authorized job. The caller owns the only copy of the
-/// output destination and publishes it only after accepted completion.
-pub async fn submit(
-    client: &PullClient,
-    pool: &Pool,
-    state: &Path,
-    mut submission: Submission,
-    shutdown: impl Future<Output = ()>,
-) -> Result<Option<JobResult>> {
+/// Resolve every path against this process and fill in the local worker's
+/// defaults, so a submission means the same thing to any later reader, in any
+/// working directory. Idempotent.
+fn normalize(pool: &Pool, mut submission: Submission) -> Result<Submission> {
     let worker = local(pool)?;
     let options = &mut submission.options;
-    let platform = options
+    options
         .platform
         .get_or_insert_with(|| worker.platform.clone());
+    options.provider.get_or_insert(worker.provider);
+    let job = &mut submission.job;
+    job.source = job
+        .source
+        .canonicalize()
+        .context("resolving source directory")?;
+    if let ContainerSource::DockerContext(path) = &mut job.container {
+        *path = path
+            .canonicalize()
+            .context("resolving Docker build context")?;
+    }
+    if let Some(output) = &mut job.output {
+        output.destination = std::path::absolute(&output.destination)?;
+    }
+    Ok(submission)
+}
+
+/// Validate a submission against the local worker. Returns the prepared
+/// submission, its platform, queue deadline and overall budget.
+fn admit(pool: &Pool, submission: Submission) -> Result<(Submission, String, u64, Duration)> {
+    let worker = local(pool)?;
+    let mut submission = normalize(pool, submission)?;
+    let options = &mut submission.options;
     ensure!(
-        *platform == worker.platform
-            && options
-                .provider
-                .is_none_or(|provider| provider == worker.provider)
+        options.platform.as_ref() == Some(&worker.platform)
+            && options.provider == Some(worker.provider)
             && options.spot_retries.is_none(),
         "pull submission must match the local worker"
     );
-    let platform = platform.clone();
-    options.provider = Some(worker.provider);
+    let platform = worker.platform.clone();
     let wait_ms = u64::try_from(options.wait_for_slot.as_millis())?;
     ensure!(
         (1..=86_400_000).contains(&wait_ms),
@@ -86,6 +109,19 @@ pub async fn submit(
     }
     let budget = options.wait_for_slot + options.timeout + Duration::from_secs(60);
     pool.prepare(&mut submission.job, options)?;
+    Ok((submission, platform, wait_ms, budget))
+}
+
+/// Queue one locally authorized job. The caller owns the only copy of the
+/// output destination and publishes it only after accepted completion.
+pub async fn submit(
+    client: &PullClient,
+    pool: &Pool,
+    state: &Path,
+    submission: Submission,
+    shutdown: impl Future<Output = ()>,
+) -> Result<Option<JobResult>> {
+    let (submission, platform, wait_ms, budget) = admit(pool, submission)?;
     let root = spool::root(state)?;
     let stage = spawn_blocking(move || spool::Pending::stage(&root, submission, platform, wait_ms));
     tokio::pin!(shutdown);
@@ -101,32 +137,7 @@ pub async fn submit(
             Err(_) => client.submit(ticket).await?,
         };
         pending.bind(id)?;
-        loop {
-            let status = match client.status(ticket).await {
-                Ok(status) => status,
-                Err(_) => client.status(ticket).await?,
-            };
-            match status.as_str() {
-                "queued" | "scheduling" | "running" | "cancelling" => {
-                    sleep(Duration::from_millis(250)).await
-                }
-                "cancelled" => return Ok(None),
-                "succeeded" | "failed" => {
-                    // The status transaction commits before the worker receives
-                    // its response. A status alone never authorizes an export.
-                    timeout(Duration::from_secs(12), async {
-                        while !pending.acknowledged() {
-                            sleep(Duration::from_millis(25)).await;
-                        }
-                    })
-                    .await
-                    .context("no local completion receipt")?;
-                    return Ok(Some(status == "succeeded"));
-                }
-                "interrupted" => bail!("local job interrupted"),
-                _ => bail!("unknown job status"),
-            }
-        }
+        durable::settle(client, ticket, pending.dir()).await
     };
     let outcome = tokio::select! {
         biased;
@@ -159,13 +170,15 @@ pub async fn serve(
 ) -> Result<()> {
     let worker = local(pool)?;
     let root = spool::root(state)?;
+    let durable = spool::durable_root(state)?;
+    spool::advertise_durable(&root)?;
     let stopping = CancellationToken::new();
     let mut cleanup = Instant::now();
     tokio::pin!(shutdown);
     loop {
         if Instant::now() >= cleanup {
-            let path = root.clone();
-            spawn_blocking(move || spool::reap(&path)).await??;
+            let paths = [root.clone(), durable.clone()];
+            spawn_blocking(move || paths.iter().try_for_each(|path| spool::reap(path))).await??;
             cleanup = Instant::now() + Duration::from_secs(60);
         }
         let next = async {
@@ -185,7 +198,8 @@ pub async fn serve(
                     Err(_) => client.poll(&poll).await?,
                 };
                 if let Some(lease) = lease {
-                    assigned(client, pool, worker, &root, slot, lease, &stopping).await?;
+                    let dir = spool::locate(&root, &durable, &lease.ticket.handle);
+                    assigned(client, pool, worker, dir, slot, lease, &stopping).await?;
                     return Ok::<_, anyhow::Error>(());
                 }
             }
@@ -208,12 +222,11 @@ async fn assigned(
     client: &PullClient,
     pool: &Pool,
     worker: &Worker,
-    root: &Path,
+    dir: PathBuf,
     slot: Slot,
     lease: Lease,
     stopping: &CancellationToken,
 ) -> Result<()> {
-    let dir = root.join(&lease.ticket.handle);
     let _hold = slot.hold_until_receipt()?;
     let last = AtomicU64::new(crate::queue::now_ms());
     let fresh = |start: u64| {
@@ -244,7 +257,7 @@ async fn assigned(
             !cancellation.is_cancelled() && spool::alive(&dir) && client.renew(&lease).await?,
             "lease no longer valid"
         );
-        let ticket = Ticket::reserved(id, pool.request(&options));
+        let ticket = Ticket::reserved(id, pool.request(&options), dir.join("logs"));
         // The local slot lock stays held while a leased AWS slot executes.
         let mut held = None;
         let placement = match remote::matching(lease.remote.as_ref(), worker.leases_aws())? {
@@ -272,6 +285,16 @@ async fn assigned(
         let local = dir.clone();
         spawn_blocking(move || {
             spool::result(&local, &result)?;
+            // A consumed ticket never executes again; its snapshot is spent.
+            // The result is already recorded, so a failed cleanup must not
+            // turn a finished job into a failure. The reaper removes the
+            // whole entry later.
+            if let Err(error) = spool::release_snapshot(&local) {
+                eprintln!(
+                    "buildpool: releasing the snapshot in {} failed: {error:#}",
+                    local.display()
+                );
+            }
             Ok::<_, anyhow::Error>(result)
         })
         .await?

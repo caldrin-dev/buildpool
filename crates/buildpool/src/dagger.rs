@@ -24,6 +24,7 @@ use tokio::{
 };
 
 mod logs;
+pub(crate) use logs::LogTarget;
 mod paths;
 mod storage;
 
@@ -49,7 +50,7 @@ pub(crate) struct Session {
 }
 
 pub(crate) struct SourceSettings<'a> {
-    pub(crate) logs: Option<(&'a crate::controller::Database, i64, u16)>,
+    pub(crate) logs: Option<LogTarget<'a>>,
     pub(crate) worktree: &'a Path,
     pub(crate) internal_paths: &'a [PathBuf],
     pub(crate) scoped_caches: &'a HashSet<String>,

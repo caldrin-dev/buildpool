@@ -144,12 +144,56 @@ is uncertain, the slot stays quarantined. Verify the dedicated engine is
 idle and the old worker has exited before clearing its `.unclean` marker.
 Use the maintenance API with the name `pull:studio` to drain the example worker.
 
-Pull jobs require supported snapshot filters and a live foreground submitter.
+Pull jobs require supported snapshot filters. A foreground job needs its live
+submitter; a detached or keyed job does not.
 Queue and execution budgets are each limited to one day. The serialized
 local result is limited to 16 MiB. A lost acknowledgement prevents export.
 The first pull submission upgrades the database to version 3. Keep a
 compatible controller available for rollback. Rehearse with a temporary
 database and a dedicated engine using `ops/studio/accept_pull.py`.
+
+#### Detached pull jobs and logs
+
+By default `run --pull` stays in the foreground and cancels the job when it
+exits. Add `--detach` to print the job ID and return. The job keeps running and
+the agent on the submitting Mac keeps its output. Add `--idempotency-key KEY`
+(with or without `--detach`) to make resubmission safe: the same key with the
+same request returns the same job ID, and the same key with a different request
+is refused with exit code 125.
+
+```sh
+id=$(buildpool run --pull --detach --idempotency-key build-42 --out out.tar -- make test)
+buildpool jobs watch --pull "$id"      # wait, then print the result and publish the output
+buildpool logs --pull "$id" --follow   # stream the spooled output as it is written
+buildpool jobs cancel --pull "$id"     # request cancellation
+```
+
+`logs --pull`, `jobs watch --pull` and `jobs cancel --pull` only work on the
+Mac that submitted the job, with the same `--state-dir` and `BUILDPOOL_SUBMIT_TOKEN`.
+Output is redacted and capped at 2 MiB, as on the controller, and never leaves
+that Mac. Detached and keyed jobs, with their key and local result, are kept for their
+time budget plus 24 hours from submission, after which the key is forgotten. Logs stay in the submitter's state
+directory.
+
+Paths in the request, including `--out`, are resolved when the job is
+submitted, so a job can be watched from any directory. A key matches a
+request with the same resolved paths, platform, command, environment and
+options; it does not look at the contents of the source tree. Keys are scoped
+to the controller URL and `BUILDPOOL_SUBMIT_TOKEN`: after a token rotation,
+earlier keys and job IDs are no longer found and a resubmission starts a new
+job. Interrupting a foreground `run --pull --idempotency-key` cancels the job
+unless the key was first submitted with `--detach`; then it only stops
+watching.
+
+Upgrade the pull worker before using `--detach` or `--idempotency-key`. A
+worker of this version marks the state directory when it starts
+(`local-jobs/durable-v1`), and the submitter refuses detached and keyed jobs
+until that marker exists. Detached and keyed jobs are kept in
+`local-jobs/durable/`, which v0.11.0 and older workers never scan: after a
+downgrade, or while old and new workers share the state directory during a
+rolling upgrade, an older worker that leases such a job fails it instead of
+running it, and never deletes it. Upgrade every worker slot before
+submitting detached or keyed jobs.
 
 ### Read-only control console
 

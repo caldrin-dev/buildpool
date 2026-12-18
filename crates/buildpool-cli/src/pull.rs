@@ -1,11 +1,24 @@
-use anyhow::{Context, Result};
-use buildpool::controller::pull::PullClient;
+use super::output::{print_json, print_result};
+use anyhow::{Context, Result, bail};
+use buildpool::{
+    Pool,
+    controller::{
+        Submission,
+        agent::{self, PullJob},
+        pull::PullClient,
+    },
+};
+use std::path::Path;
 use tokio::signal::unix::{SignalKind, signal};
 
 pub(super) fn client(url: Option<&str>, name: &str) -> Result<PullClient> {
     let server = url.context("pass --server or set BUILDPOOL_SERVER")?;
     let token = std::env::var(name).with_context(|| format!("set {name}"))?;
     PullClient::new(server, &token)
+}
+
+pub(super) fn submitter(url: Option<&str>) -> Result<PullClient> {
+    client(url, "BUILDPOOL_SUBMIT_TOKEN")
 }
 
 pub(super) fn shutdown() -> Result<impl Future<Output = ()>> {
@@ -17,4 +30,85 @@ pub(super) fn shutdown() -> Result<impl Future<Output = ()>> {
             _ = terminate.recv() => (),
         }
     })
+}
+
+/// How `run --pull` hands the job over, matching the controller's `run`.
+pub(super) struct Run<'a> {
+    pub(super) detach: bool,
+    pub(super) key: Option<String>,
+    pub(super) timings: bool,
+    pub(super) state: &'a Path,
+}
+
+pub(super) async fn run(
+    client: &PullClient,
+    pool: &Pool,
+    submission: Submission,
+    how: Run<'_>,
+) -> Result<u8> {
+    if !how.detach && how.key.is_none() {
+        // The process owns the job: it ends when this process ends.
+        let result = agent::submit(client, pool, how.state, submission, shutdown()?).await?;
+        return result.map_or(Ok(130), |result| print_result(result, how.timings));
+    }
+    let submit = |detached| {
+        agent::submit_durable(
+            client,
+            pool,
+            how.state,
+            submission,
+            how.key.as_deref(),
+            detached,
+        )
+    };
+    if how.detach {
+        println!("{}", submit(true).await?.id());
+        return Ok(0);
+    }
+    // Listen before submitting, so an interrupt during submission still
+    // cancels the job this process owns.
+    let stop = shutdown()?;
+    let job = submit(false).await?;
+    tokio::select! {
+        biased;
+        () = stop => {
+            // A replay of a key first submitted detached only watches it.
+            if !job.detached() {
+                job.cancel(client).await?;
+            }
+            Ok(130)
+        }
+        code = finish(client, &job, how.timings) => code,
+    }
+}
+
+/// Attach to a detached job and collect its result; never cancels it.
+pub(super) async fn watch(client: &PullClient, state: &Path, id: i64, timings: bool) -> Result<u8> {
+    let job = PullJob::open(client, state, id)?;
+    let stop = shutdown()?;
+    tokio::select! {
+        code = finish(client, &job, timings) => code,
+        () = stop => Ok(130),
+    }
+}
+
+pub(super) async fn cancel(client: &PullClient, state: &Path, id: i64) -> Result<()> {
+    let job = PullJob::open(client, state, id)?;
+    let accepted = job.cancel(client).await?;
+    print_json(&serde_json::json!({
+        "id": id,
+        "accepted": accepted,
+        "status": job.status(client).await?,
+    }))
+}
+
+async fn finish(client: &PullClient, job: &PullJob, timings: bool) -> Result<u8> {
+    match job.wait(client).await {
+        Ok(Some(result)) => print_result(result, timings),
+        Ok(None) => Ok(130),
+        Err(error) => match job.error()? {
+            Some(message) => bail!("job {}: {message}", job.id()),
+            None => Err(error),
+        },
+    }
 }

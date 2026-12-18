@@ -130,6 +130,19 @@ impl PullClient {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
+    /// A stable, non-secret name for the controller and credential, to scope
+    /// local state. Job numbers and keys from another controller never match.
+    pub(crate) fn identity(&self) -> String {
+        use sha2::Digest;
+        let digest = sha2::Sha256::new()
+            .chain_update(b"buildpool-pull-scope/v1\0")
+            .chain_update(self.base.as_str().as_bytes())
+            .chain_update(b"\0")
+            .chain_update(self.token.as_bytes())
+            .finalize();
+        crate::digest_hex(&digest)
+    }
+
     pub async fn submit(&self, ticket: &LocalTicket) -> Result<i64> {
         self.post("/v1/local/submit", ticket).await
     }

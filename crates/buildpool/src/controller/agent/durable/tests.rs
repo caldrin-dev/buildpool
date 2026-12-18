@@ -1,0 +1,321 @@
+use super::*;
+use crate::controller::agent::{append_log, tests::controller};
+use std::sync::atomic::Ordering;
+
+const KEY: Option<&str> = Some("damwick:check-1");
+
+fn finished(dir: &Path, artifact: &str) -> Result<()> {
+    fs::write(dir.join("artifact"), artifact)?;
+    let result = JobResult {
+        worker: "pull:studio".into(),
+        slot: 1,
+        exit_code: 0,
+        stdout: "hello\n".into(),
+        stderr: String::new(),
+        attempts: 1,
+        wall_ms: 5,
+        timing: crate::Timing::default(),
+    };
+    spool::result(dir, &Ok(result))?;
+    spool::acknowledge(dir, Some(0))
+}
+
+/// Rewrite one field of an entry's durable record.
+fn set_durable(dir: &Path, field: &str, value: u64) -> Result<()> {
+    let path = dir.join("durable");
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    record[field] = value.into();
+    fs::remove_file(&path)?;
+    fs::write(path, serde_json::to_vec(&record)?)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_key_replays_the_same_job_without_resubmitting() -> Result<()> {
+    let c = controller("running").await?;
+    let client = c.client('f')?;
+    let job = submit_durable(&client, &c.pool, &c.root, c.submission(), KEY, true).await?;
+    let again = submit_durable(&client, &c.pool, &c.root, c.submission(), KEY, false).await?;
+    assert_eq!((job.id(), again.id()), (21, 21));
+    assert_eq!(c.submits.load(Ordering::SeqCst), 1);
+    // The first submission decides whether the job was handed over.
+    assert!(again.detached());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_key_conflict_is_a_typed_error() -> Result<()> {
+    let c = controller("running").await?;
+    let client = c.client('f')?;
+    submit_durable(&client, &c.pool, &c.root, c.submission(), KEY, true).await?;
+    let mut changed = c.submission();
+    changed.job.argv = vec!["other".into()];
+    let error = submit_durable(&client, &c.pool, &c.root, changed, KEY, true)
+        .await
+        .err()
+        .context("conflicting key accepted")?;
+    assert!(error.downcast_ref::<KeyConflict>().is_some());
+    assert!(
+        submit_durable(
+            &client,
+            &c.pool,
+            &c.root,
+            c.submission(),
+            Some("bad key"),
+            true
+        )
+        .await
+        .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_key_is_fingerprinted_after_paths_are_resolved() -> Result<()> {
+    let c = controller("running").await?;
+    let client = c.client('f')?;
+    submit_durable(&client, &c.pool, &c.root, c.submission(), KEY, true).await?;
+    let mut spelled = c.submission();
+    spelled.job.source = c.root.join("context/../worktree");
+    let again = submit_durable(&client, &c.pool, &c.root, spelled, KEY, true).await?;
+    assert_eq!(again.id(), 21);
+    // The same key from another checkout names a different submission.
+    let mut elsewhere = c.submission();
+    elsewhere.job.source = c.root.join("context");
+    let error = submit_durable(&client, &c.pool, &c.root, elsewhere, KEY, true)
+        .await
+        .err()
+        .context("a key replayed another checkout's job")?;
+    assert!(error.downcast_ref::<KeyConflict>().is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_relative_destination_is_stored_absolute() -> Result<()> {
+    let c = controller("running").await?;
+    let client = c.client('f')?;
+    let mut relative = c.submission();
+    relative.job.output.as_mut().context("output")?.destination = "bp-0jo-11-out.tar".into();
+    let job = submit_durable(&client, &c.pool, &c.root, relative, None, true).await?;
+    let stored = spool::durable(&job.dir).context("durable")?.destination;
+    assert_eq!(
+        stored,
+        Some(std::env::current_dir()?.join("bp-0jo-11-out.tar"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn submission_requires_an_agent_that_keeps_durable_entries() -> Result<()> {
+    let c = controller("running").await?;
+    fs::remove_file(spool::root(&c.root)?.join("durable-v1"))?;
+    let refused = submit_durable(&c.client('f')?, &c.pool, &c.root, c.submission(), KEY, true)
+        .await
+        .err()
+        .context("submitted without a durable-capable agent")?;
+    assert!(format!("{refused:#}").contains("upgrade"));
+    assert_eq!(c.submits.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn keys_and_numbers_are_scoped_to_the_controller_credential() -> Result<()> {
+    let c = controller("running").await?;
+    let (mine, theirs) = (c.client('f')?, c.client('e')?);
+    submit_durable(&mine, &c.pool, &c.root, c.submission(), KEY, true).await?;
+    let other = submit_durable(&theirs, &c.pool, &c.root, c.submission(), KEY, true).await?;
+    assert_eq!(other.id(), 22);
+    assert_eq!(PullJob::open(&mine, &c.root, 21)?.id(), 21);
+    assert!(PullJob::open(&theirs, &c.root, 21).is_err());
+    assert!(PullJob::open(&mine, &c.root, 99).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn open_explains_foreground_and_expired_entries() -> Result<()> {
+    let c = controller("running").await?;
+    let client = c.client('f')?;
+    let root = spool::root(&c.root)?;
+    let foreground = spool::Pending::stage(&root, c.submission(), "linux/arm64".into(), 60_000)?;
+    foreground.bind(5)?;
+    let error = PullJob::open(&client, &c.root, 5).err().context("opened")?;
+    assert!(format!("{error:#}").contains("foreground"));
+    let job = submit_durable(&client, &c.pool, &c.root, c.submission(), None, true).await?;
+    set_durable(&job.dir, "keep_until_ms", 0)?;
+    let error = PullJob::open(&client, &c.root, 21)
+        .err()
+        .context("opened")?;
+    assert!(format!("{error:#}").contains("retention"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_expired_key_submits_anew_and_its_record_is_reaped() -> Result<()> {
+    let c = controller("running").await?;
+    let client = c.client('f')?;
+    let first = submit_durable(&client, &c.pool, &c.root, c.submission(), KEY, true).await?;
+    set_durable(&first.dir, "keep_until_ms", 0)?;
+    let second = submit_durable(&client, &c.pool, &c.root, c.submission(), KEY, true).await?;
+    assert_eq!(second.id(), 22);
+    let root = spool::durable_root(&c.root)?;
+    let old = std::time::SystemTime::UNIX_EPOCH;
+    File::open(&first.dir)?.set_modified(old)?;
+    for record in fs::read_dir(root.join("keys"))? {
+        File::open(record?.path())?.set_modified(old)?;
+    }
+    spool::reap(&root)?;
+    assert!(!first.dir.exists() && second.dir.exists());
+    assert_eq!(fs::read_dir(root.join("keys"))?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_claims_of_one_key_share_one_job() -> Result<()> {
+    let c = controller("running").await?;
+    let (a, b) = (c.client('f')?, c.client('f')?);
+    let (x, y) = tokio::join!(
+        submit_durable(&a, &c.pool, &c.root, c.submission(), KEY, true),
+        submit_durable(&b, &c.pool, &c.root, c.submission(), KEY, true),
+    );
+    assert_eq!(x?.id(), y?.id());
+    assert_eq!(spool::entries(&spool::durable_root(&c.root)?)?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn retained_entries_survive_their_submitter_but_unbound_ones_are_reaped() -> Result<()> {
+    let c = controller("running").await?;
+    let client = c.client('f')?;
+    let root = spool::durable_root(&c.root)?;
+    let job = submit_durable(&client, &c.pool, &c.root, c.submission(), None, true).await?;
+    File::open(&job.dir)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+    assert!(spool::alive(&job.dir));
+    spool::reap(&root)?;
+    assert!(job.dir.exists());
+    // Staged, persisted, but never numbered: the submitter died first.
+    fs::remove_file(job.dir.join("job"))?;
+    assert!(spool::retained(&job.dir));
+    set_durable(&job.dir, "bind_by_ms", 0)?;
+    File::open(&job.dir)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+    spool::reap(&root)?;
+    assert!(!job.dir.exists());
+    Ok(())
+}
+
+/// The v0.11.0 reaper: every handle-named directory directly under
+/// `local-jobs` whose submitter and executor locks are free is deleted.
+fn reap_as_v0_11_0(root: &Path) -> Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let named = entry
+            .file_name()
+            .to_str()
+            .is_some_and(crate::controller::pull::identifier);
+        let dir = entry.path();
+        if !named || !dir.symlink_metadata()?.is_dir() {
+            continue;
+        }
+        let (Ok(owner), Ok(active)) = (
+            File::open(dir.join("alive")),
+            File::open(dir.join("executing")),
+        ) else {
+            continue;
+        };
+        if let (Ok(_owner), Ok(_active)) = (
+            spool::SpoolLock::acquire(owner),
+            spool::SpoolLock::acquire(active),
+        ) {
+            fs::remove_dir_all(dir)?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_older_agent_neither_reaps_nor_runs_durable_entries() -> Result<()> {
+    let c = controller("running").await?;
+    let client = c.client('f')?;
+    let job = submit_durable(&client, &c.pool, &c.root, c.submission(), KEY, true).await?;
+    let old = std::time::SystemTime::UNIX_EPOCH;
+    let durable = spool::durable_root(&c.root)?;
+    for dir in [&job.dir, &durable, &durable.join("keys")] {
+        File::open(dir)?.set_modified(old)?;
+    }
+    let root = spool::root(&c.root)?;
+    reap_as_v0_11_0(&root)?;
+    assert!(job.dir.join("manifest").is_file());
+    assert_eq!(fs::read_dir(durable.join("keys"))?.count(), 1);
+    // An older agent looks for the leased handle directly under the spool,
+    // finds nothing to lock and fails the lease.
+    let handle = job.dir.file_name().context("handle")?;
+    assert!(File::open(root.join(handle).join("executing")).is_err());
+    // This version's agent finds it.
+    let handle = handle.to_str().context("handle")?;
+    assert_eq!(spool::locate(&root, &durable, handle), job.dir);
+    assert_eq!(PullJob::open(&client, &c.root, job.id())?.id(), 21);
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_watchers_publish_the_output_once() -> Result<()> {
+    let c = controller("succeeded").await?;
+    let client = c.client('f')?;
+    let job = submit_durable(&client, &c.pool, &c.root, c.submission(), None, true).await?;
+    finished(&job.dir, "built")?;
+    let (x, y) = tokio::join!(job.wait(&client), job.wait(&client));
+    assert_eq!(x?.context("cancelled")?.stdout, "hello\n");
+    assert_eq!(y?.context("cancelled")?.stdout, "hello\n");
+    assert_eq!(fs::read_to_string(c.root.join("published"))?, "built");
+    assert!(!job.dir.join("source").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_interrupted_publication_completes_but_a_foreign_file_is_kept() -> Result<()> {
+    let c = controller("succeeded").await?;
+    let client = c.client('f')?;
+    let job = submit_durable(&client, &c.pool, &c.root, c.submission(), None, true).await?;
+    finished(&job.dir, "built")?;
+    // The previous collector published, then stopped before recording it.
+    fs::write(c.root.join("published"), "built")?;
+    assert!(job.wait(&client).await?.is_some());
+    fs::remove_file(c.root.join("published"))?;
+    let other = submit_durable(&client, &c.pool, &c.root, c.submission(), None, true).await?;
+    finished(&other.dir, "built")?;
+    fs::write(c.root.join("published"), "someone else's")?;
+    assert!(other.wait(&client).await.is_err());
+    assert_eq!(
+        fs::read_to_string(c.root.join("published"))?,
+        "someone else's"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn logs_complete_only_after_the_executor_releases_the_entry() -> Result<()> {
+    let c = controller("cancelled").await?;
+    let client = c.client('f')?;
+    let job = submit_durable(&client, &c.pool, &c.root, c.submission(), None, true).await?;
+    let logs = job.dir.join("logs");
+    append_log(&logs, 1, &[("stdout", "start\n".into())])?;
+    let executor = spool::SpoolLock::acquire(File::open(job.dir.join("executing"))?)?;
+    assert!(!job.logs(&client, 0).await?.complete);
+    // A torn write is repaired by the next append and never shown.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&logs)?
+        .write_all(b"{\"attempt\":1")?;
+    append_log(&logs, 1, &[("stderr", "stopped\n".into())])?;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&logs)?
+        .write_all(b"{\"attempt\":1")?;
+    drop(executor);
+    let page = job.logs(&client, 0).await?;
+    let texts: Vec<_> = page.entries.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(texts, ["start\n", "stopped\n"]);
+    assert!(page.complete);
+    Ok(())
+}
+
+use std::io::Write as _;

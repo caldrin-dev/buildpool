@@ -176,18 +176,22 @@ async fn worker_releases_the_slot_but_withholds_unaccepted_results() -> Result<(
         &root,
         PathBuf::from("/usr/bin/false"),
     )?;
-    for accepted in [false, true] {
-        let pending =
-            spool::Pending::stage(&spool, submission(&root), "linux/arm64".into(), 60_000)?;
+    let durable = spool::durable_root(&root)?;
+    // The worker serves leases for foreground and durable entries alike.
+    for (accepted, base) in [(false, &spool), (true, &spool), (true, &durable)] {
+        let pending = spool::Pending::stage(base, submission(&root), "linux/arm64".into(), 60_000)?;
         pending.bind(13)?;
         let ticket = pending.ticket.clone();
         let stop = CancellationToken::new();
         let signal = stop.clone();
+        let polls = std::sync::Arc::new(AtomicU64::new(0));
+        let counter = polls.clone();
         let app = Router::new()
             .route(
                 "/v1/worker/poll",
                 post(move |Json(poll): Json<Poll>| {
                     let ticket = ticket.clone();
+                    counter.fetch_add(1, Ordering::SeqCst);
                     async move {
                         Json(Lease {
                             job_id: 13,
@@ -214,15 +218,88 @@ async fn worker_releases_the_slot_but_withholds_unaccepted_results() -> Result<(
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let client = PullClient::new(&format!("http://{}", socket.local_addr()?), &"f".repeat(64))?;
         let worker = serve(&client, &pool, &root, 2, stop.cancelled());
-        tokio::select! {
-            result = axum::serve(socket, app) => result?,
-            result = timeout(Duration::from_millis(800), worker) => result??,
-        }
-        assert!(spool.join(&pending.ticket.handle).join("result").is_file());
-        assert_eq!(pending.acknowledged(), accepted);
+        // The completion handler stops the worker, so it returns on its own
+        // after exactly one lease, however slowly the machine runs. The
+        // bound only turns a regression into a failure instead of a hang.
+        timeout(Duration::from_secs(60), async {
+            tokio::select! {
+                result = axum::serve(socket, app) => result.map_err(anyhow::Error::from),
+                result = worker => result,
+            }
+        })
+        .await
+        .context("the worker never finished its lease")??;
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert!(spool::durable_supported(&spool));
+        assert!(!pending.dir().join("source").exists());
+        assert!(base.join(&pending.ticket.handle).join("result").is_file());
+        assert_eq!(spool::acknowledged(pending.dir()), accepted);
         assert!(pool.reserve_local(local(&pool)?, 2)?.is_some());
     }
     Ok(())
+}
+
+/// A fake controller that numbers submissions from 21 and reports `status`.
+pub(super) struct Controller {
+    _tmp: tempfile::TempDir,
+    pub root: PathBuf,
+    pub pool: Pool,
+    pub url: String,
+    pub submits: std::sync::Arc<std::sync::atomic::AtomicI64>,
+}
+
+impl Controller {
+    pub fn client(&self, token: char) -> Result<PullClient> {
+        PullClient::new(&self.url, &token.to_string().repeat(64))
+    }
+
+    pub fn submission(&self) -> Submission {
+        submission(&self.root)
+    }
+}
+
+pub(super) async fn controller(status: &'static str) -> Result<Controller> {
+    use axum::{Json, Router, routing::post};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    };
+    let tmp = fixture()?;
+    let root = tmp.path().canonicalize()?;
+    let pool = Pool::new(Config::parse(CONFIG)?, &root, PathBuf::from("dagger"))?;
+    let submits = Arc::new(AtomicI64::new(0));
+    let counter = submits.clone();
+    let numbers = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let app = Router::new()
+        .route(
+            "/v1/local/submit",
+            // Like the controller, a resubmitted ticket keeps its number.
+            post(move |Json(ticket): Json<LocalTicket>| {
+                let numbers = numbers.clone();
+                let counter = counter.clone();
+                async move {
+                    let mut numbers = numbers.lock().expect("numbers");
+                    Json(
+                        *numbers
+                            .entry(ticket.handle)
+                            .or_insert_with(|| 21 + counter.fetch_add(1, Ordering::SeqCst)),
+                    )
+                }
+            }),
+        )
+        .route("/v1/local/status", post(async move || Json(status)))
+        .route("/v1/local/cancel", post(async || Json(true)));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", socket.local_addr()?);
+    tokio::spawn(async move { axum::serve(socket, app).await });
+    spool::advertise_durable(&spool::root(&root)?)?;
+    Ok(Controller {
+        _tmp: tmp,
+        root,
+        pool,
+        url,
+        submits,
+    })
 }
 
 #[test]

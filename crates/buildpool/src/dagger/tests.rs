@@ -155,7 +155,11 @@ slots=1"#,
     };
     session.process.wait().await.unwrap();
     let result = session
-        .execute_logged("{exec}", "/exec", Some((&db, id, 1)))
+        .execute_logged(
+            "{exec}",
+            "/exec",
+            Some(super::LogTarget::Database(&db, id, 1)),
+        )
         .await
         .unwrap();
     assert_eq!(result.exit_code, 17);
