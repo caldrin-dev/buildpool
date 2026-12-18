@@ -547,12 +547,29 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
 /// Log a problem when it appears or changes, and once when all have cleared,
 /// so a queue that stays unreadable does not log on every pass.
 fn log_changed_problems(previous: &[String], current: &[String]) {
-    for problem in current.iter().filter(|problem| !previous.contains(problem)) {
+    for problem in changed_problems(previous, current) {
         eprintln!("buildpool: controller reconciliation failed for {problem}");
     }
     if current.is_empty() && !previous.is_empty() {
         eprintln!("buildpool: every interruption queue is readable again");
     }
+}
+
+/// Problems whose subject (the queue and the fleets it holds) was not reported on
+/// the previous pass. The AWS error after the subject carries a request id that
+/// differs on every call, so it is not compared.
+fn changed_problems<'a>(previous: &[String], current: &'a [String]) -> Vec<&'a String> {
+    let subject = |problem: &str| {
+        problem
+            .split_once(": ")
+            .map_or(problem, |(head, _)| head)
+            .to_owned()
+    };
+    let seen: Vec<String> = previous.iter().map(|problem| subject(problem)).collect();
+    current
+        .iter()
+        .filter(|problem| !seen.contains(&subject(problem)))
+        .collect()
 }
 
 // The caller holds RECONCILE_GATE. Recheck AWS while the spare is also fenced.

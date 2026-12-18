@@ -112,7 +112,7 @@ pub struct AwsConfig {
     /// MagicDNS domain of workers enrolled as `buildpool-<instance-id>`.
     /// The default transport of every instance and fleet that sets none.
     pub tailscale_dns_suffix: Option<String>,
-    /// The default interruption queue of every instance and fleet.
+    /// The default interruption queue of every Spot fleet that sets none.
     pub interruption_queue: Option<String>,
     /// Override the queue deadline of Spot-eligible submissions in seconds.
     pub spot_queue_seconds: Option<NonZeroU16>,

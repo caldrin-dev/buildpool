@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn an_unreadable_queue_is_reported_once_whatever_its_request_ids() {
+    let queue =
+        "interruption queue https://sqs.us-east-2.amazonaws.com/1/q is unreadable, holding spot";
+    let first = vec![format!("{queue}: AccessDenied (aws_request_id: a)")];
+    let again = vec![format!("{queue}: AccessDenied (aws_request_id: b)")];
+    let more = vec![
+        again[0].clone(),
+        "interruption queue https://sqs.us-east-2.amazonaws.com/1/r is unreadable: timeout"
+            .to_owned(),
+    ];
+    let cases: [(&[String], &[String], usize); 4] = [
+        (&[], &first, 1),
+        (&first, &again, 0),
+        (&again, &more, 1),
+        (&more, &[], 0),
+    ];
+    for (previous, current, logged) in cases {
+        assert_eq!(
+            changed_problems(previous, current).len(),
+            logged,
+            "{previous:?} -> {current:?}"
+        );
+    }
+}
+
+#[test]
 fn routes_resource_leases_to_separate_engine_ports() {
     let mut target: Target = serde_json::from_value(serde_json::json!({
         "id": "i-00000000000000001", "market": "on-demand", "port": 1234
