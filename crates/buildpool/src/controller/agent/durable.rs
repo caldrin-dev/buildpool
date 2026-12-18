@@ -97,27 +97,27 @@ impl PullJob {
     /// attached.
     pub fn open(client: &PullClient, state: &Path, id: i64) -> Result<Self> {
         ensure!(id > 0, "invalid job identifier");
-        let root = spool::root(state)?;
+        let numbered = |dir: &Path| dir.is_dir() && spool::bound(dir).ok().flatten() == Some(id);
         let scope = client.identity();
         let mut reason = None;
-        for entry in fs::read_dir(&root)? {
-            let dir = entry?.path();
-            let named = dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(crate::controller::pull::identifier);
+        for dir in spool::entries(&spool::durable_root(state)?)? {
             // Numbers from different controllers may coincide: keep looking.
-            if !named || !dir.is_dir() || spool::bound(&dir).ok().flatten() != Some(id) {
+            if !numbered(&dir) {
                 continue;
             }
             match spool::durable(&dir) {
-                None => {
-                    reason = Some("is a foreground job; only its submitting process follows it")
-                }
                 Some(value) if value.scope != scope => {}
                 Some(_) if !spool::retained(&dir) => reason = Some("has passed its retention"),
                 Some(_) => return Self::at(id, dir),
+                None => {}
             }
+        }
+        if reason.is_none()
+            && spool::entries(&spool::root(state)?)?
+                .iter()
+                .any(|dir| numbered(dir))
+        {
+            reason = Some("is a foreground job; only its submitting process follows it");
         }
         match reason {
             Some(reason) => bail!("pull job {id} {reason}"),
@@ -200,13 +200,14 @@ pub async fn submit_durable(
     key: Option<&str>,
     detached: bool,
 ) -> Result<PullJob> {
-    let root = spool::root(state)?;
+    let spool = spool::root(state)?;
     ensure!(
-        spool::durable_supported(&root),
+        spool::durable_supported(&spool),
         "the pull worker for {} has not run this version; upgrade and restart it \
          before submitting detached or keyed jobs",
-        root.display()
+        spool.display()
     );
+    let root = spool::durable_root(state)?;
     let submission = super::normalize(pool, submission)?;
     let scope = client.identity();
     let key = key
@@ -339,6 +340,14 @@ impl Key {
 
     /// Remove the record read as `seen`, never one a concurrent submitter
     /// has claimed since.
+    ///
+    /// Accepted window, at expiry only: if B forgets the expired record and
+    /// claims the key after this caller read it, the rename below moves B's
+    /// record aside. A third submitter C that looks before the restoring link
+    /// finds no record and claims the key, and the restore yields to C. B's job
+    /// still runs, but the key now names C's job, so one key started two jobs.
+    /// This needs three submissions of one key within that instant of its
+    /// expiry, and is accepted rather than locking every replay.
     fn forget(&self, seen: &fs::Metadata) -> Result<()> {
         let aside = self.path.with_extension(random_id()?);
         match fs::rename(&self.path, &aside) {

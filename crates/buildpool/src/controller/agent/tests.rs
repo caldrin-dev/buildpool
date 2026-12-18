@@ -176,9 +176,10 @@ async fn worker_releases_the_slot_but_withholds_unaccepted_results() -> Result<(
         &root,
         PathBuf::from("/usr/bin/false"),
     )?;
-    for accepted in [false, true] {
-        let pending =
-            spool::Pending::stage(&spool, submission(&root), "linux/arm64".into(), 60_000)?;
+    let durable = spool::durable_root(&root)?;
+    // The worker serves leases for foreground and durable entries alike.
+    for (accepted, base) in [(false, &spool), (true, &spool), (true, &durable)] {
+        let pending = spool::Pending::stage(base, submission(&root), "linux/arm64".into(), 60_000)?;
         pending.bind(13)?;
         let ticket = pending.ticket.clone();
         let stop = CancellationToken::new();
@@ -217,15 +218,20 @@ async fn worker_releases_the_slot_but_withholds_unaccepted_results() -> Result<(
         let client = PullClient::new(&format!("http://{}", socket.local_addr()?), &"f".repeat(64))?;
         let worker = serve(&client, &pool, &root, 2, stop.cancelled());
         // The completion handler stops the worker, so it returns on its own
-        // after exactly one lease, however slowly the machine runs.
-        tokio::select! {
-            result = axum::serve(socket, app) => result?,
-            result = worker => result?,
-        }
+        // after exactly one lease, however slowly the machine runs. The
+        // bound only turns a regression into a failure instead of a hang.
+        timeout(Duration::from_secs(60), async {
+            tokio::select! {
+                result = axum::serve(socket, app) => result.map_err(anyhow::Error::from),
+                result = worker => result,
+            }
+        })
+        .await
+        .context("the worker never finished its lease")??;
         assert_eq!(polls.load(Ordering::SeqCst), 1);
         assert!(spool::durable_supported(&spool));
         assert!(!pending.dir().join("source").exists());
-        assert!(spool.join(&pending.ticket.handle).join("result").is_file());
+        assert!(base.join(&pending.ticket.handle).join("result").is_file());
         assert_eq!(spool::acknowledged(pending.dir()), accepted);
         assert!(pool.reserve_local(local(&pool)?, 2)?.is_some());
     }

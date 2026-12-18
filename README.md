@@ -171,11 +171,15 @@ job. Interrupting a foreground `run --pull --idempotency-key` cancels the job
 unless the key was first submitted with `--detach`; then it only stops
 watching.
 
-Upgrade the pull worker before using `--detach` or `--idempotency-key`. Older
-workers delete entries they do not own, so a worker of this version marks the
-state directory when it starts (`local-jobs/durable-v1`) and the submitter
-refuses detached and keyed jobs until that marker exists. Do not downgrade
-the worker below this version while detached jobs are retained.
+Upgrade the pull worker before using `--detach` or `--idempotency-key`. A
+worker of this version marks the state directory when it starts
+(`local-jobs/durable-v1`), and the submitter refuses detached and keyed jobs
+until that marker exists. Detached and keyed jobs are kept in
+`local-jobs/durable/`, which v0.11.0 and older workers never scan: after a
+downgrade, or while old and new workers share the state directory during a
+rolling upgrade, an older worker that leases such a job fails it instead of
+running it, and never deletes it. Upgrade every worker slot before
+submitting detached or keyed jobs.
 
 ### Read-only control console
 

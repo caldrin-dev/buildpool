@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::File,
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -163,14 +163,15 @@ pub async fn serve(
 ) -> Result<()> {
     let worker = local(pool)?;
     let root = spool::root(state)?;
+    let durable = spool::durable_root(state)?;
     spool::advertise_durable(&root)?;
     let stopping = CancellationToken::new();
     let mut cleanup = Instant::now();
     tokio::pin!(shutdown);
     loop {
         if Instant::now() >= cleanup {
-            let path = root.clone();
-            spawn_blocking(move || spool::reap(&path)).await??;
+            let paths = [root.clone(), durable.clone()];
+            spawn_blocking(move || paths.iter().try_for_each(|path| spool::reap(path))).await??;
             cleanup = Instant::now() + Duration::from_secs(60);
         }
         let next = async {
@@ -189,7 +190,8 @@ pub async fn serve(
                     Err(_) => client.poll(&poll).await?,
                 };
                 if let Some(lease) = lease {
-                    assigned(client, pool, &root, slot, lease, &stopping).await?;
+                    let dir = spool::locate(&root, &durable, &lease.ticket.handle);
+                    assigned(client, pool, dir, slot, lease, &stopping).await?;
                     return Ok::<_, anyhow::Error>(());
                 }
             }
@@ -211,12 +213,11 @@ pub async fn serve(
 async fn assigned(
     client: &PullClient,
     pool: &Pool,
-    root: &Path,
+    dir: PathBuf,
     slot: Slot,
     lease: Lease,
     stopping: &CancellationToken,
 ) -> Result<()> {
-    let dir = root.join(&lease.ticket.handle);
     let _hold = slot.hold_until_receipt()?;
     let last = AtomicU64::new(crate::queue::now_ms());
     let fresh = |start: u64| {
@@ -260,7 +261,15 @@ async fn assigned(
         spawn_blocking(move || {
             spool::result(&local, &result)?;
             // A consumed ticket never executes again; its snapshot is spent.
-            spool::release_snapshot(&local)?;
+            // The result is already recorded, so a failed cleanup must not
+            // turn a finished job into a failure. The reaper removes the
+            // whole entry later.
+            if let Err(error) = spool::release_snapshot(&local) {
+                eprintln!(
+                    "buildpool: releasing the snapshot in {} failed: {error:#}",
+                    local.display()
+                );
+            }
             Ok::<_, anyhow::Error>(result)
         })
         .await?

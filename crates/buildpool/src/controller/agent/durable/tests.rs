@@ -157,7 +157,7 @@ async fn an_expired_key_submits_anew_and_its_record_is_reaped() -> Result<()> {
     set_durable(&first.dir, "keep_until_ms", 0)?;
     let second = submit_durable(&client, &c.pool, &c.root, c.submission(), KEY, true).await?;
     assert_eq!(second.id(), 22);
-    let root = spool::root(&c.root)?;
+    let root = spool::durable_root(&c.root)?;
     let old = std::time::SystemTime::UNIX_EPOCH;
     File::open(&first.dir)?.set_modified(old)?;
     for record in fs::read_dir(root.join("keys"))? {
@@ -178,17 +178,7 @@ async fn concurrent_claims_of_one_key_share_one_job() -> Result<()> {
         submit_durable(&b, &c.pool, &c.root, c.submission(), KEY, true),
     );
     assert_eq!(x?.id(), y?.id());
-    let entries = fs::read_dir(spool::root(&c.root)?)?
-        .filter(|entry| {
-            entry.as_ref().is_ok_and(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(crate::controller::pull::identifier)
-            })
-        })
-        .count();
-    assert_eq!(entries, 1);
+    assert_eq!(spool::entries(&spool::durable_root(&c.root)?)?.len(), 1);
     Ok(())
 }
 
@@ -196,7 +186,7 @@ async fn concurrent_claims_of_one_key_share_one_job() -> Result<()> {
 async fn retained_entries_survive_their_submitter_but_unbound_ones_are_reaped() -> Result<()> {
     let c = controller("running").await?;
     let client = c.client('f')?;
-    let root = spool::root(&c.root)?;
+    let root = spool::durable_root(&c.root)?;
     let job = submit_durable(&client, &c.pool, &c.root, c.submission(), None, true).await?;
     File::open(&job.dir)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
     assert!(spool::alive(&job.dir));
@@ -209,6 +199,60 @@ async fn retained_entries_survive_their_submitter_but_unbound_ones_are_reaped() 
     File::open(&job.dir)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
     spool::reap(&root)?;
     assert!(!job.dir.exists());
+    Ok(())
+}
+
+/// The v0.11.0 reaper: every handle-named directory directly under
+/// `local-jobs` whose submitter and executor locks are free is deleted.
+fn reap_as_v0_11_0(root: &Path) -> Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let named = entry
+            .file_name()
+            .to_str()
+            .is_some_and(crate::controller::pull::identifier);
+        let dir = entry.path();
+        if !named || !dir.symlink_metadata()?.is_dir() {
+            continue;
+        }
+        let (Ok(owner), Ok(active)) = (
+            File::open(dir.join("alive")),
+            File::open(dir.join("executing")),
+        ) else {
+            continue;
+        };
+        if let (Ok(_owner), Ok(_active)) = (
+            spool::SpoolLock::acquire(owner),
+            spool::SpoolLock::acquire(active),
+        ) {
+            fs::remove_dir_all(dir)?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_older_agent_neither_reaps_nor_runs_durable_entries() -> Result<()> {
+    let c = controller("running").await?;
+    let client = c.client('f')?;
+    let job = submit_durable(&client, &c.pool, &c.root, c.submission(), KEY, true).await?;
+    let old = std::time::SystemTime::UNIX_EPOCH;
+    let durable = spool::durable_root(&c.root)?;
+    for dir in [&job.dir, &durable, &durable.join("keys")] {
+        File::open(dir)?.set_modified(old)?;
+    }
+    let root = spool::root(&c.root)?;
+    reap_as_v0_11_0(&root)?;
+    assert!(job.dir.join("manifest").is_file());
+    assert_eq!(fs::read_dir(durable.join("keys"))?.count(), 1);
+    // An older agent looks for the leased handle directly under the spool,
+    // finds nothing to lock and fails the lease.
+    let handle = job.dir.file_name().context("handle")?;
+    assert!(File::open(root.join(handle).join("executing")).is_err());
+    // This version's agent finds it.
+    let handle = handle.to_str().context("handle")?;
+    assert_eq!(spool::locate(&root, &durable, handle), job.dir);
+    assert_eq!(PullJob::open(&client, &c.root, job.id())?.id(), 21);
     Ok(())
 }
 
