@@ -139,7 +139,7 @@ enum MaintenanceAction {
 #[derive(Args)]
 struct RunArgs {
     /// Queue through a private controller with source and results kept locally.
-    #[arg(long, conflicts_with_all = ["detach", "idempotency_key", "spot_retries"])]
+    #[arg(long, conflicts_with = "spot_retries")]
     pull: bool,
     #[arg(long, default_value = ".")]
     source: PathBuf,
@@ -213,9 +213,15 @@ enum Jobs {
         id: i64,
         #[arg(long)]
         timings: bool,
+        /// Attach to a detached pull job submitted from this machine.
+        #[arg(long)]
+        pull: bool,
     },
     Cancel {
         id: i64,
+        /// Cancel a detached pull job submitted from this machine.
+        #[arg(long)]
+        pull: bool,
     },
     Attempts {
         id: i64,
@@ -338,7 +344,14 @@ async fn run(cli: Cli) -> Result<u8> {
     };
     match cli.command {
         Action::Ci(command) => ci::run(command).await,
-        Action::Logs(options) => return logs::run(&remote()?, options).await,
+        Action::Logs(options) if options.pull => {
+            let job = controller::agent::PullJob::open(&state, options.id)?;
+            let client = pull::submitter(cli.server.as_deref())?;
+            return logs::run(&logs::Source::Pull(&client, job), options).await;
+        }
+        Action::Logs(options) => {
+            return logs::run(&logs::Source::Controller(&remote()?), options).await;
+        }
         Action::Worker { slot } => {
             controller::agent::serve(
                 &pull::client(cli.server.as_deref(), "BUILDPOOL_WORKER_TOKEN")?,
@@ -397,12 +410,34 @@ async fn run(cli: Cli) -> Result<u8> {
                 .await?;
             Ok(0)
         }
+        Action::Jobs {
+            action:
+                Jobs::Watch {
+                    id,
+                    timings,
+                    pull: true,
+                },
+        } => {
+            pull::watch(
+                &pull::submitter(cli.server.as_deref())?,
+                &state,
+                id,
+                timings,
+            )
+            .await
+        }
+        Action::Jobs {
+            action: Jobs::Cancel { id, pull: true },
+        } => {
+            pull::cancel(&pull::submitter(cli.server.as_deref())?, &state, id).await?;
+            Ok(0)
+        }
         Action::Jobs { action } => {
             let client = remote()?;
             match action {
                 Jobs::List { before, limit } => print_json(&client.list(before, limit).await?)?,
                 Jobs::Show { id } => print_json(&client.job(id).await?)?,
-                Jobs::Cancel { id } => print_json(&client.cancel(id).await?)?,
+                Jobs::Cancel { id, .. } => print_json(&client.cancel(id).await?)?,
                 Jobs::Attempts { id } => print_json(&client.attempts(id).await?)?,
                 Jobs::Timings { id, json } => {
                     let report = client.timings(id).await?;
@@ -412,7 +447,7 @@ async fn run(cli: Cli) -> Result<u8> {
                         print_job_timings(&report);
                     }
                 }
-                Jobs::Watch { id, timings } => {
+                Jobs::Watch { id, timings, .. } => {
                     return wait_for_job(&client, id, timings, false).await;
                 }
             }
@@ -608,15 +643,14 @@ async fn run(cli: Cli) -> Result<u8> {
                 spot_retries,
             };
             if pull {
-                let result = controller::agent::submit(
-                    &pull::client(cli.server.as_deref(), "BUILDPOOL_SUBMIT_TOKEN")?,
-                    &local()?,
-                    &state,
-                    Submission { job, options },
-                    pull::shutdown()?,
-                )
-                .await?;
-                return result.map_or(Ok(130), |result| print_result(result, timings));
+                let how = pull::Run {
+                    detach,
+                    key: idempotency_key,
+                    timings,
+                    state: &state,
+                };
+                let client = pull::submitter(cli.server.as_deref())?;
+                return pull::run(&client, &local()?, Submission { job, options }, how).await;
             }
             if cli.server.is_some() {
                 job.source = absolute(&job.source)?;
@@ -740,46 +774,4 @@ async fn main() -> ExitCode {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_cli_keeps_the_build_and_run_host_lists_separate() {
-        let cli = Cli::try_parse_from([
-            "buildpool",
-            "run",
-            "--docker-context",
-            ".",
-            "--allow-host",
-            "index.crates.io",
-            "--allow-host",
-            "static.crates.io",
-            "--build-allow-host",
-            "archive.ubuntu.com",
-            "--",
-            "true",
-        ])
-        .unwrap();
-        let Action::Run(args) = cli.command else {
-            panic!("expected run arguments");
-        };
-        let RunArgs {
-            allow_host,
-            build_allow_host,
-            ..
-        } = *args;
-        assert_eq!(
-            network(allow_host),
-            Network::Allow {
-                hosts: vec!["index.crates.io".into(), "static.crates.io".into()]
-            }
-        );
-        assert_eq!(
-            network(build_allow_host),
-            Network::Allow {
-                hosts: vec!["archive.ubuntu.com".into()]
-            }
-        );
-        assert_eq!(network(Vec::new()), Network::None {});
-    }
-}
+mod tests;

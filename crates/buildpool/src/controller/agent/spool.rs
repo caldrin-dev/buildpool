@@ -42,6 +42,25 @@ impl Drop for SpoolLock {
     }
 }
 
+/// A detached or keyed submission outlives its submitting process. Its
+/// authorization lasts until the deadline, unless the controller cancels it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Durable {
+    keep_until_ms: u64,
+    destination: Option<PathBuf>,
+}
+
+fn durable(dir: &Path) -> Option<Durable> {
+    let bytes = bounded(&dir.join("durable"), 8192).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Whether a durable entry's authorization is still current.
+pub(super) fn retained(dir: &Path) -> bool {
+    durable(dir).is_some_and(|value| now_ms() <= value.keep_until_ms)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Manifest {
@@ -221,47 +240,140 @@ impl Pending {
         })
     }
 
-    pub fn bind(&self, id: i64) -> Result<()> {
-        ensure!(id > 0, "invalid job identifier");
-        let expires = now_ms().saturating_add(self.ticket.wait_ms);
-        save(
-            self.directory.path(),
-            "job",
-            &serde_json::to_vec(&(id, expires))?,
-        )
+    pub fn dir(&self) -> &Path {
+        self.directory.path()
     }
 
-    pub fn acknowledged(&self) -> bool {
-        self.directory.path().join("accepted").is_file()
+    pub fn bind(&self, id: i64) -> Result<()> {
+        bind(self.dir(), self.ticket.wait_ms, id)
+    }
+
+    /// Let the entry outlive this process until `keep_until_ms`. The
+    /// destination is kept beside the manifest, outside the executor's view.
+    pub fn persist(&self, keep_until_ms: u64) -> Result<()> {
+        let value = Durable {
+            keep_until_ms,
+            destination: self.destination.clone(),
+        };
+        save(self.dir(), "durable", &serde_json::to_vec(&value)?)
+    }
+
+    /// Hand a persisted entry over to the reaper's retention deadline.
+    pub fn release(self) -> PathBuf {
+        let Self {
+            directory, _alive, ..
+        } = self;
+        directory.keep()
     }
 
     pub fn finish(self, succeeded: bool) -> Result<JobResult> {
-        let dir = self.directory.path();
-        let accepted: Option<u8> = serde_json::from_slice(&bounded(&dir.join("accepted"), 4)?)?;
-        let bytes =
-            bounded(&dir.join("result"), MAX_RESULT).context("no acknowledged local result")?;
-        let result: Result<JobResult, String> = serde_json::from_slice(&bytes)?;
-        let result = result.map_err(anyhow::Error::msg)?;
-        ensure!(
-            accepted == Some(result.exit_code) && (result.exit_code == 0) == succeeded,
-            "completion status mismatch"
-        );
-        if succeeded && let Some(destination) = self.destination {
-            let path = dir.join("artifact");
-            ensure!(path.symlink_metadata()?.is_file(), "invalid output");
-            let parent = destination.parent().context("missing output parent")?;
-            let mut temp = NamedTempFile::new_in(parent)?;
-            io::copy(&mut File::open(path)?, &mut temp)?;
-            temp.as_file().sync_all()?;
-            temp.persist_noclobber(destination)?;
-        }
-        Ok(result)
+        collect(self.dir(), self.destination.as_deref(), succeeded)
     }
+}
+
+/// Bind the controller's job number once. A replayed submission of the same
+/// ticket must receive the same number.
+pub(super) fn bind(dir: &Path, wait_ms: u64, id: i64) -> Result<()> {
+    ensure!(id > 0, "invalid job identifier");
+    let expires = now_ms().saturating_add(wait_ms);
+    let Err(error) = save(dir, "job", &serde_json::to_vec(&(id, expires))?) else {
+        return Ok(());
+    };
+    ensure!(
+        bound(dir)? == Some(id),
+        error.context("job identity mismatch")
+    );
+    Ok(())
+}
+
+pub(super) fn bound(dir: &Path) -> Result<Option<i64>> {
+    match bounded(&dir.join("job"), 64) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice::<(i64, u64)>(&bytes)?.0)),
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn ticket(dir: &Path) -> Result<LocalTicket> {
+    Ok(serde_json::from_slice(&bounded(
+        &dir.join("ticket"),
+        4096,
+    )?)?)
+}
+
+pub(super) fn acknowledged(dir: &Path) -> bool {
+    dir.join("accepted").is_file()
+}
+
+/// The executor's error for a job that produced no command result.
+pub(super) fn failure(dir: &Path) -> Result<Option<String>> {
+    if !dir.join("result").is_file() {
+        return Ok(None);
+    }
+    let bytes = bounded(&dir.join("result"), MAX_RESULT)?;
+    Ok(serde_json::from_slice::<Result<JobResult, String>>(&bytes)?.err())
+}
+
+fn collect(dir: &Path, destination: Option<&Path>, succeeded: bool) -> Result<JobResult> {
+    let accepted: Option<u8> = serde_json::from_slice(&bounded(&dir.join("accepted"), 4)?)?;
+    let bytes = bounded(&dir.join("result"), MAX_RESULT).context("no acknowledged local result")?;
+    let result: Result<JobResult, String> = serde_json::from_slice(&bytes)?;
+    let result = result.map_err(anyhow::Error::msg)?;
+    ensure!(
+        accepted == Some(result.exit_code) && (result.exit_code == 0) == succeeded,
+        "completion status mismatch"
+    );
+    if succeeded && let Some(destination) = destination {
+        let path = dir.join("artifact");
+        ensure!(path.symlink_metadata()?.is_file(), "invalid output");
+        let parent = destination.parent().context("missing output parent")?;
+        let mut temp = NamedTempFile::new_in(parent)?;
+        io::copy(&mut File::open(path)?, &mut temp)?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(destination)?;
+    }
+    Ok(result)
+}
+
+/// Collect a durable entry's result. Any number of watchers may ask; the
+/// output is published once, and the source snapshot is then released.
+pub(super) fn collect_durable(dir: &Path, succeeded: bool) -> Result<JobResult> {
+    let value = durable(dir).context("not a detached local job")?;
+    let guard = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("collect"))?;
+    guard.lock()?;
+    let published = dir.join("published").is_file();
+    let destination = value.destination.as_deref().filter(|_| !published);
+    let result = collect(dir, destination, succeeded)?;
+    if !published {
+        save(dir, "published", b"")?;
+        for snapshot in ["source", "context", "artifact"] {
+            let path = dir.join(snapshot);
+            match path.symlink_metadata() {
+                Ok(meta) if meta.is_dir() => fs::remove_dir_all(path)?,
+                Ok(_) => fs::remove_file(path)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    guard.unlock()?;
+    Ok(result)
 }
 
 pub(super) fn alive(dir: &Path) -> bool {
     File::open(dir.join("alive"))
         .is_ok_and(|f| matches!(SpoolLock::acquire(f), Err(TryLockError::WouldBlock)))
+        || retained(dir)
 }
 
 /// A hard-killed submitter cannot run TempDir cleanup. Only remove our
@@ -280,7 +392,10 @@ pub(super) fn reap(root: &Path) -> Result<()> {
         let Ok(meta) = dir.symlink_metadata() else {
             continue;
         };
-        if !meta.is_dir() || meta.modified()?.elapsed().unwrap_or_default().as_secs() < 60 {
+        if !meta.is_dir()
+            || meta.modified()?.elapsed().unwrap_or_default().as_secs() < 60
+            || retained(&dir)
+        {
             continue;
         }
         let Ok(owner) = File::open(dir.join("alive")) else {
@@ -296,7 +411,7 @@ pub(super) fn reap(root: &Path) -> Result<()> {
             fs::remove_dir_all(dir)?;
         }
     }
-    Ok(())
+    super::durable::reap_keys(root)
 }
 
 pub(super) fn consume(dir: &Path, ticket: &LocalTicket, id: i64) -> Result<Manifest> {

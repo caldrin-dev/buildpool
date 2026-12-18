@@ -218,9 +218,85 @@ async fn worker_releases_the_slot_but_withholds_unaccepted_results() -> Result<(
             result = timeout(Duration::from_millis(800), worker) => result??,
         }
         assert!(spool.join(&pending.ticket.handle).join("result").is_file());
-        assert_eq!(pending.acknowledged(), accepted);
+        assert_eq!(spool::acknowledged(pending.dir()), accepted);
         assert!(pool.reserve_local(local(&pool)?, 2)?.is_some());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_jobs_replay_their_key_stream_logs_and_publish_once() -> Result<()> {
+    use axum::{Json, Router, routing::post};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    };
+    let tmp = fixture()?;
+    let root = tmp.path().canonicalize()?;
+    let pool = Pool::new(Config::parse(CONFIG)?, &root, PathBuf::from("dagger"))?;
+    let submits = Arc::new(AtomicI64::new(0));
+    let counter = submits.clone();
+    let app = Router::new()
+        .route(
+            "/v1/local/submit",
+            post(async move || Json(20 + counter.fetch_add(1, Ordering::SeqCst) + 1)),
+        )
+        .route("/v1/local/status", post(async || Json("succeeded")))
+        .route("/v1/local/cancel", post(async || Json(true)));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", socket.local_addr()?);
+    tokio::spawn(async move { axum::serve(socket, app).await });
+    let client = PullClient::new(&url, &"f".repeat(64))?;
+    let other = PullClient::new(&url, &"e".repeat(64))?;
+
+    let key = Some("damwick:check-1");
+    let job = submit_durable(&client, &pool, &root, submission(&root), key).await?;
+    assert_eq!(job.id(), 21);
+    let again = submit_durable(&client, &pool, &root, submission(&root), key).await?;
+    assert_eq!(again.id(), 21);
+    assert_eq!(submits.load(Ordering::SeqCst), 1);
+    let mut changed = submission(&root);
+    changed.job.argv = vec!["other".into()];
+    let conflict = submit_durable(&client, &pool, &root, changed, key).await;
+    assert!(format!("{:#}", conflict.err().unwrap()).contains("different submission"));
+    let scoped = submit_durable(&other, &pool, &root, submission(&root), key).await?;
+    assert_eq!(scoped.id(), 22);
+    assert!(
+        submit_durable(&client, &pool, &root, submission(&root), Some("bad key"))
+            .await
+            .is_err()
+    );
+
+    // Detached entries outlive their submitter and are found by number.
+    let job = PullJob::open(&root, 21)?;
+    assert!(PullJob::open(&root, 99).is_err());
+    let dir = job.dir.clone();
+    assert!(spool::alive(&dir));
+    append_log(&dir.join("logs"), 1, &[("stdout", "hello\n".into())])?;
+    let page = job.logs(&client, 0).await?;
+    assert!(page.complete);
+    assert_eq!(page.entries[0].text, "hello\n");
+
+    fs::write(dir.join("artifact"), "built")?;
+    let result = crate::JobResult {
+        worker: "pull:studio".into(),
+        slot: 1,
+        exit_code: 0,
+        stdout: "hello\n".into(),
+        stderr: String::new(),
+        attempts: 1,
+        wall_ms: 5,
+        timing: crate::Timing::default(),
+    };
+    spool::result(&dir, &Ok(result))?;
+    spool::acknowledge(&dir, Some(0))?;
+    for _ in 0..2 {
+        let collected = job.wait(&client).await?.unwrap();
+        assert_eq!(collected.stdout, "hello\n");
+    }
+    assert_eq!(fs::read_to_string(root.join("published"))?, "built");
+    assert!(!dir.join("source").exists());
+    assert!(job.cancel(&client).await?);
     Ok(())
 }
 

@@ -113,6 +113,12 @@ impl PullClient {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
+    /// A stable, non-secret name for the credential, to scope local state.
+    pub(crate) fn identity(&self) -> String {
+        use sha2::Digest;
+        crate::digest_hex(&sha2::Sha256::digest(self.token.as_bytes()))
+    }
+
     pub async fn submit(&self, ticket: &LocalTicket) -> Result<i64> {
         self.post("/v1/local/submit", ticket).await
     }

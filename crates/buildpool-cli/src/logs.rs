@@ -1,15 +1,40 @@
 use anyhow::Result;
-use buildpool::controller::{Client, LogEntry};
+use buildpool::controller::{Client, LogEntry, LogPage, agent::PullJob, pull::PullClient};
 use std::{
     collections::VecDeque,
     io::{self, Write},
     time::Duration,
 };
 
+/// Where a job's log pages come from: the controller or the local pull spool.
+pub(super) enum Source<'a> {
+    Controller(&'a Client),
+    Pull(&'a PullClient, PullJob),
+}
+
+impl Source<'_> {
+    async fn page(&self, id: i64, after: i64) -> Result<LogPage> {
+        match self {
+            Self::Controller(client) => client.logs(id, after).await,
+            Self::Pull(client, job) => job.logs(client, after).await,
+        }
+    }
+
+    async fn error(&self, id: i64) -> Result<Option<String>> {
+        match self {
+            Self::Controller(client) => Ok(client.job(id).await?.error),
+            Self::Pull(_, job) => job.error(),
+        }
+    }
+}
+
 #[derive(clap::Args)]
 pub(super) struct Options {
     #[arg(value_parser=clap::value_parser!(i64).range(1..))]
-    id: i64,
+    pub(super) id: i64,
+    /// Read a detached pull job's output from this machine's spool.
+    #[arg(long)]
+    pub(super) pull: bool,
     /// Keep reading until the job reaches a terminal state.
     #[arg(long, short)]
     follow: bool,
@@ -40,11 +65,11 @@ fn emit(entry: &LogEntry, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn run(client: &Client, options: Options) -> Result<u8> {
+pub(super) async fn run(source: &Source<'_>, options: Options) -> Result<u8> {
     let mut cursor = options.after;
     let mut tail = VecDeque::new();
     loop {
-        let page = client.logs(options.id, cursor).await?;
+        let page = source.page(options.id, cursor).await?;
         let more = page.entries.len() == 64;
         for entry in page.entries {
             anyhow::ensure!(entry.cursor > cursor, "non-advancing log cursor");
@@ -75,7 +100,7 @@ pub(super) async fn run(client: &Client, options: Options) -> Result<u8> {
                 }
                 emit(&entry, options.json)?;
             }
-            if let Some(error) = client.job(options.id).await?.error {
+            if let Some(error) = source.error(options.id).await? {
                 eprintln!("{error}");
             }
             return Ok(match page.status.as_str() {

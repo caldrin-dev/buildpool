@@ -18,9 +18,14 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod durable;
+mod logs;
 mod spool;
 #[cfg(test)]
 mod tests;
+
+pub use durable::{PullJob, RETENTION, submit_durable};
+pub(crate) use logs::append_log;
 
 fn random_id() -> Result<String> {
     let mut bytes = [0_u8; 32];
@@ -44,15 +49,9 @@ fn local(pool: &Pool) -> Result<&Worker> {
     Ok(worker)
 }
 
-/// Queue one locally authorized job. The caller owns the only copy of the
-/// output destination and publishes it only after accepted completion.
-pub async fn submit(
-    client: &PullClient,
-    pool: &Pool,
-    state: &Path,
-    mut submission: Submission,
-    shutdown: impl Future<Output = ()>,
-) -> Result<Option<JobResult>> {
+/// Validate a submission against the local worker. Returns the prepared
+/// submission, its platform, queue deadline and overall budget.
+fn admit(pool: &Pool, mut submission: Submission) -> Result<(Submission, String, u64, Duration)> {
     let worker = local(pool)?;
     let options = &mut submission.options;
     let platform = options
@@ -77,6 +76,19 @@ pub async fn submit(
     );
     let budget = options.wait_for_slot + options.timeout + Duration::from_secs(60);
     pool.prepare(&mut submission.job, options)?;
+    Ok((submission, platform, wait_ms, budget))
+}
+
+/// Queue one locally authorized job. The caller owns the only copy of the
+/// output destination and publishes it only after accepted completion.
+pub async fn submit(
+    client: &PullClient,
+    pool: &Pool,
+    state: &Path,
+    submission: Submission,
+    shutdown: impl Future<Output = ()>,
+) -> Result<Option<JobResult>> {
+    let (submission, platform, wait_ms, budget) = admit(pool, submission)?;
     let root = spool::root(state)?;
     let stage = spawn_blocking(move || spool::Pending::stage(&root, submission, platform, wait_ms));
     tokio::pin!(shutdown);
@@ -92,32 +104,7 @@ pub async fn submit(
             Err(_) => client.submit(ticket).await?,
         };
         pending.bind(id)?;
-        loop {
-            let status = match client.status(ticket).await {
-                Ok(status) => status,
-                Err(_) => client.status(ticket).await?,
-            };
-            match status.as_str() {
-                "queued" | "scheduling" | "running" | "cancelling" => {
-                    sleep(Duration::from_millis(250)).await
-                }
-                "cancelled" => return Ok(None),
-                "succeeded" | "failed" => {
-                    // The status transaction commits before the worker receives
-                    // its response. A status alone never authorizes an export.
-                    timeout(Duration::from_secs(12), async {
-                        while !pending.acknowledged() {
-                            sleep(Duration::from_millis(25)).await;
-                        }
-                    })
-                    .await
-                    .context("no local completion receipt")?;
-                    return Ok(Some(status == "succeeded"));
-                }
-                "interrupted" => bail!("local job interrupted"),
-                _ => bail!("unknown job status"),
-            }
-        }
+        durable::settle(client, ticket, pending.dir()).await
     };
     let outcome = tokio::select! {
         biased;
@@ -233,7 +220,7 @@ async fn assigned(
             !cancellation.is_cancelled() && spool::alive(&dir) && client.renew(&lease).await?,
             "lease no longer valid"
         );
-        let ticket = Ticket::reserved(id, pool.request(&options));
+        let ticket = Ticket::reserved(id, pool.request(&options), dir.join("logs"));
         let placement = Placement::Local {
             slot,
             worktree: manifest.worktree,

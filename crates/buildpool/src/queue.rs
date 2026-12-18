@@ -1,4 +1,4 @@
-use crate::{Attempt, Provider, controller::Database, history, slots};
+use crate::{Attempt, Provider, controller::Database, dagger::LogTarget, history, slots};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -35,7 +35,10 @@ pub(crate) struct Ticket {
 
 enum Storage {
     // The remote controller owns admission and history for an outbound lease.
-    Reserved,
+    // Output stays in the submitter's private spool, never on the controller.
+    Reserved {
+        logs: std::path::PathBuf,
+    },
     Files {
         root: std::path::PathBuf,
         dir: TempDir,
@@ -48,19 +51,20 @@ enum Storage {
 }
 
 impl Ticket {
-    pub(crate) fn log_target(&self, attempt: u16) -> Option<(&Database, i64, u16)> {
+    pub(crate) fn log_target(&self, attempt: u16) -> Option<LogTarget<'_>> {
         match &self.storage {
-            Storage::Sqlite { database, id } => Some((database, *id, attempt)),
-            _ => None,
+            Storage::Sqlite { database, id } => Some(LogTarget::Database(database, *id, attempt)),
+            Storage::Reserved { logs } => Some(LogTarget::Spool(logs, attempt)),
+            Storage::Files { .. } => None,
         }
     }
 
-    pub(crate) fn reserved(id: i64, request: Request) -> Self {
+    pub(crate) fn reserved(id: i64, request: Request, logs: std::path::PathBuf) -> Self {
         Self {
             id: id.to_string(),
             request,
             paused_queue_ms: 0,
-            storage: Storage::Reserved,
+            storage: Storage::Reserved { logs },
         }
     }
 
@@ -106,7 +110,7 @@ impl Ticket {
 
     pub fn waiting(&self) -> Result<()> {
         match &self.storage {
-            Storage::Reserved => Ok(()),
+            Storage::Reserved { .. } => Ok(()),
             Storage::Files { dir, .. } => {
                 let mut new = NamedTempFile::new_in(dir.path())?;
                 serde_json::to_writer(new.as_file_mut(), &self.request)?;
@@ -119,7 +123,7 @@ impl Ticket {
 
     pub fn leased(&self, worker: &str, slot: u16) -> Result<()> {
         match &self.storage {
-            Storage::Reserved => Ok(()),
+            Storage::Reserved { .. } => Ok(()),
             Storage::Files { dir, .. } => Ok(fs::remove_file(dir.path().join("waiting.json"))?),
             Storage::Sqlite { database, id } => database.running(*id, worker, slot),
         }
@@ -127,7 +131,7 @@ impl Ticket {
 
     pub fn record(&self, attempt: &Attempt) -> Result<()> {
         match &self.storage {
-            Storage::Reserved => Ok(()),
+            Storage::Reserved { .. } => Ok(()),
             Storage::Files { root, .. } => history::append(root, attempt),
             Storage::Sqlite { database, id } => database.record(*id, attempt),
         }

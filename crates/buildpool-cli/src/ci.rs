@@ -89,7 +89,10 @@ pub(super) async fn run(command: Command) -> Result<u8> {
     let token = std::env::var("BUILDPOOL_CI_TOKEN").context("set BUILDPOOL_CI_TOKEN")?;
     let client = Client::ci_gateway(&endpoint, token)?;
     let (options, watch, action) = match command {
-        Command::Logs(options) => return super::logs::run(&client, options).await,
+        Command::Logs(options) => {
+            anyhow::ensure!(!options.pull, "CI jobs have no pull spool");
+            return super::logs::run(&super::logs::Source::Controller(&client), options).await;
+        }
         Command::Status(o) => (o, false, None),
         Command::Watch(o) => (o, true, None),
         Command::Retry(o) => (o, false, Some(Action::Retry)),

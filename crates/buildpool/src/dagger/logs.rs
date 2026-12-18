@@ -3,14 +3,32 @@ use crate::{controller::Database, egress::JobEgress};
 use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
-use std::{io::Read, time::Duration};
+use std::{io::Read, path::Path, time::Duration};
 use tokio::time::timeout;
 
 const LIMIT: usize = 2 * 1024 * 1024;
 const STREAMS: [&str; 2] = ["stdout", "stderr"];
 
+/// Where an attempt's live output is persisted.
+#[derive(Clone, Copy)]
+pub(crate) enum LogTarget<'a> {
+    /// The controller database, fenced by the job's terminal status.
+    Database(&'a Database, i64, u16),
+    /// The submitter's private spool on the pull worker's machine.
+    Spool(&'a Path, u16),
+}
+
+impl LogTarget<'_> {
+    fn append(self, rows: &[(&str, String)]) -> Result<()> {
+        match self {
+            Self::Database(database, job, attempt) => database.append_logs(job, attempt, rows),
+            Self::Spool(path, attempt) => crate::controller::agent::append_log(path, attempt, rows),
+        }
+    }
+}
+
 struct Capture<'a> {
-    target: (&'a Database, i64, u16),
+    target: LogTarget<'a>,
     auth: &'a JobEgress,
     trace: String,
     pending: [String; 2],
@@ -91,9 +109,7 @@ impl Capture<'_> {
                 }
             }
         }
-        self.target
-            .0
-            .append_logs(self.target.1, self.target.2, &rows)?;
+        self.target.append(&rows)?;
         for (stream, text) in rows {
             if let Some(index) = STREAMS.iter().position(|s| *s == stream) {
                 self.written[index].push_str(&text);
@@ -141,9 +157,7 @@ impl Capture<'_> {
                 ));
             }
         }
-        self.target
-            .0
-            .append_logs(self.target.1, self.target.2, &rows)
+        self.target.append(&rows)
     }
 }
 
@@ -161,7 +175,7 @@ impl Session {
         &self,
         query: &str,
         key: &str,
-        target: Option<(&Database, i64, u16)>,
+        target: Option<LogTarget<'_>>,
     ) -> Result<ExecResult> {
         let Some(target) = target else {
             return self
@@ -214,7 +228,7 @@ impl Session {
         if let Ok(output) = &result
             && capture.finish(output).is_err()
         {
-            eprintln!("buildpool: could not persist job logs for job {}", target.1);
+            eprintln!("buildpool: could not persist live job logs");
         }
         result
     }
