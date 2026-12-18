@@ -118,6 +118,23 @@ class Studio(unittest.TestCase):
         self.assertEqual(output.splitlines(), [value, value])
         self.assertEqual((share / "result/exit").read_text(), "17")
 
+    def test_install_refreshes_worker_scripts_only_on_an_installed_studio(self):
+        # bp-ili: a fixed run-worker.sh and guest-dns.sh must reach an existing installation.
+        source, base = self.root / "source", self.root / "base"
+        source.mkdir()
+        base.mkdir()
+        (source / "run-worker.sh").write_text("new worker")
+        (source / "guest-dns.sh").write_text("new dns")
+        services.refresh_worker_scripts(source, base)
+        self.assertEqual(list(base.iterdir()), [])
+        (base / "run-worker.sh").write_text("old worker")
+        services.refresh_worker_scripts(source, base)
+        self.assertEqual((base / "run-worker.sh").read_text(), "new worker")
+        self.assertEqual((base / "run-worker.sh").stat().st_mode & 0o777, 0o700)
+        self.assertEqual((base / "guest-dns.sh").read_text(), "new dns")
+        self.assertEqual((base / "guest-dns.sh").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(p.name for p in base.iterdir()), ["guest-dns.sh", "run-worker.sh"])
+
     def test_health_rejects_stale_snapshot(self):
         with patch.object(services, "BACKUPS", self.backups):
             with self.assertRaises(RuntimeError):

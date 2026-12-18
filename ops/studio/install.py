@@ -65,6 +65,7 @@ def restore(args):
     copy(HERE / "buildpool-studio", LOCAL / "bin/buildpool-studio", 0o700)
     for script in ("run-controller.sh", "run-worker.sh"):
         copy(HERE / script, BASE / script, 0o700)
+    copy(HERE / "guest-dns.sh", BASE / "guest-dns.sh", 0o600)
     subprocess.run([HERE / "linux.sh"], check=True)
     if any(w["platform"] == "darwin/arm64" for w in settings["workers"]):
         subprocess.run([HERE / "macos.sh"], check=True)
