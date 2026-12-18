@@ -1,7 +1,7 @@
 use crate::{
     Market, Provider, SlotResources, Worker,
     aws::{Aws, Group, InstanceState, LaunchTemplate, RetirementRequestOutcome},
-    config::{AwsConfig, AwsFleet, AwsInstance},
+    config::{AwsConfig, AwsFleet, AwsInstance, Transport},
     controller::Retirement,
     queue::{Request, now_ms},
     slots::Slots,
@@ -9,7 +9,9 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
-use std::{future::Future, time::Duration};
+use std::{collections::BTreeSet, future::Future, time::Duration};
+
+mod interruptions;
 
 pub(crate) const RECONCILE_GATE: &str = ".fleet-reconcile";
 
@@ -61,6 +63,26 @@ pub(crate) struct Inventory {
     has_fleet_membership: bool,
     pub refreshed_ms: u64,
     pub candidates: Vec<Candidate>,
+    /// Why some configured capacity was held back from this inventory.
+    #[serde(default)]
+    pub problems: Vec<String>,
+}
+
+/// How to reach the engines of `target`, from the entry that produced it.
+pub(crate) fn transport<'a>(config: &'a AwsConfig, target: &Target) -> Result<Transport<'a>> {
+    match &target.fleet {
+        Some(membership) => config
+            .fleets
+            .iter()
+            .find(|fleet| fleet.group == membership.group)
+            .map(|fleet| config.fleet_transport(fleet)),
+        None => config
+            .instances
+            .iter()
+            .find(|instance| instance.instance_id == target.id)
+            .map(|instance| config.instance_transport(instance)),
+    }
+    .with_context(|| format!("{} is no longer in the AWS configuration", target.id))
 }
 
 pub(crate) fn supports(config: &AwsConfig, request: &Request) -> bool {
@@ -109,6 +131,11 @@ pub(crate) async fn contains_member(
 struct AwsView<'a> {
     instances: Vec<(&'a AwsInstance, InstanceState)>,
     fleets: Vec<(&'a AwsFleet, Group)>,
+    /// Indexes into `fleets` of the Spot fleets whose interruption queue could
+    /// not be read. They still count as the Spot choice when demand is assigned,
+    /// as in admission, so Spot demand does not leak to On-Demand capacity
+    /// before its fallback delay. They get no placement or capacity changes.
+    held: BTreeSet<usize>,
 }
 
 async fn inspect<'a>(config: &'a AwsConfig, aws: &Aws) -> Result<AwsView<'a>> {
@@ -126,6 +153,7 @@ async fn inspect<'a>(config: &'a AwsConfig, aws: &Aws) -> Result<AwsView<'a>> {
     Ok(AwsView {
         instances: instances.into_iter().collect::<Result<_, _>>()?,
         fleets: fleets.into_iter().collect::<Result<_, _>>()?,
+        held: BTreeSet::new(),
     })
 }
 
@@ -337,18 +365,18 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
             },
         );
     };
-    let inventory = cached()?;
-    if now_ms().saturating_sub(inventory.refreshed_ms) < 2_000 {
-        return Ok(inventory);
+    let previous = cached()?;
+    if now_ms().saturating_sub(previous.refreshed_ms) < 2_000 {
+        return Ok(previous);
     }
 
-    if let Some(queue) = &config.interruption_queue {
-        aws.notices(queue, |id| slots.mark_draining(&format!("ec2-{id}")))
-            .await?;
-    }
-    let view = inspect(config, aws).await?;
-    for (fleet, group) in &view.fleets {
-        slots.observe_fleet_members(&fleet.group, &group.members)?;
+    let mut view = inspect(config, aws).await?;
+    let problems = interruptions::apply(config, aws, slots, &mut view).await;
+    log_changed_problems(&previous.problems, &problems);
+    for (i, (fleet, group)) in view.fleets.iter().enumerate() {
+        if !view.held.contains(&i) {
+            slots.observe_fleet_members(&fleet.group, &group.members)?;
+        }
     }
     let requests = slots.pending()?;
     let capacities = view
@@ -436,6 +464,9 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
         }
     }
     for (i, (fleet, group)) in view.fleets.iter().enumerate() {
+        if view.held.contains(&i) {
+            continue;
+        }
         let replacement = slots.fleet_replacement(&fleet.group, group)?;
         let demand = &fleet_demand[i];
         let desired = capacities[i]
@@ -507,9 +538,38 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
         has_fleet_membership: true,
         refreshed_ms: now_ms(),
         candidates,
+        problems,
     };
     slots.save_state("aws-inventory.json", &inventory)?;
     Ok(inventory)
+}
+
+/// Log a problem when it appears or changes, and once when all have cleared,
+/// so a queue that stays unreadable does not log on every pass.
+fn log_changed_problems(previous: &[String], current: &[String]) {
+    for problem in changed_problems(previous, current) {
+        eprintln!("buildpool: controller reconciliation failed for {problem}");
+    }
+    if current.is_empty() && !previous.is_empty() {
+        eprintln!("buildpool: every interruption queue is readable again");
+    }
+}
+
+/// Problems whose subject (the queue and the fleets it holds) was not reported on
+/// the previous pass. The AWS error after the subject carries a request id that
+/// differs on every call, so it is not compared.
+fn changed_problems<'a>(previous: &[String], current: &'a [String]) -> Vec<&'a String> {
+    let subject = |problem: &str| {
+        problem
+            .split_once(": ")
+            .map_or(problem, |(head, _)| head)
+            .to_owned()
+    };
+    let seen: Vec<String> = previous.iter().map(|problem| subject(problem)).collect();
+    current
+        .iter()
+        .filter(|problem| !seen.contains(&subject(problem)))
+        .collect()
 }
 
 // The caller holds RECONCILE_GATE. Recheck AWS while the spare is also fenced.
@@ -582,214 +642,4 @@ fn retire_idle(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn routes_resource_leases_to_separate_engine_ports() {
-        let mut target: Target = serde_json::from_value(serde_json::json!({
-            "id": "i-00000000000000001", "market": "on-demand", "port": 1234
-        }))
-        .unwrap();
-        assert_eq!(target.engine_port(2).unwrap(), 1234);
-        target.slot_resources = Some(SlotResources {
-            cpus: 4.try_into().unwrap(),
-            memory_mib: 7168.try_into().unwrap(),
-        });
-        assert_eq!(target.engine_port(1).unwrap(), 1234);
-        assert_eq!(target.engine_port(2).unwrap(), 1235);
-        assert!(target.engine_port(0).is_err());
-        target.port = u16::MAX;
-        assert!(target.engine_port(2).is_err());
-    }
-
-    #[test]
-    fn assigns_backlog_to_standby_when_running_slots_are_reserved() {
-        let directory = tempfile::tempdir().unwrap();
-        let slots = Slots::Files(directory.path().into());
-        let pilot = AwsInstance {
-            name: "pilot".into(),
-            instance_id: "i-00000000000000001".into(),
-            platform: "linux/amd64".into(),
-            slots: 2.try_into().unwrap(),
-            port: 1234.try_into().unwrap(),
-            slot_resources: None,
-            idle_seconds: None,
-        };
-        let standby = AwsInstance {
-            name: "standby".into(),
-            instance_id: "i-00000000000000002".into(),
-            slots: 6.try_into().unwrap(),
-            ..pilot.clone()
-        };
-        let request = Request {
-            platform: pilot.platform.clone(),
-            provider: Some(Provider::Aws),
-            spot: false,
-            submitted_ms: now_ms(),
-        };
-        let mut view = AwsView {
-            instances: vec![
-                (&pilot, InstanceState::Running),
-                (&standby, InstanceState::Stopped),
-            ],
-            fleets: Vec::new(),
-        };
-        let demand = |view: &AwsView<'_>| {
-            let available = view
-                .instances
-                .iter()
-                .map(|(instance, state)| instance_available(instance, *state, &slots).unwrap())
-                .collect::<Vec<_>>();
-            assign(std::slice::from_ref(&request), view, &available, &[])
-                .0
-                .into_iter()
-                .map(|demand| demand.count)
-                .collect::<Vec<_>>()
-        };
-
-        let pilot_worker = instance_worker(&pilot);
-        let _first = slots.try_acquire(&pilot_worker).unwrap().unwrap();
-        assert_eq!(demand(&view), [1, 0]);
-        let _second = slots.try_acquire(&pilot_worker).unwrap().unwrap();
-        assert_eq!(demand(&view), [0, 1]);
-
-        view.instances[0].1 = InstanceState::Stopped;
-        view.instances[1].1 = InstanceState::Starting;
-        assert_eq!(demand(&view), [0, 1]);
-        view.instances[1].1 = InstanceState::Running;
-        assert_eq!(demand(&view), [0, 1]);
-    }
-
-    #[test]
-    fn spot_demand_requests_fallback_at_the_threshold_even_with_in_service_hosts() {
-        let config = crate::Config::parse(
-            r#"default_platform = "linux/amd64"
-[aws]
-region = "us-east-2"
-[[aws.fleets]]
-name = "fallback"
-group = "test-on-demand"
-market = "on-demand"
-platform = "linux/amd64"
-slots_per_instance = 1
-max_instances = 1
-fallback_after_seconds = 60
-[[aws.fleets]]
-name = "spot"
-group = "test-spot"
-market = "spot"
-platform = "linux/amd64"
-slots_per_instance = 1
-max_instances = 1"#,
-        )
-        .unwrap()
-        .aws
-        .unwrap();
-        let view = AwsView {
-            instances: vec![],
-            fleets: config
-                .fleets
-                .iter()
-                .map(|fleet| {
-                    (
-                        fleet,
-                        Group {
-                            desired: 1,
-                            min: 0,
-                            max: 1,
-                            members: vec![],
-                            counts_instances: true,
-                        },
-                    )
-                })
-                .collect(),
-        };
-        let mut request = Request {
-            platform: "linux/amd64".into(),
-            provider: Some(Provider::Aws),
-            spot: true,
-            submitted_ms: now_ms(),
-        };
-        let ready = Capacity {
-            desired: 1,
-            ready: 1,
-            busy_slots: 0,
-            draining_slots: 0,
-            slots: 1,
-            floor: 0,
-            ceiling: 1,
-        };
-        let booting = Capacity { ready: 0, ..ready };
-        let demand = |request: &Request, spot: Capacity| {
-            assign(std::slice::from_ref(request), &view, &[], &[ready, spot])
-                .1
-                .into_iter()
-                .map(|demand| demand.count)
-                .collect::<Vec<_>>()
-        };
-
-        assert_eq!(demand(&request, ready), [0, 1]);
-        assert_eq!(demand(&request, booting), [0, 1]);
-        request.submitted_ms = now_ms().saturating_sub(61_000);
-        assert_eq!(demand(&request, ready), [1, 0]);
-        assert_eq!(demand(&request, booting), [1, 0]);
-        request.spot = false;
-        assert_eq!(demand(&request, ready), [1, 0]);
-    }
-
-    #[test]
-    fn idle_retirement_and_aws_drain_preserve_active_leases() {
-        let directory = tempfile::tempdir().unwrap();
-        let config = r#"default_platform = "linux/amd64"
-[[workers]]
-name = "test-engine"
-provider = "aws"
-platform = "linux/amd64"
-slots = 2
-engine = "tcp://127.0.0.1:1234""#;
-        let worker = crate::Config::parse(config).unwrap().workers.remove(0);
-        let slots = Slots::Sqlite(
-            crate::controller::Database::open(&directory.path().join("test.sqlite"), config)
-                .unwrap(),
-        );
-        let lease = slots.try_acquire(&worker).unwrap().unwrap();
-        let eligible = |_: &Request| true;
-        assert!(!retire_idle(&slots, &worker, Some(0), &[], eligible).unwrap());
-
-        slots.mark_draining(&worker.name).unwrap();
-        assert_eq!(slots.occupied(&worker).unwrap(), 1);
-        assert!(slots.try_acquire(&worker).unwrap().is_none());
-        drop(lease);
-        assert_eq!(slots.occupied(&worker).unwrap(), 0);
-        assert!(!retire_idle(&slots, &worker, Some(0), &[], eligible).unwrap());
-        assert_eq!(slots.worker_flags(&worker.name).unwrap(), (true, false));
-
-        slots.clear_draining(&worker.name).unwrap();
-        assert!(retire_idle(&slots, &worker, Some(0), &[], eligible).unwrap());
-        assert_eq!(slots.worker_flags(&worker.name).unwrap(), (true, true));
-        assert!(slots.try_acquire(&worker).unwrap().is_none());
-    }
-
-    #[test]
-    fn starts_one_worker_from_zero_and_accounts_for_pending_slots() {
-        let empty = Capacity {
-            desired: 0,
-            ready: 0,
-            busy_slots: 0,
-            draining_slots: 0,
-            slots: 8,
-            floor: 0,
-            ceiling: 4,
-        };
-        assert_eq!(empty.scale_target(16, 0, 20), 1);
-        let starting = Capacity {
-            desired: 1,
-            ..empty
-        };
-        assert_eq!(starting.scale_target(8, 25, 20), 1);
-        assert_eq!(starting.scale_target(9, 10, 20), 1);
-        assert_eq!(starting.scale_target(9, 25, 20), 2);
-        assert_eq!(starting.scale_target(1000, 25, 20), 4);
-    }
-}
+mod tests;
