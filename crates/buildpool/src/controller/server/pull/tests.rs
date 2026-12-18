@@ -9,6 +9,8 @@ fn policy() -> PullListener {
             name: "studio".into(),
             platform: "linux/arm64".into(),
             slots: NonZeroU16::MIN,
+            placement: Placement::Local,
+            spot: false,
             worker_sha256: digest(&"a".repeat(64)),
             submit_sha256: digest(&"b".repeat(64)),
         }],
@@ -41,6 +43,207 @@ async fn pull_listener_refuses_exposure_and_shared_credentials() {
 }
 
 #[tokio::test]
+async fn only_an_aws_identity_leases_aws_slots_and_only_to_remote_agents() {
+    let mut spot = policy();
+    spot.workers[0].spot = true;
+    assert!(spot.bind("admin", None, None).await.is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let app = test_state(dir.path());
+    let mut config = policy();
+    config.workers[0].placement = Placement::Aws;
+    let bound = config.bind(&app.token, None, None).await.unwrap();
+    let address = bound.socket.local_addr().unwrap();
+    tokio::spawn(serve(app.clone(), Some(bound)));
+    let worker = PullClient::new(&format!("http://{address}"), &"a".repeat(64)).unwrap();
+    let submitter = PullClient::new(&format!("http://{address}"), &"b".repeat(64)).unwrap();
+    let ticket = LocalTicket {
+        handle: "1".repeat(64),
+        digest: "2".repeat(64),
+        platform: "linux/arm64".into(),
+        wait_ms: 60_000,
+    };
+    submitter.submit(&ticket).await.unwrap();
+    // AWS demand counts only once the identity's agent polls.
+    assert!(app.database.pending().unwrap().is_empty());
+    let mut request = Poll {
+        session: "3".repeat(64),
+        nonce: "4".repeat(64),
+        slot: 1,
+        platform: ticket.platform.clone(),
+        remote: false,
+    };
+    assert!(worker.poll(&request).await.is_err());
+    request.remote = true;
+    // No AWS capacity is configured, so the ticket stays queued.
+    assert_eq!(worker.poll(&request).await.unwrap(), None);
+    let demand = app.database.pending().unwrap();
+    assert_eq!(demand.len(), 1);
+    assert!(!demand[0].spot && demand[0].provider == Some(crate::Provider::Aws));
+    app.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn an_aws_identity_needs_capacity_reachable_over_tailscale() {
+    let identity = |platform: &str| {
+        let mut config = policy();
+        config.workers[0].placement = Placement::Aws;
+        config.workers[0].platform = platform.into();
+        config.bind("admin", None, None)
+    };
+    let aws = |lines: &str| {
+        crate::config::Config::parse(&format!(
+            "default_platform = 'linux/arm64'\n[aws]\nregion = 'us-east-2'\n{lines}\n\
+             [[aws.instances]]\nname = 'b'\ninstance_id = 'i-00000000000000001'\n\
+             platform = 'linux/arm64'\nslots = 1\n"
+        ))
+        .unwrap()
+        .aws
+        .unwrap()
+    };
+    let arm = identity("linux/arm64").await.unwrap().aws_identities();
+    assert!(arm.check(None).is_err());
+    // Without a suffix the instance is reached over SSM, which an agent cannot use.
+    assert!(arm.check(Some(&aws(""))).is_err());
+    let tailscale = aws("tailscale_dns_suffix = 'tail.ts.net'");
+    arm.check(Some(&tailscale)).unwrap();
+    let amd = identity("linux/amd64").await.unwrap().aws_identities();
+    assert!(amd.check(Some(&tailscale)).is_err());
+    // A local identity needs no AWS configuration.
+    let local = policy().bind("admin", None, None).await.unwrap();
+    local.aws_identities().check(None).unwrap();
+}
+
+/// A replacement that strands an AWS identity is refused as startup refuses it,
+/// so its tickets never count as demand that no lease can serve.
+#[tokio::test]
+async fn a_config_replacement_keeps_aws_identities_servable() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_state(dir.path());
+    let mut config = policy();
+    config.workers[0].placement = Placement::Aws;
+    let bound = config.bind(&app.token, None, None).await.unwrap();
+    Arc::get_mut(&mut app).unwrap().aws_identities = bound.aws_identities();
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin = crate::controller::Client::new(
+        &format!("http://{}", socket.local_addr().unwrap()),
+        app.token.clone(),
+    )
+    .unwrap();
+    let router = super::super::router(app.clone());
+    let task = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+    let current = admin.config().await.unwrap();
+    let with_aws = |suffix: &str| crate::controller::ControllerConfig {
+        version: current.version,
+        toml: format!(
+            "{}\n[aws]\nregion = 'us-east-2'\n{suffix}\n[[aws.instances]]\nname = 'b'\n\
+             instance_id = 'i-00000000000000001'\nplatform = 'linux/arm64'\nslots = 1\n",
+            current.toml
+        ),
+    };
+    for refused in [current.clone(), with_aws("")] {
+        let error = admin.replace_config(&refused).await.unwrap_err();
+        assert!(format!("{error:#}").contains("pull:studio"), "{error:#}");
+    }
+    assert_eq!(admin.config().await.unwrap().version, current.version);
+    admin
+        .replace_config(&with_aws("tailscale_dns_suffix = 'tail.ts.net'"))
+        .await
+        .unwrap();
+    task.abort();
+}
+
+/// An agent holds one suffix and one base port, so every entry a lease may
+/// name must share both, and Spot demand must not scale a fleet behind SSM.
+#[tokio::test]
+async fn an_aws_identity_needs_one_tailscale_endpoint_per_platform() {
+    let identities = |spot: bool| {
+        let mut config = policy();
+        config.workers[0].placement = Placement::Aws;
+        config.workers[0].spot = spot;
+        config.bind("admin", None, None)
+    };
+    let on_demand = identities(false).await.unwrap().aws_identities();
+    let spot = identities(true).await.unwrap().aws_identities();
+    let aws = |fleet: &str| {
+        crate::config::Config::parse(&format!(
+            "default_platform = 'linux/arm64'\n[aws]\nregion = 'us-east-2'\n\
+             tailscale_dns_suffix = 'tail.ts.net'\n\
+             [[aws.instances]]\nname = 'b'\ninstance_id = 'i-00000000000000001'\n\
+             platform = 'linux/arm64'\nslots = 1\n\
+             [[aws.fleets]]\nname = 'f'\ngroup = 'buildpool-f'\nplatform = 'linux/arm64'\n\
+             slots_per_instance = 1\nmax_instances = 1\n{fleet}\n"
+        ))
+        .unwrap()
+        .aws
+        .unwrap()
+    };
+    let other_suffix = aws("market = 'on-demand'\ntailscale_dns_suffix = 'other.ts.net'");
+    assert!(on_demand.check(Some(&other_suffix)).is_err());
+    let other_port = aws("market = 'on-demand'\nport = 8081");
+    assert!(on_demand.check(Some(&other_port)).is_err());
+    on_demand
+        .check(Some(&aws("market = 'on-demand'\nport = 1234")))
+        .unwrap();
+    // A Spot fleet with another endpoint, or behind SSM, matters only to Spot.
+    let spot_elsewhere = aws("market = 'spot'\ntailscale_dns_suffix = 'other.ts.net'");
+    on_demand.check(Some(&spot_elsewhere)).unwrap();
+    assert!(spot.check(Some(&spot_elsewhere)).is_err());
+    let spot_ssm = aws("market = 'spot'\ntransport = 'ssm'");
+    on_demand.check(Some(&spot_ssm)).unwrap();
+    assert!(spot.check(Some(&spot_ssm)).is_err());
+    spot.check(Some(&aws("market = 'spot'"))).unwrap();
+}
+
+#[test]
+fn local_polls_and_leases_omit_the_remote_fields_older_peers_reject() {
+    let poll = Poll {
+        session: "3".repeat(64),
+        nonce: "4".repeat(64),
+        slot: 1,
+        platform: "linux/arm64".into(),
+        remote: false,
+    };
+    let json = serde_json::to_value(&poll).unwrap();
+    assert!(json.get("remote").is_none());
+    let lease = Lease {
+        job_id: 1,
+        token: "t".into(),
+        session: poll.session.clone(),
+        slot: 1,
+        ticket: LocalTicket {
+            handle: "1".repeat(64),
+            digest: "2".repeat(64),
+            platform: "linux/arm64".into(),
+            wait_ms: 1,
+        },
+        remote: None,
+    };
+    let json = serde_json::to_value(&lease).unwrap();
+    assert!(json.get("remote").is_none());
+    let back: Lease = serde_json::from_value(json).unwrap();
+    assert_eq!(back.remote, None);
+}
+
+#[tokio::test]
+async fn a_local_identity_refuses_a_remote_poll() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = test_state(dir.path());
+    let bound = policy().bind(&app.token, None, None).await.unwrap();
+    let address = bound.socket.local_addr().unwrap();
+    tokio::spawn(serve(app.clone(), Some(bound)));
+    let worker = PullClient::new(&format!("http://{address}"), &"a".repeat(64)).unwrap();
+    let request = Poll {
+        session: "3".repeat(64),
+        nonce: "4".repeat(64),
+        slot: 1,
+        platform: "linux/arm64".into(),
+        remote: true,
+    };
+    assert!(worker.poll(&request).await.is_err());
+    app.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn pull_listener_scopes_claims_and_receipts_to_authenticated_worker() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = test_state(dir.path());
@@ -49,6 +252,8 @@ async fn pull_listener_scopes_claims_and_receipts_to_authenticated_worker() {
         name: "other".into(),
         platform: "linux/arm64".into(),
         slots: NonZeroU16::MIN,
+        placement: Placement::Local,
+        spot: false,
         worker_sha256: digest(&"c".repeat(64)),
         submit_sha256: digest(&"d".repeat(64)),
     });
@@ -78,6 +283,7 @@ async fn pull_listener_scopes_claims_and_receipts_to_authenticated_worker() {
         nonce: "4".repeat(64),
         slot: 1,
         platform: ticket.platform.clone(),
+        remote: false,
     };
     assert!(worker.submit(&ticket).await.is_err());
     assert!(local.poll(&request).await.is_err());

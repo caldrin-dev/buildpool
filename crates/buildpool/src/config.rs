@@ -33,6 +33,35 @@ pub struct Worker {
     pub engine: Option<String>,
 }
 
+impl Worker {
+    /// A pull agent's `tailscale://<suffix>:<port>` worker drives AWS engines
+    /// that a controller leases under that MagicDNS suffix. The port is the
+    /// engines' base port. Only an agent config may hold such a worker.
+    pub(crate) fn leases_aws(&self) -> bool {
+        self.engine
+            .as_deref()
+            .is_some_and(|engine| engine.starts_with("tailscale://"))
+    }
+
+    /// The MagicDNS suffix and base engine port of a leased AWS worker.
+    pub(crate) fn leased_engine(&self) -> Result<(&str, u16)> {
+        self.engine
+            .as_deref()
+            .and_then(|engine| engine.strip_prefix("tailscale://"))
+            .and_then(|spec| spec.rsplit_once(':'))
+            .and_then(|(suffix, port)| {
+                let port = port.parse::<NonZeroU16>().ok()?;
+                valid_tailscale_suffix(suffix).then_some((suffix, port.get()))
+            })
+            .with_context(|| {
+                format!(
+                    "{} must use tailscale://<MagicDNS suffix>:<engine port>",
+                    self.name
+                )
+            })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -451,6 +480,14 @@ impl Config {
                             .as_deref()
                             .is_some_and(|e| e.starts_with("tart:")),
                     "{} must specify a Linux platform and Dagger engine",
+                    worker.name
+                );
+            }
+            if worker.leases_aws() {
+                worker.leased_engine()?;
+                ensure!(
+                    worker.provider == Provider::Aws,
+                    "{} must be an AWS worker",
                     worker.name
                 );
             }

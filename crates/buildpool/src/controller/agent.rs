@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 mod durable;
 mod logs;
+mod remote;
 mod spool;
 #[cfg(test)]
 mod tests;
@@ -36,18 +37,21 @@ fn random_id() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// The agent's one worker: a local Linux VM, or `tailscale://<suffix>` for
+/// AWS slots that the controller leases.
 fn local(pool: &Pool) -> Result<&Worker> {
     let [worker] = pool.workers() else {
         bail!("configure one dedicated local Linux worker");
     };
+    let local_vm = worker.provider == Provider::Mac
+        && worker
+            .engine
+            .as_deref()
+            .is_some_and(|engine| engine.starts_with("unix:///"));
     ensure!(
-        worker.provider == Provider::Mac
-            && matches!(worker.platform.as_str(), "linux/arm64" | "linux/amd64")
-            && worker
-                .engine
-                .as_deref()
-                .is_some_and(|engine| engine.starts_with("unix:///")),
-        "pull execution requires a local Linux VM with a Unix socket"
+        matches!(worker.platform.as_str(), "linux/arm64" | "linux/amd64")
+            && (local_vm || worker.leased_engine().is_ok()),
+        "pull execution requires a local Linux VM with a Unix socket or leased AWS engines"
     );
     Ok(worker)
 }
@@ -61,7 +65,7 @@ fn normalize(pool: &Pool, mut submission: Submission) -> Result<Submission> {
     options
         .platform
         .get_or_insert_with(|| worker.platform.clone());
-    options.provider.get_or_insert(Provider::Mac);
+    options.provider.get_or_insert(worker.provider);
     let job = &mut submission.job;
     job.source = job
         .source
@@ -86,7 +90,7 @@ fn admit(pool: &Pool, submission: Submission) -> Result<(Submission, String, u64
     let options = &mut submission.options;
     ensure!(
         options.platform.as_ref() == Some(&worker.platform)
-            && options.provider == Some(Provider::Mac)
+            && options.provider == Some(worker.provider)
             && options.spot_retries.is_none(),
         "pull submission must match the local worker"
     );
@@ -100,6 +104,9 @@ fn admit(pool: &Pool, submission: Submission) -> Result<(Submission, String, u64
         options.timeout <= Duration::from_secs(86_400),
         "local timeout exceeds one day"
     );
+    if worker.leases_aws() {
+        remote::egress_free(&submission.job.network)?;
+    }
     let budget = options.wait_for_slot + options.timeout + Duration::from_secs(60);
     pool.prepare(&mut submission.job, options)?;
     Ok((submission, platform, wait_ms, budget))
@@ -184,6 +191,7 @@ pub async fn serve(
                     nonce: random_id()?,
                     slot: number,
                     platform: worker.platform.clone(),
+                    remote: worker.leases_aws(),
                 };
                 let lease = match client.poll(&poll).await {
                     Ok(lease) => lease,
@@ -191,7 +199,7 @@ pub async fn serve(
                 };
                 if let Some(lease) = lease {
                     let dir = spool::locate(&root, &durable, &lease.ticket.handle);
-                    assigned(client, pool, dir, slot, lease, &stopping).await?;
+                    assigned(client, pool, worker, dir, slot, lease, &stopping).await?;
                     return Ok::<_, anyhow::Error>(());
                 }
             }
@@ -213,6 +221,7 @@ pub async fn serve(
 async fn assigned(
     client: &PullClient,
     pool: &Pool,
+    worker: &Worker,
     dir: PathBuf,
     slot: Slot,
     lease: Lease,
@@ -249,14 +258,30 @@ async fn assigned(
             "lease no longer valid"
         );
         let ticket = Ticket::reserved(id, pool.request(&options), dir.join("logs"));
-        let placement = Placement::Local {
-            slot,
-            worktree: manifest.worktree,
+        // The local slot lock stays held while a leased AWS slot executes.
+        let mut held = None;
+        let placement = match remote::matching(lease.remote.as_ref(), worker.leases_aws())? {
+            None => Placement::Local {
+                slot,
+                worktree: manifest.worktree,
+            },
+            Some(remote) => {
+                remote::egress_free(&job.network)?;
+                let (leased, target) =
+                    remote::placement(worker.leased_engine()?, &worker.platform, remote)?;
+                held = Some(slot);
+                Placement::Remote {
+                    slot: leased,
+                    worktree: manifest.worktree,
+                    target,
+                }
+            }
         };
         let result = pool
             .execute_ticket(job, options, &ticket, &cancellation, placement)
             .await
             .map(|result| result.command);
+        drop(held);
         let local = dir.clone();
         spawn_blocking(move || {
             spool::result(&local, &result)?;

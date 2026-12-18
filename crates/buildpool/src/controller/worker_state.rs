@@ -7,12 +7,48 @@ use std::collections::HashSet;
 mod maintenance;
 mod rollout;
 
-fn activity(conn: &Connection, name: &str) -> Result<()> {
+pub(crate) fn activity(conn: &Connection, name: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO workers(name,activity_ms) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET activity_ms=excluded.activity_ms",
         params![name, timestamp_ms(now_ms())],
     )?;
     Ok(())
+}
+
+/// Lease the first free slot under controller admission rules: gates, drain,
+/// maintenance pause and fleet runtime readiness. A pull claim passes its job.
+pub(crate) fn take_slot(
+    tx: &Connection,
+    name: &str,
+    count: u16,
+    excluded: &[u16],
+    fleet: Option<&FleetMembership>,
+    job: Option<i64>,
+) -> Result<Option<u16>> {
+    let blocked: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM gates WHERE name=?1)
+         OR EXISTS(SELECT 1 FROM workers WHERE name=?1 AND draining)
+         OR EXISTS(SELECT 1 FROM worker_maintenance WHERE worker=?1 AND paused_ms IS NOT NULL)",
+        [name],
+        |row| row.get(0),
+    )?;
+    if blocked || !super::fleet_runtime::eligible(tx, name, fleet)? {
+        return Ok(None);
+    }
+    let mut stmt = tx.prepare("SELECT slot FROM leases WHERE worker=?1 AND slot<=?2")?;
+    let occupied = stmt
+        .query_map(params![name, count], |row| row.get::<_, u16>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    let Some(slot) = (1..=count).find(|slot| !excluded.contains(slot) && !occupied.contains(slot))
+    else {
+        return Ok(None);
+    };
+    tx.execute(
+        "INSERT INTO leases(worker,slot,job_id) VALUES(?1,?2,?3)",
+        params![name, slot, job],
+    )?;
+    activity(tx, name)?;
+    Ok(Some(slot))
 }
 
 impl Database {
@@ -43,24 +79,7 @@ impl Database {
         excluded: &[u16],
         fleet: Option<&FleetMembership>,
     ) -> Result<Option<u16>> {
-        self.transaction(|tx| {
-            let blocked: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM gates WHERE name=?1)
-                 OR EXISTS(SELECT 1 FROM workers WHERE name=?1 AND draining)
-                 OR EXISTS(SELECT 1 FROM worker_maintenance WHERE worker=?1 AND paused_ms IS NOT NULL)",
-                [name], |row| row.get(0),
-            )?;
-            if blocked || !super::fleet_runtime::eligible(tx, name, fleet)? { return Ok(None); }
-            let mut stmt = tx.prepare("SELECT slot FROM leases WHERE worker=?1 AND slot<=?2")?;
-            let occupied = stmt.query_map(params![name,count], |row| row.get::<_,u16>(0))?
-                .collect::<rusqlite::Result<HashSet<_>>>()?;
-            let Some(slot) = (1..=count).find(|slot| !excluded.contains(slot) && !occupied.contains(slot)) else {
-                return Ok(None);
-            };
-            tx.execute("INSERT INTO leases(worker,slot) VALUES(?1,?2)", params![name,slot])?;
-            activity(tx, name)?;
-            Ok(Some(slot))
-        })
+        self.transaction(|tx| take_slot(tx, name, count, excluded, fleet, None))
     }
 
     pub(crate) fn release_slot(&self, name: &str, slot: u16) -> Result<()> {

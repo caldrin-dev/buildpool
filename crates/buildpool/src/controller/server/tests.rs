@@ -38,6 +38,7 @@ fn test_state_with_observer(root: &FsPath, config: &str, token: Option<String>) 
         maintenance_token: Some(MAINTENANCE_TOKEN.into()),
         observer,
         pull_workers: Vec::new(),
+        aws_identities: pull::AwsIdentities::default(),
         shutdown: CancellationToken::new(),
         active: Mutex::new(HashMap::new()),
     })

@@ -97,6 +97,7 @@ slots=1"#,
                 platform: "linux/amd64".into(),
                 wait_ms: 60000,
             },
+            None,
         )
         .unwrap();
     let signer = Egress::load(crate::egress::tests::fixture(dir.path())).unwrap();

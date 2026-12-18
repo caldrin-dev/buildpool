@@ -112,8 +112,22 @@ sockets private. No inbound Mac connection is required. The worker and
 submitter accept an HTTPS origin under `.ts.net` or numeric loopback HTTP
 for local rehearsals. No proxies or redirects are followed.
 
+An identity with `"placement": "aws"` (optionally `"spot": true`) instead
+leases a slot on a configured fixed instance or fleet member. Its queued
+tickets count as AWS demand, so the controller scales out, keeps the
+instance up while leased and idle-stops it afterwards. Only instances and
+fleets on the Tailscale transport are leased. The agent stays the Dagger
+client and drives the leased engine over Tailscale. Its config holds one
+worker with `provider = "aws"` and
+`engine = "tailscale://<suffix>:<base engine port>"`. The agent accepts only
+`buildpool-<instance id>.<suffix>` endpoints on the port its slot implies,
+and refuses jobs with an egress allowlist. An interruption notice fails the
+next renewal. Identities default to `"local"`. Remove AWS identities before
+rolling a controller back to 0.11.0, which rejects them. See
+[AWS-backed pull leases](docs/plans/2026-12-18-aws-pull-leases.md).
+
 On the Mac, use a dedicated config containing one static Mac Linux worker
-with a Unix socket. Drain the previous owner before transferring that engine.
+with a Unix socket, or the leased AWS worker above. Drain the previous owner before transferring that engine.
 Use the same private state directory outside the source and context for both
 commands. Set `BUILDPOOL_SERVER` to the private origin. Inject
 `BUILDPOOL_WORKER_TOKEN` into the supervised worker and

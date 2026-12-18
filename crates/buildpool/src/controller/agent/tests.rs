@@ -199,6 +199,7 @@ async fn worker_releases_the_slot_but_withholds_unaccepted_results() -> Result<(
                             slot: poll.slot,
                             session: poll.session,
                             ticket,
+                            remote: None,
                         })
                     }
                 }),

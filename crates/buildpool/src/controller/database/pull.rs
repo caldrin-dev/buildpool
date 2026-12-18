@@ -5,10 +5,10 @@ use super::{
     maintenance, now_ms, record_in, submission, timestamp_ms,
 };
 use crate::{
-    Attempt, JobResult, Outcome, Provider, Timing,
+    Attempt, JobResult, Market, Outcome, Provider, Timing,
     controller::{
         JobView, StorageResult,
-        pull::{Completion, LEASE_MS, Lease, LocalTicket, Poll},
+        pull::{Completion, LEASE_MS, Lease, LocalTicket, Poll, Remote},
     },
 };
 use anyhow::{Result, anyhow, ensure};
@@ -16,8 +16,12 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 use std::time::Duration;
 
+mod remote;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use remote::Offer;
+pub(super) use remote::{migrate, pending_remote};
 
 // Keep the lease identity after release. A fresh, authenticated poll with a
 // new session attests that the agent has cleaned and locked the physical slot.
@@ -54,7 +58,13 @@ fn by_handle(
 }
 
 impl Database {
-    pub(crate) fn submit_local(&self, worker: &str, ticket: &LocalTicket) -> Result<i64> {
+    /// `market` marks a ticket of an AWS identity: its demand scales AWS capacity.
+    pub(crate) fn submit_local(
+        &self,
+        worker: &str,
+        ticket: &LocalTicket,
+        market: Option<Market>,
+    ) -> Result<i64> {
         self.transaction(|tx| {
             let request = serde_json::to_string(ticket)?;
             if let Some((id, original)) = by_handle(tx, worker, ticket)? {
@@ -71,8 +81,8 @@ impl Database {
             )?;
             let id = tx.last_insert_rowid();
             tx.execute(
-                "INSERT INTO pull_jobs(job_id,worker,handle) VALUES(?1,?2,?3)",
-                params![id, worker, ticket.handle],
+                "INSERT INTO pull_jobs(job_id,worker,handle,market) VALUES(?1,?2,?3,?4)",
+                params![id, worker, ticket.handle, market.map(remote::market_name)],
             )?;
             event(tx, id, "queued", &json!({}))?;
             Ok(id)
@@ -136,7 +146,7 @@ impl Database {
             if !admission_available(tx, limit)? || blocked(tx, worker, poll.slot)? {
                 return Ok((None, false));
             }
-            let Some((id, ticket)) = oldest(tx, worker, &poll.platform, now)? else {
+            let Some((id, ticket)) = oldest(tx, worker, &poll.platform, now, false)? else {
                 return Ok((None, false));
             };
             let token = tx.query_row(
@@ -161,6 +171,7 @@ impl Database {
                 session: poll.session.clone(),
                 slot: poll.slot,
                 ticket,
+                remote: None,
             }), true))
         })?;
         if changed {
@@ -206,11 +217,18 @@ impl Database {
             let id = lease.job_id;
             let accepted = outcome != Outcome::Cancelled;
             let timing = record(tx, id, now, outcome, completion.timing.clone())?;
-            release(tx, id, accepted.then_some(receipt))?;
+            release(tx, id, accepted.then_some(receipt), true)?;
             let result = completion.exit_code.map(|exit_code| StorageResult {
                 command: JobResult {
-                    worker: worker.to_owned(),
-                    slot: lease.slot,
+                    worker: lease
+                        .remote
+                        .as_ref()
+                        .map_or(worker, |remote| &remote.worker)
+                        .to_owned(),
+                    slot: lease
+                        .remote
+                        .as_ref()
+                        .map_or(lease.slot, |remote| remote.slot),
                     exit_code,
                     stdout: String::new(),
                     stderr: String::new(),
@@ -287,18 +305,20 @@ fn oldest(
     worker: &str,
     platform: &str,
     now: u64,
+    remote: bool,
 ) -> Result<Option<(i64, LocalTicket)>> {
     let row = conn
         .query_row(
             &format!(
                 "SELECT id,request FROM jobs JOIN pull_jobs p ON p.job_id=jobs.id
-                 WHERE status='queued' AND CASE WHEN p.worker=?2 AND json_valid(request) THEN
+                 WHERE status='queued' AND (p.market IS NOT NULL)=?4
+                 AND CASE WHEN p.worker=?2 AND json_valid(request) THEN
                     json_extract(request,'$.platform')=?3
                     AND ?1-submitted_ms-({}) < json_extract(request,'$.wait_ms') END
                  ORDER BY id LIMIT 1",
                 maintenance::QUEUE_CREDIT
             ),
-            params![timestamp_ms(now), worker, platform],
+            params![timestamp_ms(now), worker, platform, remote],
             |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
         )
         .optional()?;
@@ -321,22 +341,30 @@ fn renew(tx: &Transaction<'_>, id: i64, now: u64) -> Result<()> {
 fn replay(tx: &Transaction<'_>, worker: &str, poll: &Poll, now: u64) -> Result<Option<Lease>> {
     let row = tx
         .query_row(
-            "SELECT id,token,request FROM pull_jobs p JOIN jobs ON id=p.job_id
+            "SELECT id,token,request,p.remote FROM pull_jobs p JOIN jobs ON id=p.job_id
          JOIN leases l ON l.job_id=id AND l.worker=p.worker AND l.slot=jobs.slot
          WHERE p.worker=?1 AND p.session=?2 AND p.nonce=?3 AND jobs.slot=?4 AND p.expires_ms>?5
-         AND status='running' AND json_extract(request,'$.platform')=?6",
+         AND status='running' AND json_extract(request,'$.platform')=?6 AND (p.remote IS NOT NULL)=?7",
             params![
                 worker,
                 poll.session,
                 poll.nonce,
                 poll.slot,
                 timestamp_ms(now),
-                poll.platform
+                poll.platform,
+                poll.remote,
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((job_id, token, request)) = row else {
+    let Some((job_id, token, request, remote)) = row else {
         return Ok(None);
     };
     renew(tx, job_id, now)?;
@@ -346,6 +374,7 @@ fn replay(tx: &Transaction<'_>, worker: &str, poll: &Poll, now: u64) -> Result<O
         ticket: serde_json::from_str(&request)?,
         session: poll.session.clone(),
         slot: poll.slot,
+        remote: remote.as_deref().map(serde_json::from_str).transpose()?,
     }))
 }
 
@@ -358,13 +387,15 @@ enum State {
 
 fn lookup(conn: &Connection, worker: &str, lease: &Lease, now: u64) -> Result<State> {
     Ok(conn.query_row(
-        "SELECT status,p.receipt,p.expires_ms>?1 AND EXISTS(
+        &format!("SELECT status,p.receipt,p.expires_ms>?1 AND EXISTS(
             SELECT 1 FROM leases l WHERE l.worker=p.worker AND l.slot=jobs.slot AND l.job_id=id
-         ) FROM pull_jobs p JOIN jobs ON id=p.job_id
-         WHERE p.worker=?2 AND p.job_id=?3 AND p.session=?4 AND jobs.slot=?5 AND p.token=?6 AND request=?7",
+         ) AND {} FROM pull_jobs p JOIN jobs ON id=p.job_id
+         WHERE p.worker=?2 AND p.job_id=?3 AND p.session=?4 AND jobs.slot=?5 AND p.token=?6 AND request=?7
+         AND p.remote IS ?8", remote::HELD),
         params![
             timestamp_ms(now), worker, lease.job_id, lease.session, lease.slot,
             lease.token, serde_json::to_string(&lease.ticket)?,
+            lease.remote.as_ref().map(serde_json::to_string).transpose()?,
         ],
         |row| {
             if let Some(receipt) = row.get(1)? {
@@ -382,8 +413,9 @@ fn lookup(conn: &Connection, worker: &str, lease: &Lease, now: u64) -> Result<St
     ).optional()?.unwrap_or(State::Unknown))
 }
 
-fn release(tx: &Transaction<'_>, id: i64, receipt: Option<Vec<u8>>) -> Result<()> {
-    tx.execute("DELETE FROM leases WHERE job_id=?1", [id])?;
+/// `normal`: the agent reported completion, so its slots were released cleanly.
+fn release(tx: &Transaction<'_>, id: i64, receipt: Option<Vec<u8>>, normal: bool) -> Result<()> {
+    remote::release_leases(tx, id, normal)?;
     tx.execute(
         "UPDATE pull_jobs SET expires_ms=NULL, receipt=?1 WHERE job_id=?2",
         params![receipt, id],
@@ -398,11 +430,21 @@ fn record(
     outcome: Outcome,
     mut timing: Timing,
 ) -> Result<Timing> {
-    let (submitted, started, worker, platform) = tx.query_row(
-        "SELECT submitted_ms,started_ms,worker,json_extract(request,'$.platform') FROM jobs WHERE id=?1",
+    let (submitted, started, worker, platform, remote) = tx.query_row(
+        "SELECT submitted_ms,started_ms,jobs.worker,json_extract(request,'$.platform'),p.remote
+         FROM jobs JOIN pull_jobs p ON p.job_id=id WHERE id=?1",
         [id],
-        |row| Ok((row.get::<_,i64>(0)?, row.get::<_, Option<i64>>(1)?, row.get(2)?, row.get(3)?)),
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        },
     )?;
+    let remote: Option<Remote> = remote.as_deref().map(serde_json::from_str).transpose()?;
     let submitted_ms = u64::try_from(submitted)?;
     let started_ms = started.map(u64::try_from).transpose()?;
     timing.queue_ms = started_ms
@@ -416,9 +458,18 @@ fn record(
         submitted_ms,
         finished_ms: now,
         platform,
-        worker,
-        provider: started.map(|_| Provider::Mac),
-        market: None,
+        worker: remote
+            .as_ref()
+            .map(|remote| remote.worker.clone())
+            .or(worker),
+        provider: started.map(|_| {
+            if remote.is_some() {
+                Provider::Aws
+            } else {
+                Provider::Mac
+            }
+        }),
+        market: remote.map(|remote| remote.market),
         outcome,
         timing,
     };
@@ -452,7 +503,7 @@ fn interrupt(tx: &Transaction<'_>, now: u64, restarting: bool) -> Result<bool> {
             Outcome::Interrupted
         };
         record(tx, *id, now, outcome, Timing::default())?;
-        release(tx, *id, None)?;
+        release(tx, *id, None, false)?;
         let reason = if restarting {
             "controller restarted"
         } else {
