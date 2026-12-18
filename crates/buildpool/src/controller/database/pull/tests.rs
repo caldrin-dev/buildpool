@@ -18,6 +18,7 @@ fn ticket(handle: &str) -> LocalTicket {
         digest: "digest".into(),
         platform: PLATFORM.into(),
         wait_ms: 600_000,
+        egress: None,
     }
 }
 
@@ -65,6 +66,7 @@ fn enqueue_push(db: &Database) -> i64 {
             provider: None,
             spot: false,
             submitted_ms: now_ms(),
+            pull: false,
         },
     )
     .unwrap()

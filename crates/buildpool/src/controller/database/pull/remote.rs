@@ -104,6 +104,7 @@ fn request(platform: String, market: &str, submitted: i64) -> Result<Request> {
         provider: Some(Provider::Aws),
         spot: parse_market(market)? == Market::Spot,
         submitted_ms: u64::try_from(submitted)?,
+        pull: true,
     })
 }
 
@@ -197,12 +198,13 @@ impl Database {
     /// The job ID and demand of the oldest ticket a claim could take, with its
     /// stored market and real submission time, so On-Demand fallback ages
     /// exactly as it does for scaling. Checked before reading the AWS
-    /// inventory, so idle agents cause no AWS work.
+    /// inventory, so idle agents cause no AWS work. The flag says whether the
+    /// ticket asks for egress, which only a controller with a signer can grant.
     pub(crate) fn pull_waiting(
         &self,
         worker: &str,
         platform: &str,
-    ) -> Result<Option<(i64, Request)>> {
+    ) -> Result<Option<(i64, Request, bool)>> {
         self.read(|conn| {
             let Some((id, ticket)) = oldest(conn, worker, platform, now_ms(), true)? else {
                 return Ok(None);
@@ -213,7 +215,12 @@ impl Database {
                 [id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            Ok(Some((id, request(ticket.platform, &market, submitted)?)))
+            let egress = ticket.egress.is_some();
+            Ok(Some((
+                id,
+                request(ticket.platform, &market, submitted)?,
+                egress,
+            )))
         })
     }
 
@@ -312,6 +319,7 @@ impl Database {
                     slot: poll.slot,
                     ticket,
                     remote: Some(remote),
+                    egress: None,
                 }),
                 true,
             ))

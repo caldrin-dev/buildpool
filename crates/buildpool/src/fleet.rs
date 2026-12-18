@@ -172,13 +172,44 @@ pub(crate) fn check_pull_endpoint(config: &AwsConfig, platform: &str, spot: bool
     Ok(())
 }
 
+/// Whether `request` may count toward an entry on `transport`. A pull lease
+/// reaches its engine over Tailscale only, as `Pool::pull_offers` requires, so
+/// pull demand never scales or holds an entry behind SSM. Push reaches both.
+pub(crate) fn reachable(request: &Request, transport: Transport<'_>) -> bool {
+    !request.pull || matches!(transport, Transport::Tailscale(_))
+}
+
+/// Whether `request` waits for Spot capacity before On-Demand. Demand
+/// assignment, idle retirement and pull offers all use this, so they agree.
+/// Only a Spot fleet the request can reach counts.
 pub(crate) fn spot_first(config: &AwsConfig, request: &Request) -> bool {
     request.spot
         && request.needs_aws()
-        && config
-            .fleets
-            .iter()
-            .any(|fleet| fleet.market == Market::Spot && fleet.platform == request.platform)
+        && config.fleets.iter().any(|fleet| {
+            fleet.market == Market::Spot
+                && fleet.platform == request.platform
+                && reachable(request, config.fleet_transport(fleet))
+        })
+}
+
+/// Whether `request` keeps a fixed instance from idling out.
+fn instance_serves(config: &AwsConfig, instance: &AwsInstance, request: &Request) -> bool {
+    reachable(request, config.instance_transport(instance))
+        && allows_on_demand(request, spot_first(config, request), None)
+}
+
+/// Whether `request` keeps a member of `fleet` from idling out.
+fn fleet_serves(config: &AwsConfig, fleet: &AwsFleet, request: &Request) -> bool {
+    reachable(request, config.fleet_transport(fleet))
+        && if fleet.market == Market::Spot {
+            request.spot
+        } else {
+            allows_on_demand(
+                request,
+                spot_first(config, request),
+                fleet.fallback_after_seconds,
+            )
+        }
 }
 
 pub(crate) fn allows_on_demand(
@@ -372,7 +403,8 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
         .iter()
         .map(|(instance, state)| instance_available(instance, *state, slots))
         .collect::<Result<Vec<_>>>()?;
-    let (instance_demand, fleet_demand) = assign(&requests, &view, &instance_capacity, &capacities);
+    let (instance_demand, fleet_demand) =
+        assign(&requests, config, &view, &instance_capacity, &capacities);
 
     let mut candidates = Vec::new();
     for ((instance, state), demand) in view.instances.iter().zip(instance_demand) {
@@ -392,7 +424,7 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
                 &worker,
                 instance.idle_seconds,
                 &requests,
-                |request| allows_on_demand(request, spot_first(config, request), None),
+                |request| instance_serves(config, instance, request),
             )? {
                 aws.stop(&instance.instance_id).await?;
                 continue;
@@ -448,15 +480,7 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
                 && !removed
                 && group.desired > group.min
                 && retire_idle(slots, &worker, fleet.idle_seconds, &requests, |request| {
-                    if fleet.market == Market::Spot {
-                        request.spot
-                    } else {
-                        allows_on_demand(
-                            request,
-                            spot_first(config, request),
-                            fleet.fallback_after_seconds,
-                        )
-                    }
+                    fleet_serves(config, fleet, request)
                 })?
             {
                 aws.retire(&member.id).await?;

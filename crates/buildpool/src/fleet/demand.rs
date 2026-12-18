@@ -1,6 +1,6 @@
 //! Assign queued AWS demand to fixed instances and fleets.
-use super::{AwsView, allows_on_demand};
-use crate::{Market, aws::InstanceState, queue::Request};
+use super::{AwsView, allows_on_demand, reachable, spot_first};
+use crate::{Market, aws::InstanceState, config::AwsConfig, queue::Request};
 
 #[derive(Clone, Copy)]
 pub(super) struct Capacity {
@@ -52,6 +52,7 @@ impl Demand {
 
 pub(super) fn assign(
     requests: &[Request],
+    config: &AwsConfig,
     view: &AwsView<'_>,
     instance_capacity: &[u32],
     capacities: &[Capacity],
@@ -59,12 +60,16 @@ pub(super) fn assign(
     let mut instances: Vec<Demand> = view.instances.iter().map(|_| Demand::default()).collect();
     let mut fleets: Vec<Demand> = view.fleets.iter().map(|_| Demand::default()).collect();
     for request in requests {
+        let spot_first = spot_first(config, request);
         let group_choices: Vec<usize> = view
             .fleets
             .iter()
             .enumerate()
             .filter(|(_, (fleet, _))| {
-                fleet.platform == request.platform && fleet.market == Market::Spot && request.spot
+                fleet.platform == request.platform
+                    && fleet.market == Market::Spot
+                    && request.spot
+                    && reachable(request, config.fleet_transport(fleet))
             })
             .map(|(i, _)| i)
             .collect();
@@ -75,11 +80,8 @@ pub(super) fn assign(
             .filter(|(i, (fleet, _))| {
                 fleet.market == Market::OnDemand
                     && fleet.platform == request.platform
-                    && allows_on_demand(
-                        request,
-                        !group_choices.is_empty(),
-                        fleet.fallback_after_seconds,
-                    )
+                    && reachable(request, config.fleet_transport(fleet))
+                    && allows_on_demand(request, spot_first, fleet.fallback_after_seconds)
                     && capacities[*i].ceiling > 0
             })
             .map(|(i, _)| i);
@@ -102,7 +104,8 @@ pub(super) fn assign(
             .enumerate()
             .filter(|(i, (instance, _))| {
                 instance.platform == request.platform
-                    && group_choices.is_empty()
+                    && reachable(request, config.instance_transport(instance))
+                    && !spot_first
                     && instances[*i].count < instance_capacity[*i]
             })
             .min_by_key(|(_, (_, state))| match state {

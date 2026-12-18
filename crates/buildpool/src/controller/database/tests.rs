@@ -37,6 +37,7 @@ fn restart_keeps_queue_and_marks_claimed_commands_interrupted() {
         provider: None,
         spot: false,
         submitted_ms: now_ms(),
+        pull: false,
     };
     let one = db.enqueue(&spec, &req).unwrap();
     let two = db.enqueue(&spec, &req).unwrap();
@@ -78,6 +79,7 @@ fn a_stored_job_that_no_longer_parses_fails_and_the_scheduler_goes_on() {
         provider: None,
         spot: false,
         submitted_ms: now_ms(),
+        pull: false,
     };
     let bad_spec = db.enqueue(&spec, &req).unwrap();
     let bad_request = db.enqueue(&spec, &req).unwrap();
@@ -130,6 +132,7 @@ fn pending_skips_a_stored_job_that_no_longer_parses() {
         provider: None,
         spot: false,
         submitted_ms: now_ms(),
+        pull: false,
     };
     let bad = db.enqueue(&spec, &req).unwrap();
     db.enqueue(&spec, &req).unwrap();
