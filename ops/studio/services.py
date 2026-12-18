@@ -168,10 +168,13 @@ def live():
 
 def engine():
     ssh = "/Volumes/Containers/colima/_lima/colima-buildpool/ssh.config"
+    # Jobs and the controller's readiness probe pull images by name, so a
+    # guest that cannot resolve a registry is not a working engine (bp-bdv).
     subprocess.run(["/usr/bin/ssh", "-o", "BatchMode=yes", "-F", ssh, "lima-colima-buildpool",
                     "systemctl is-active --quiet buildpool-firewall && "
                     "systemctl is-active --quiet buildpool-egress && "
-                    "ss -lnt | grep -q '10.87.0.1:3128'"], check=True, timeout=10)
+                    "ss -lnt | grep -q '10.87.0.1:3128' && "
+                    "timeout 5 getent ahostsv4 registry-1.docker.io >/dev/null"], check=True, timeout=15)
     subprocess.run([str(BASE / "bin/dagger"), "query"], input=b"{version}\n",
                    cwd=ROOT, check=True, timeout=25, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                    env=dict(os.environ, _EXPERIMENTAL_DAGGER_RUNNER_HOST="unix://" + str(HOME / ".local/state/buildpool/engine.sock"),
