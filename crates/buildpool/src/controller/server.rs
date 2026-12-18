@@ -70,6 +70,7 @@ struct StateData {
     maintenance_token: Option<String>,
     observer: Option<observer::Access>,
     pull_workers: Vec<String>,
+    aws_identities: pull::AwsIdentities,
     shutdown: CancellationToken,
     active: Mutex<HashMap<i64, CancellationToken>>,
 }
@@ -179,9 +180,11 @@ pub async fn serve_with_pull(
         options.dagger.clone(),
         &root,
     )?;
-    if let Some(bound) = &outbound {
-        bound.check_placement(pool.aws_config())?;
-    }
+    let aws_identities = outbound
+        .as_ref()
+        .map(pull::Bound::aws_identities)
+        .unwrap_or_default();
+    aws_identities.check(pool.aws_config())?;
     let state = Arc::new(StateData {
         pool: RwLock::new(Arc::new(pool)),
         database,
@@ -195,6 +198,7 @@ pub async fn serve_with_pull(
             .as_ref()
             .map(pull::Bound::names)
             .unwrap_or_default(),
+        aws_identities,
         shutdown: CancellationToken::new(),
         active: Mutex::new(HashMap::new()),
     });
@@ -485,6 +489,11 @@ async fn put_config(
         &state.root,
     )
     .map_err(invalid)?;
+    // Without this, AWS tickets would count as demand that no lease can serve.
+    state
+        .aws_identities
+        .check(replacement.aws_config())
+        .map_err(invalid)?;
     let mut pool = state.pool.write().await;
     let updated = state
         .database

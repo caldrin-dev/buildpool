@@ -194,11 +194,15 @@ fn fence(tx: &Transaction<'_>, filter: &str, value: &str) -> Result<()> {
 }
 
 impl Database {
-    /// The demand of the oldest ticket a claim could take, with its stored
-    /// market and real submission time, so On-Demand fallback ages exactly as
-    /// it does for scaling. Checked before reading the AWS inventory, so idle
-    /// agents cause no AWS work.
-    pub(crate) fn pull_waiting(&self, worker: &str, platform: &str) -> Result<Option<Request>> {
+    /// The job ID and demand of the oldest ticket a claim could take, with its
+    /// stored market and real submission time, so On-Demand fallback ages
+    /// exactly as it does for scaling. Checked before reading the AWS
+    /// inventory, so idle agents cause no AWS work.
+    pub(crate) fn pull_waiting(
+        &self,
+        worker: &str,
+        platform: &str,
+    ) -> Result<Option<(i64, Request)>> {
         self.read(|conn| {
             let Some((id, ticket)) = oldest(conn, worker, platform, now_ms(), true)? else {
                 return Ok(None);
@@ -209,19 +213,22 @@ impl Database {
                 [id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            request(ticket.platform, &market, submitted).map(Some)
+            Ok(Some((id, request(ticket.platform, &market, submitted)?)))
         })
     }
 
     /// `slots` is the identity's configured agent slots. Every poll records
     /// it, so demand follows the policy and stops when agents stop polling.
+    /// `waiting` is the job `pull_waiting` returned with the offers made for
+    /// it. The claim takes only that job while it is still the oldest eligible
+    /// one, so offers made for one ticket's market and age never place another.
     pub(crate) fn claim_remote_pull(
         &self,
         worker: &str,
         slots: u16,
         poll: &Poll,
         limit: usize,
-        offers: &[Offer],
+        waiting: Option<(i64, &[Offer])>,
         clock: impl FnOnce() -> u64,
     ) -> Result<Option<Lease>> {
         let (lease, changed) = self.timed_transaction(clock, |tx, now| {
@@ -245,6 +252,10 @@ impl Database {
                 return Ok((None, false));
             }
             let Some((id, ticket)) = oldest(tx, worker, &poll.platform, now, true)? else {
+                return Ok((None, false));
+            };
+            let Some(offers) = waiting.and_then(|(job, offers)| (job == id).then_some(offers))
+            else {
                 return Ok((None, false));
             };
             let mut placement = None;

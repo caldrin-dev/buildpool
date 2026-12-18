@@ -70,26 +70,29 @@ impl Bound {
         self.workers.iter().map(|id| id.name.clone()).collect()
     }
 
-    /// Fail at startup when an AWS identity could never be offered a slot.
-    pub(super) fn check_placement(&self, aws: Option<&crate::config::AwsConfig>) -> Result<()> {
-        for identity in self
-            .workers
-            .iter()
-            .filter(|id| id.placement == Placement::Aws)
-        {
+    pub(super) fn aws_identities(&self) -> AwsIdentities {
+        AwsIdentities(
+            self.workers
+                .iter()
+                .filter(|id| id.placement == Placement::Aws)
+                .cloned()
+                .collect(),
+        )
+    }
+}
+
+/// The policy's AWS identities, which the controller configuration must keep
+/// able to serve at startup and on every replacement.
+#[derive(Default)]
+pub(super) struct AwsIdentities(Vec<Arc<Identity>>);
+
+impl AwsIdentities {
+    /// Fail when an AWS identity's agents could not drive a leased engine.
+    pub(super) fn check(&self, aws: Option<&crate::config::AwsConfig>) -> Result<()> {
+        for identity in &self.0 {
             let aws = aws.with_context(|| format!("{} requires [aws]", identity.name))?;
-            let request = crate::queue::Request {
-                platform: identity.platform.clone(),
-                provider: Some(crate::Provider::Aws),
-                spot: identity.spot,
-                submitted_ms: now_ms(),
-            };
-            ensure!(
-                crate::fleet::supports_over_tailscale(aws, &request),
-                "{} has no AWS instance or fleet for {} reachable over Tailscale",
-                identity.name,
-                identity.platform
-            );
+            crate::fleet::check_pull_endpoint(aws, &identity.platform, identity.spot)
+                .with_context(|| format!("{} cannot lease AWS slots", identity.name))?;
         }
         Ok(())
     }

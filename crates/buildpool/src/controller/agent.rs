@@ -247,12 +247,12 @@ async fn assigned(
         let ticket = Ticket::reserved(id, pool.request(&options));
         // The local slot lock stays held while a leased AWS slot executes.
         let mut held = None;
-        let placement = match (&lease.remote, worker.leases_aws()) {
-            (None, false) => Placement::Local {
+        let placement = match remote::matching(lease.remote.as_ref(), worker.leases_aws())? {
+            None => Placement::Local {
                 slot,
                 worktree: manifest.worktree,
             },
-            (Some(remote), true) => {
+            Some(remote) => {
                 remote::egress_free(&job.network)?;
                 let (leased, target) =
                     remote::placement(worker.leased_engine()?, &worker.platform, remote)?;
@@ -263,7 +263,6 @@ async fn assigned(
                     target,
                 }
             }
-            _ => bail!("lease placement does not match this agent"),
         };
         let result = pool
             .execute_ticket(job, options, &ticket, &cancellation, placement)

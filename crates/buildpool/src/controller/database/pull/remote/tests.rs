@@ -64,7 +64,8 @@ fn a_normal_completion_needs_no_drain_verification_under_rollout() {
     db.submit_local(WORKER, &other, Some(Market::Spot)).unwrap();
     let mut second = poll("b");
     second.slot = 2;
-    db.claim_remote_pull(WORKER, 8, &second, 8, &[offer()], now_ms)
+    let (job, _) = db.pull_waiting(WORKER, PLATFORM).unwrap().unwrap();
+    db.claim_remote_pull(WORKER, 8, &second, 8, Some((job, &[offer()])), now_ms)
         .unwrap()
         .unwrap();
     db.transaction(|tx| {
@@ -101,7 +102,7 @@ fn waiting_demand_keeps_its_market_and_age_and_is_capped_per_identity() {
         Ok(())
     })
     .unwrap();
-    let waiting = db.pull_waiting(WORKER, PLATFORM).unwrap().unwrap();
+    let (_, waiting) = db.pull_waiting(WORKER, PLATFORM).unwrap().unwrap();
     assert!(waiting.spot && waiting.age_seconds() >= 120);
     assert_eq!(waiting.submitted_ms, submitted);
     // No agent has polled yet, so nothing scales.
@@ -110,10 +111,10 @@ fn waiting_demand_keeps_its_market_and_age_and_is_capped_per_identity() {
     second.handle = "s".into();
     db.submit_local(WORKER, &second, Some(Market::Spot))
         .unwrap();
-    db.claim_remote_pull(WORKER, 1, &poll("p"), 8, &[], now_ms)
+    db.claim_remote_pull(WORKER, 1, &poll("p"), 8, None, now_ms)
         .unwrap();
     assert_eq!(db.pending().unwrap().len(), 1);
-    db.claim_remote_pull(WORKER, 2, &poll("q"), 8, &[], now_ms)
+    db.claim_remote_pull(WORKER, 2, &poll("q"), 8, None, now_ms)
         .unwrap();
     assert_eq!(db.pending().unwrap().len(), 2);
 }
@@ -195,9 +196,55 @@ fn all_leases(db: &Database) -> i64 {
         .unwrap()
 }
 
+/// Claims as the server does: offers are made for the ticket `pull_waiting` chose.
 fn claim(db: &Database, session: &str, offers: &[Offer]) -> Option<Lease> {
-    db.claim_remote_pull(WORKER, 8, &poll(session), 8, offers, now_ms)
+    let waiting = db.pull_waiting(WORKER, PLATFORM).unwrap();
+    let waiting = waiting.map(|(job, _)| (job, offers));
+    db.claim_remote_pull(WORKER, 8, &poll(session), 8, waiting, now_ms)
         .unwrap()
+}
+
+#[test]
+fn demand_excludes_running_leases_and_stops_when_agents_stop_polling() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    for handle in ["a", "b", "c"] {
+        let mut queued = ticket();
+        queued.handle = handle.into();
+        db.submit_local(WORKER, &queued, Some(Market::Spot))
+            .unwrap();
+    }
+    let (job, _) = db.pull_waiting(WORKER, PLATFORM).unwrap().unwrap();
+    db.claim_remote_pull(WORKER, 2, &poll("p"), 8, Some((job, &[offer()])), now_ms)
+        .unwrap()
+        .unwrap();
+    let demand = |now: u64| db.read(|conn| pending_remote(conn, false, now)).unwrap();
+    // Two agent slots, one holding a lease: one of two queued tickets is demand.
+    assert_eq!(demand(now_ms()).len(), 1);
+    assert!(demand(now_ms() + POLL_FRESH_MS + 1).is_empty());
+}
+
+#[test]
+fn a_claim_takes_only_the_ticket_its_offers_were_made_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let first = db
+        .submit_local(WORKER, &ticket(), Some(Market::Spot))
+        .unwrap();
+    let mut other = ticket();
+    other.handle = "o".into();
+    let second = db.submit_local(WORKER, &other, Some(Market::Spot)).unwrap();
+    // Offers made for the second ticket while the first is still the oldest.
+    let stale = Some((second, &[offer()][..]));
+    assert!(
+        db.claim_remote_pull(WORKER, 8, &poll("a"), 8, stale, now_ms)
+            .unwrap()
+            .is_none()
+    );
+    assert!(ec2_leases(&db).iter().all(|(_, job)| job.is_none()));
+    assert_eq!(status(&db, first), "queued");
+    assert_eq!(status(&db, second), "queued");
+    assert_eq!(claim(&db, "b", &[offer()]).unwrap().job_id, first);
 }
 
 fn status(db: &Database, id: i64) -> String {

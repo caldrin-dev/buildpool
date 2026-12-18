@@ -3,7 +3,7 @@
 use crate::{
     Provider, Worker, config::instance_id, controller::pull::Remote, fleet::Target, slots::Slot,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::num::NonZeroU16;
 
 /// AWS egress proxies trust only the controller's signing key, so an agent
@@ -14,6 +14,16 @@ pub(super) fn egress_free(network: &crate::Networks) -> Result<()> {
         "jobs that allow egress hosts cannot run on leased AWS slots; use a local pull agent"
     );
     Ok(())
+}
+
+/// The AWS slot of a lease, if any. A remote agent accepts only remote leases
+/// and a local agent only local ones, whatever the controller sends.
+pub(super) fn matching(remote: Option<&Remote>, leases_aws: bool) -> Result<Option<&Remote>> {
+    match (remote, leases_aws) {
+        (None, false) => Ok(None),
+        (Some(remote), true) => Ok(Some(remote)),
+        _ => bail!("lease placement does not match this agent"),
+    }
 }
 
 /// The engine and slot of a remote lease, checked against the agent's suffix
@@ -80,6 +90,15 @@ mod tests {
                 memory_mib: 7168.try_into().unwrap(),
             }),
         }
+    }
+
+    #[test]
+    fn a_lease_must_match_the_agents_placement() {
+        let leased = remote("ec2-i-0123456789abcdef0", "tcp://x:1");
+        assert!(matching(None, false).unwrap().is_none());
+        assert!(matching(Some(&leased), true).unwrap().is_some());
+        assert!(matching(Some(&leased), false).is_err());
+        assert!(matching(None, true).is_err());
     }
 
     #[test]

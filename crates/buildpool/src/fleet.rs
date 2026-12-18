@@ -111,36 +111,65 @@ pub(crate) fn transport<'a>(config: &'a AwsConfig, target: &Target) -> Result<Tr
 }
 
 pub(crate) fn supports(config: &AwsConfig, request: &Request) -> bool {
-    supports_where(config, request, |_| true, |_| true)
-}
-
-/// Whether some entry that serves `request` is reachable over Tailscale, as a
-/// pull agent's leased engine must be.
-pub(crate) fn supports_over_tailscale(config: &AwsConfig, request: &Request) -> bool {
-    supports_where(
-        config,
-        request,
-        |instance| matches!(config.instance_transport(instance), Transport::Tailscale(_)),
-        |fleet| matches!(config.fleet_transport(fleet), Transport::Tailscale(_)),
-    )
-}
-
-fn supports_where(
-    config: &AwsConfig,
-    request: &Request,
-    instance_ok: impl Fn(&AwsInstance) -> bool,
-    fleet_ok: impl Fn(&AwsFleet) -> bool,
-) -> bool {
     request.needs_aws()
         && (config
             .instances
             .iter()
-            .any(|item| item.platform == request.platform && instance_ok(item))
+            .any(|item| item.platform == request.platform)
             || config.fleets.iter().any(|fleet| {
                 fleet.platform == request.platform
                     && (fleet.market == Market::OnDemand || request.spot)
-                    && fleet_ok(fleet)
             }))
+}
+
+/// Check that a pull agent can drive every engine a remote lease for
+/// `platform` may name. The agent's config holds one MagicDNS suffix and one
+/// base port, so every Tailscale entry for the platform, among the markets the
+/// identity may use, must share both. Spot demand scales Spot fleets first, so
+/// with `spot` none of them may sit behind SSM, where no lease can reach it.
+pub(crate) fn check_pull_endpoint(config: &AwsConfig, platform: &str, spot: bool) -> Result<()> {
+    let instances = config
+        .instances
+        .iter()
+        .filter(|instance| instance.platform == platform)
+        .map(|instance| {
+            let transport = config.instance_transport(instance);
+            (&instance.name, transport, instance.port, Market::OnDemand)
+        });
+    let fleets = config
+        .fleets
+        .iter()
+        .filter(|fleet| fleet.platform == platform && (fleet.market == Market::OnDemand || spot))
+        .map(|fleet| {
+            let transport = config.fleet_transport(fleet);
+            (&fleet.name, transport, fleet.port, fleet.market)
+        });
+    let mut endpoint = None;
+    for (name, transport, port, market) in instances.chain(fleets) {
+        let suffix = match transport {
+            Transport::Tailscale(suffix) => suffix,
+            Transport::Ssm => {
+                ensure!(
+                    market != Market::Spot,
+                    "Spot fleet {name} for {platform} must use Tailscale to serve pull leases"
+                );
+                continue;
+            }
+        };
+        match endpoint {
+            None => endpoint = Some((suffix, port)),
+            Some(first) => ensure!(
+                first == (suffix, port),
+                "{platform} entries on Tailscale must share one MagicDNS suffix and engine \
+                 port to serve pull leases; {name} differs"
+            ),
+        }
+    }
+    ensure!(
+        endpoint.is_some(),
+        "no AWS instance or fleet for {platform} is reachable over Tailscale"
+    );
+    Ok(())
 }
 
 pub(crate) fn spot_first(config: &AwsConfig, request: &Request) -> bool {

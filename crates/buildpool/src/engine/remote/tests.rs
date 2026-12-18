@@ -31,7 +31,7 @@ platform = 'linux/amd64'
 slots_per_instance = 2
 max_instances = 1
 fallback_after_seconds = 60
-tailscale_dns_suffix = 'other.ts.net'
+transport = 'tailscale'
 ";
 
 fn candidate(id: &str, market: Market, group: Option<&str>) -> Candidate {
@@ -113,12 +113,12 @@ fn an_aged_spot_ticket_falls_back_to_on_demand_after_spot() {
     let offers = pool(dir.path(), now_ms())
         .pull_offers(&request("linux/amd64", 600))
         .unwrap();
-    // Spot first; the fallback fleet uses its own suffix; SSM is never offered.
+    // Spot first; SSM is never offered.
     assert_eq!(
         hosts(&offers),
         [
             "buildpool-i-0000000000000000s.tail.ts.net",
-            "buildpool-i-0000000000000000d.other.ts.net",
+            "buildpool-i-0000000000000000d.tail.ts.net",
         ]
     );
 }
@@ -141,4 +141,82 @@ fn a_stale_inventory_or_another_platform_gets_no_offer() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A pull lease on `ec2-i-0123456789abcdef0`, which no fixture inventory holds.
+fn leased(database: &crate::controller::Database) -> crate::controller::pull::Lease {
+    use crate::controller::pull::{LocalTicket, Poll};
+    let worker = "pull:studio-aws";
+    let ticket = LocalTicket {
+        handle: "h".repeat(64),
+        digest: "d".repeat(64),
+        platform: "linux/amd64".into(),
+        wait_ms: 600_000,
+    };
+    database
+        .submit_local(worker, &ticket, Some(Market::OnDemand))
+        .unwrap();
+    let (job, _) = database
+        .pull_waiting(worker, "linux/amd64")
+        .unwrap()
+        .unwrap();
+    let mut target = candidate("i-0123456789abcdef0", Market::OnDemand, None)
+        .target
+        .unwrap();
+    target.fallback_after_seconds = None;
+    let offer = Offer {
+        worker: "ec2-i-0123456789abcdef0".into(),
+        slots: 1,
+        host: "buildpool-i-0123456789abcdef0.tail.ts.net".into(),
+        target,
+    };
+    let poll = Poll {
+        session: "s".repeat(64),
+        nonce: "n".repeat(64),
+        slot: 1,
+        platform: "linux/amd64".into(),
+        remote: true,
+    };
+    database
+        .claim_remote_pull(worker, 1, &poll, 8, Some((job, &[offer][..])), now_ms)
+        .unwrap()
+        .unwrap()
+}
+
+/// Fence with a pool of `config`, after saving an inventory refreshed at
+/// `refreshed_ms` if given, and report whether the lease survived.
+fn survives(config: &str, refreshed_ms: Option<u64>) -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    let database =
+        crate::controller::Database::open(&dir.path().join("controller.sqlite"), config).unwrap();
+    let lease = leased(&database);
+    let pool = Pool::managed(config, database.clone(), "dagger".into(), dir.path()).unwrap();
+    if let (Some(refreshed_ms), Some(aws)) = (refreshed_ms, pool.config.aws.as_ref()) {
+        pool.slots
+            .save_state(
+                "aws-inventory.json",
+                &Inventory::fixture(aws, refreshed_ms, Vec::new()),
+            )
+            .unwrap();
+    }
+    pool.fence_departed().unwrap();
+    database
+        .renew_pull("pull:studio-aws", &lease, now_ms)
+        .unwrap()
+}
+
+#[test]
+fn only_a_current_inventory_or_no_aws_configuration_fences_pull_leases() {
+    // A missing or stale inventory proves nothing about the worker.
+    assert!(survives(CONFIG, None));
+    assert!(survives(
+        CONFIG,
+        Some(now_ms() - MAX_INVENTORY_AGE_MS - 1_000)
+    ));
+    // A current inventory without the worker fences its lease.
+    assert!(!survives(CONFIG, Some(now_ms())));
+    // Without [aws] no EC2 worker exists, so every pull lease is fenced.
+    let local = "default_platform = 'linux/amd64'\n[[workers]]\nname = 'engine'\n\
+                 provider = 'mac'\nplatform = 'linux/amd64'\nslots = 1\n";
+    assert!(!survives(local, None));
 }
