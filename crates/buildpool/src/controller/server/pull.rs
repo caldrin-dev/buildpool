@@ -126,8 +126,15 @@ impl PullListener {
                 valid_name(&worker.name) && names.insert(worker.name.clone()),
                 "invalid or duplicate pull worker"
             );
+            // macOS guests run only on the agent's own Tart base, never on a
+            // leased AWS slot, and a Mac runs at most two of them.
             ensure!(
-                matches!(worker.platform.as_str(), "linux/arm64" | "linux/amd64"),
+                match worker.platform.as_str() {
+                    "linux/arm64" | "linux/amd64" => true,
+                    "darwin/arm64" =>
+                        worker.placement == Placement::Local && worker.slots.get() <= 2,
+                    _ => false,
+                },
                 "unsupported pull platform"
             );
             ensure!(

@@ -518,8 +518,10 @@ impl Pool {
                 .map(|_| format!("{}-slot-{}", slot.worker.name, slot.number));
 
             // On a worker crash or unconfirmed shutdown, the next poll must
-            // fail closed until local cleanup has been verified.
-            let quarantine = if local_engine {
+            // fail closed until local cleanup has been verified. A Tart
+            // supervisor destroys its own clone once its parent exits, so a
+            // macOS slot needs no marker, as on a controller.
+            let quarantine = if local_engine && session.is_some() {
                 let path = self.slots.quarantine_path(&slot.worker, slot.number)?;
                 std::fs::File::create_new(&path)?.sync_all()?;
                 Some(path)
@@ -528,11 +530,19 @@ impl Pool {
             };
             let execution = match (ticket.leased(&slot.worker.name, slot.number), &session) {
                 (Ok(()), None) => {
+                    let settings = SourceSettings {
+                        logs: ticket.log_target(number),
+                        worktree: worktree.as_deref().unwrap_or(&job.source),
+                        internal_paths: &internal_paths,
+                        scoped_caches: &self.config.source_scoped_caches,
+                        files: None,
+                        mirror_worker: &slot.worker.name,
+                        transfer: None,
+                    };
                     let run = tart::execute(
                         &job,
                         &slot,
-                        &internal_paths,
-                        &self.config.source_scoped_caches,
+                        &settings,
                         &mut report.timing,
                         cancel,
                         options.timeout,

@@ -19,6 +19,24 @@ pub(crate) enum LogTarget<'a> {
 }
 
 impl LogTarget<'_> {
+    /// Record output that arrives only when the command finishes, such as a
+    /// macOS guest's, under the limits of live capture.
+    pub(crate) fn record_finished(self, stdout: &str, stderr: &str) -> Result<()> {
+        // A macOS guest is offline, so its output holds no egress credential.
+        let auth = JobEgress::default();
+        Capture {
+            target: self,
+            auth: &auth,
+            trace: String::new(),
+            pending: Default::default(),
+            written: Default::default(),
+            remaining: LIMIT,
+            records: 0,
+            truncated: false,
+        }
+        .finish(stdout, stderr)
+    }
+
     fn append(self, rows: &[(&str, String)]) -> Result<()> {
         match self {
             Self::Database(database, job, attempt) => database.append_logs(job, attempt, rows),
@@ -138,13 +156,13 @@ impl Capture<'_> {
         Ok(())
     }
 
-    fn finish(&mut self, result: &ExecResult) -> Result<()> {
+    fn finish(&mut self, stdout: &str, stderr: &str) -> Result<()> {
         let mut rows = Vec::new();
-        for (index, full) in [&result.stdout, &result.stderr].into_iter().enumerate() {
+        for (index, full) in [stdout, stderr].into_iter().enumerate() {
             if self.truncated {
                 break;
             }
-            let safe = self.auth.redact(full.clone());
+            let safe = self.auth.redact(full.to_owned());
             if let Some(tail) = safe.strip_prefix(&self.written[index]) {
                 self.append(index, tail, &mut rows);
             } else if !self.truncated {
@@ -226,7 +244,7 @@ impl Session {
         };
         let result = self.normalize_execution(result, key);
         if let Ok(output) = &result
-            && capture.finish(output).is_err()
+            && capture.finish(&output.stdout, &output.stderr).is_err()
         {
             eprintln!("buildpool: could not persist live job logs");
         }

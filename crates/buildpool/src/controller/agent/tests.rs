@@ -163,6 +163,47 @@ fn reserving_an_exact_slot_respects_direct_mode_and_unclean_shutdown() -> Result
     Ok(())
 }
 
+#[test]
+fn a_macos_agent_admits_only_offline_jobs_on_its_tart_base() -> Result<()> {
+    const TART: &str = r#"default_platform = "darwin/arm64"
+[[workers]]
+name = "studio-macos"
+provider = "mac"
+platform = "darwin/arm64"
+engine = "tart://buildpool-golden-gate"
+slots = 2"#;
+    let tmp = fixture()?;
+    let root = tmp.path().canonicalize()?;
+    let pool = Pool::new(Config::parse(TART)?, &root, PathBuf::from("dagger"))?;
+    assert_eq!(local(&pool)?.name, "studio-macos");
+    let macos = || {
+        let mut submission = submission(&root);
+        submission.job.container = ContainerSource::Image("buildpool-golden-gate".into());
+        submission.options.platform = None;
+        submission
+    };
+    let (admitted, platform, ..) = admit(&pool, macos())?;
+    assert_eq!(platform, "darwin/arm64");
+    assert_eq!(admitted.options.provider, Some(Provider::Mac));
+    let mut linux = macos();
+    linux.options.platform = Some("linux/arm64".into());
+    assert!(admit(&pool, linux).is_err());
+    let mut foreign = macos();
+    foreign.job.container = ContainerSource::Image("alpine:3.22".into());
+    assert!(admit(&pool, foreign).is_err());
+    let mut online = macos();
+    online.job.network.run = Network::Allow {
+        hosts: vec!["example.com".into()],
+    };
+    assert!(admit(&pool, online).is_err());
+    assert!(admit(&pool, submission(&root)).is_err());
+    // A macOS slot is a local file slot like any other pull slot.
+    let worker = local(&pool)?;
+    assert_eq!(pool.reserve_local(worker, 2)?.unwrap().number, 2);
+    assert!(pool.reserve_local(worker, 3).is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn worker_releases_the_slot_but_withholds_unaccepted_results() -> Result<()> {
     use axum::{Json, Router, routing::post};

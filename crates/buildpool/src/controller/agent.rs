@@ -37,21 +37,26 @@ fn random_id() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// The agent's one worker: a local Linux VM, or `tailscale://<suffix>` for
-/// AWS slots that the controller leases.
+/// The agent's one worker: a local Linux VM, a local Tart base for macOS, or
+/// `tailscale://<suffix>` for AWS slots that the controller leases.
 fn local(pool: &Pool) -> Result<&Worker> {
     let [worker] = pool.workers() else {
-        bail!("configure one dedicated local Linux worker");
+        bail!("configure one dedicated local worker");
     };
-    let local_vm = worker.provider == Provider::Mac
-        && worker
-            .engine
-            .as_deref()
-            .is_some_and(|engine| engine.starts_with("unix:///"));
+    let engine = worker.engine.as_deref().unwrap_or_default();
+    let mac = worker.provider == Provider::Mac;
+    // Configuration validation already binds darwin/arm64 to a local
+    // `tart://buildpool-…` base and caps it at two slots.
+    let accepted = match worker.platform.as_str() {
+        "linux/arm64" | "linux/amd64" => {
+            (mac && engine.starts_with("unix:///")) || worker.leased_engine().is_ok()
+        }
+        "darwin/arm64" => mac && engine.starts_with("tart://"),
+        _ => false,
+    };
     ensure!(
-        matches!(worker.platform.as_str(), "linux/arm64" | "linux/amd64")
-            && (local_vm || worker.leased_engine().is_ok()),
-        "pull execution requires a local Linux VM with a Unix socket or leased AWS engines"
+        accepted,
+        "pull execution requires a local Linux VM with a Unix socket, a local Tart base, or leased AWS engines"
     );
     Ok(worker)
 }

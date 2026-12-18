@@ -86,7 +86,7 @@ def mounts(base, request, tree):
     source_key = tree_key(tree) if set(job["caches"]).intersection(request["scoped"]) else None
     result = []
     for index, (name, path) in enumerate(job["caches"].items()):
-        identity = [base, request["slot"], job["source"], name, path,
+        identity = [base, request["slot"], request["worktree"], name, path,
                     source_key if name in request["scoped"] else None]
         key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         cache = HOME / "buildpool-caches" / key

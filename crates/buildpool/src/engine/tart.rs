@@ -77,11 +77,22 @@ struct Reply {
 
 type Run = std::result::Result<Result<JobResult>, tokio::time::error::Elapsed>;
 
+/// The supervisor's request. Caches are keyed by the submitting worktree,
+/// which a pull job's private snapshot does not change.
+fn request(
+    job: &Job,
+    slot: u16,
+    worktree: &Path,
+    scoped: &HashSet<String>,
+    rules: &[String],
+) -> serde_json::Value {
+    serde_json::json!({"job":job,"slot":slot,"worktree":worktree,"scoped":scoped,"rules":rules})
+}
+
 pub(super) async fn execute(
     job: &Job,
     slot: &Slot,
-    internal: &[PathBuf],
-    scoped: &HashSet<String>,
+    settings: &SourceSettings<'_>,
     timing: &mut Timing,
     cancel: &CancellationToken,
     limit: Duration,
@@ -94,7 +105,10 @@ pub(super) async fn execute(
     };
     let run = async {
         ensure!(
-            !internal.iter().any(|p| p.starts_with(&job.source)),
+            !settings
+                .internal_paths
+                .iter()
+                .any(|p| p.starts_with(&job.source)),
             "macOS source cannot contain controller state"
         );
         ensure!(
@@ -108,8 +122,13 @@ pub(super) async fn execute(
         })
         .await??
         .context("macOS cannot safely stage these source filters or tree size")?;
-        let request =
-            serde_json::json!({"job":job,"slot":slot.number,"scoped":scoped,"rules":rules});
+        let request = request(
+            job,
+            slot.number,
+            settings.worktree,
+            settings.scoped_caches,
+            &rules,
+        );
         std::fs::write(work.path().join("request"), serde_json::to_vec(&request)?)?;
         // EOF tells the supervisor to destroy its clone even if the controller exits.
         let child = process.insert(
@@ -132,6 +151,11 @@ pub(super) async fn execute(
         timing.environment_ms = Some(reply.environment_ms);
         timing.execution_request_ms = Some(reply.execution_request_ms);
         timing.export_ms = reply.export_ms;
+        if let Some(logs) = settings.logs
+            && logs.record_finished(&reply.stdout, &reply.stderr).is_err()
+        {
+            eprintln!("buildpool: could not persist macOS job logs");
+        }
         Ok(JobResult {
             worker: slot.worker.name.clone(),
             slot: slot.number,
@@ -223,5 +247,48 @@ mod tests {
         assert!(validate(&job, &cfg).is_err());
         job.container = ContainerSource::DockerContext(".".into());
         assert!(validate(&job, &cfg).is_err());
+    }
+
+    #[test]
+    fn caches_follow_the_worktree_not_a_pull_snapshot() {
+        let job = Job {
+            source: "/state/local-jobs/abc/source".into(),
+            container: ContainerSource::Image("buildpool-golden-gate".into()),
+            argv: vec!["true".into()],
+            env: Default::default(),
+            exclude: vec![],
+            caches: Default::default(),
+            output: None,
+            fresh: false,
+            network: Networks {
+                run: Network::None {},
+                build: Network::None {},
+            },
+        };
+        let scoped = HashSet::from(["target".to_owned()]);
+        let value = request(&job, 2, Path::new("/repo"), &scoped, &["/.git".into()]);
+        assert_eq!(value["worktree"], "/repo");
+        assert_eq!(value["job"]["source"], "/state/local-jobs/abc/source");
+        assert_eq!(value["slot"], 2);
+        assert!(include_str!("tart.py").contains(r#"request["slot"], request["worktree"]"#));
+    }
+
+    #[test]
+    fn finished_output_reaches_the_pull_spool() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("logs");
+        crate::dagger::LogTarget::Spool(&path, 1).record_finished("built\n", "warned\n")?;
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            rows,
+            [
+                serde_json::json!({"attempt": 1, "stream": "stdout", "text": "built\n"}),
+                serde_json::json!({"attempt": 1, "stream": "stderr", "text": "warned\n"}),
+            ]
+        );
+        Ok(())
     }
 }
