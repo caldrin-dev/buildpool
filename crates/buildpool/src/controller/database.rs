@@ -30,6 +30,12 @@ pub(super) mod submission;
 #[cfg(test)]
 mod timings_tests;
 
+/// How long a statement waits for another connection's lock. A backup replicator such as
+/// Litestream briefly takes the write lock to checkpoint the WAL; that must not fail admission.
+/// Handlers hold the database mutex on a runtime thread while they wait, and a pull worker
+/// gives up on a renewal after its 5-second request timeout, so stay below that.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(4);
+
 pub(crate) struct Claimed {
     pub id: i64,
     pub job: StoredSubmission,
@@ -201,7 +207,7 @@ impl Database {
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        conn.busy_timeout(Duration::from_secs(2))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         if let Some(pause) = pause {
             let metadata = path.metadata()?;
             ensure!(
