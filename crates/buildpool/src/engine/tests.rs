@@ -185,6 +185,7 @@ fn a_leased_aws_worker_needs_a_suffix_and_port_and_stays_out_of_controllers() {
     assert!(matches!(managed, Err(error) if error.to_string().contains("pull agent config")));
 }
 
+#[cfg(target_os = "macos")]
 const TART: &str = r#"default_platform = "darwin/arm64"
 [[workers]]
 name = "studio-macos"
@@ -194,6 +195,7 @@ slots = 2
 engine = "tart://buildpool-golden-gate""#;
 
 /// A Tart home and a stand-in `tart` binary that accepts every command.
+#[cfg(target_os = "macos")]
 fn tart_host(dir: &Path) -> (PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let (home, bin) = (dir.join("tart-home"), dir.join("tart"));
