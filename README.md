@@ -133,8 +133,31 @@ next renewal. Identities default to `"local"`. Remove AWS identities before
 rolling a controller back to 0.11.0, which rejects them. See
 [AWS-backed pull leases](docs/plans/2026-12-18-aws-pull-leases.md).
 
+A `"darwin/arm64"` identity runs macOS jobs in Tart guests on the agent's own
+Mac. It must stay `"local"` and has at most two slots, since macOS runs at
+most two guests at a time. Its agent config holds one worker with
+`provider = "mac"`, `platform = "darwin/arm64"` and
+`engine = "tart://buildpool-<base>"`, as on a controller. Jobs keep the
+controller's macOS rules: the configured base image, no network, caches under
+`/workspace` (kept per base, slot and submitting worktree, as on a
+controller), and a disposable clone per job that is deleted on completion or
+cancellation. Their output is spooled when the command finishes, so a
+cancelled or timed-out macOS job has no logs; its result says why it
+stopped. Before starting the agent, drain the controller's macOS worker
+through the maintenance API, by its worker name, and wait until it runs no
+jobs. A
+controller and an agent at this version on the same Tart home share per-slot
+locks, so neither starts a guest on a slot the other holds. A controller sends
+the job to another free slot and retries a held one every few seconds until
+the job's queue deadline; if every slot stays held, the job fails with an
+error that names each held slot and the clone its holder recorded. An agent
+leases no work on a held slot, and treats a lock it cannot read as held. An
+older controller takes no such locks.
+Remove darwin identities before rolling a controller back to a version
+without them, which rejects them.
+
 On the Mac, use a dedicated config containing one static Mac Linux worker
-with a Unix socket, or the leased AWS worker above. Drain the previous owner before transferring that engine.
+with a Unix socket, the macOS Tart worker above, or the leased AWS worker above. Drain the previous owner before transferring that engine.
 Use the same private state directory outside the source and context for both
 commands. Set `BUILDPOOL_SERVER` to the private origin. Inject
 `BUILDPOOL_WORKER_TOKEN` into the supervised worker and

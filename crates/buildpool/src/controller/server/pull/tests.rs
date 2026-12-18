@@ -252,6 +252,71 @@ async fn a_local_identity_refuses_a_remote_poll() {
 }
 
 #[tokio::test]
+async fn a_macos_identity_runs_only_its_own_platform_on_its_own_mac() {
+    let macos = || {
+        let mut config = policy();
+        config.workers[0].platform = "darwin/arm64".into();
+        config.workers[0].slots = NonZeroU16::new(2).unwrap();
+        config
+    };
+    let refusal = async |config: PullListener| {
+        let Err(error) = config.bind("admin", None, None).await else {
+            panic!("policy accepted");
+        };
+        error.to_string()
+    };
+    let mut aws = macos();
+    aws.workers[0].placement = Placement::Aws;
+    assert_eq!(
+        refusal(aws).await,
+        "a darwin/arm64 pull worker must use local placement"
+    );
+    let mut crowded = macos();
+    crowded.workers[0].slots = NonZeroU16::new(3).unwrap();
+    assert_eq!(
+        refusal(crowded).await,
+        "a darwin/arm64 pull worker has at most two slots"
+    );
+    let mut foreign = macos();
+    foreign.workers[0].platform = "windows/amd64".into();
+    assert_eq!(refusal(foreign).await, "unsupported pull platform");
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = test_state(dir.path());
+    let bound = macos().bind(&app.token, None, None).await.unwrap();
+    let address = bound.socket.local_addr().unwrap();
+    tokio::spawn(serve(app.clone(), Some(bound)));
+    let worker = PullClient::new(&format!("http://{address}"), &"a".repeat(64)).unwrap();
+    let submitter = PullClient::new(&format!("http://{address}"), &"b".repeat(64)).unwrap();
+    let mut ticket = LocalTicket {
+        handle: "1".repeat(64),
+        digest: "2".repeat(64),
+        platform: "linux/arm64".into(),
+        wait_ms: 60_000,
+        egress: None,
+    };
+    assert!(submitter.submit(&ticket).await.is_err());
+    ticket.platform = "darwin/arm64".into();
+    let id = submitter.submit(&ticket).await.unwrap();
+    let mut request = Poll {
+        session: "3".repeat(64),
+        nonce: "4".repeat(64),
+        slot: 2,
+        platform: "linux/arm64".into(),
+        remote: false,
+    };
+    assert!(worker.poll(&request).await.is_err());
+    request.platform = "darwin/arm64".into();
+    request.remote = true;
+    assert!(worker.poll(&request).await.is_err());
+    request.remote = false;
+    let lease = worker.poll(&request).await.unwrap().unwrap();
+    assert_eq!((lease.job_id, lease.slot), (id, 2));
+    assert!(lease.remote.is_none());
+    app.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn pull_listener_scopes_claims_and_receipts_to_authenticated_worker() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = test_state(dir.path());

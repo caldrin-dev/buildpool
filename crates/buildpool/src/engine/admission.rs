@@ -115,10 +115,13 @@ impl Pool {
                     if Instant::now() >= deadline {
                         break;
                     }
+                    // Each Tart slot has its own lock, so a held slot must
+                    // not keep the scheduler from the worker's other slots.
                     let resource_worker = candidate
                         .target
                         .as_ref()
-                        .is_some_and(|target| target.slot_resources.is_some());
+                        .is_some_and(|target| target.slot_resources.is_some())
+                        || candidate.worker.platform == "darwin/arm64";
                     let fleet = candidate
                         .target
                         .as_ref()
@@ -252,7 +255,19 @@ impl Pool {
                 target.is_none() && !storage,
                 "Tart requires a local submission"
             );
-            super::tart::ready(&slot.worker).await?;
+            if let super::tart::Hold::Held { clone } =
+                self.tart.slot_hold(&slot.worker, slot.number)?
+            {
+                bail!(
+                    "Tart slot {} is still held by a stopping supervisor or another Buildpool \
+                     process{}",
+                    slot.number,
+                    clone
+                        .map(|clone| format!(" (recorded clone {clone})"))
+                        .unwrap_or_default()
+                );
+            }
+            super::tart::ready(&self.tart, &slot.worker).await?;
             return Ok(Connected {
                 session: None,
                 _tunnel: None,

@@ -208,6 +208,68 @@ fn reserving_an_exact_slot_respects_direct_mode_and_unclean_shutdown() -> Result
     Ok(())
 }
 
+#[test]
+fn a_macos_agent_admits_only_offline_jobs_on_its_tart_base() -> Result<()> {
+    const TART: &str = r#"default_platform = "darwin/arm64"
+[[workers]]
+name = "studio-macos"
+provider = "mac"
+platform = "darwin/arm64"
+engine = "tart://buildpool-golden-gate"
+slots = 2"#;
+    let tmp = fixture()?;
+    let root = tmp.path().canonicalize()?;
+    let pool = Pool::new(Config::parse(TART)?, &root, PathBuf::from("dagger"))?;
+    assert_eq!(local(&pool)?.name, "studio-macos");
+    let macos = || {
+        let mut submission = submission(&root);
+        submission.job.container = ContainerSource::Image("buildpool-golden-gate".into());
+        submission.options.platform = None;
+        submission
+    };
+    let (admitted, platform, ..) = admit(&pool, macos())?;
+    assert_eq!(platform, "darwin/arm64");
+    assert_eq!(admitted.options.provider, Some(Provider::Mac));
+    let mut linux = macos();
+    linux.options.platform = Some("linux/arm64".into());
+    assert!(admit(&pool, linux).is_err());
+    let mut foreign = macos();
+    foreign.job.container = ContainerSource::Image("alpine:3.22".into());
+    assert!(admit(&pool, foreign).is_err());
+    let mut online = macos();
+    online.job.network.run = Network::Allow {
+        hosts: vec!["example.com".into()],
+    };
+    assert!(admit(&pool, online).is_err());
+    assert!(admit(&pool, submission(&root)).is_err());
+
+    // A macOS slot is a local file slot that also needs its Tart lock free.
+    use std::os::unix::fs::PermissionsExt;
+    let home = root.join("tart-home");
+    let locks = home.join("buildpool-slots");
+    fs::create_dir_all(&locks)?;
+    let pool = pool.with_tart(home, PathBuf::from("/nonexistent/tart"));
+    let worker = local(&pool)?;
+    assert_eq!(pool.reserve_local(worker, 2)?.unwrap().number, 2);
+    assert!(pool.reserve_local(worker, 3).is_err());
+    let path = locks.join("buildpool-golden-gate-2.lock");
+    let lock = fs::File::create(&path)?;
+    lock.lock()?;
+    assert!(
+        pool.reserve_local(worker, 2)?.is_none(),
+        "a supervisor holds it"
+    );
+    assert!(pool.reserve_local(worker, 1)?.is_some());
+    lock.unlock()?;
+    assert!(pool.reserve_local(worker, 2)?.is_some());
+    // An unreadable lock counts as held instead of stopping the agent.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
+    assert!(pool.reserve_local(worker, 2)?.is_none());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    assert!(pool.reserve_local(worker, 2)?.is_some());
+    Ok(())
+}
+
 #[tokio::test]
 async fn worker_releases_the_slot_but_withholds_unaccepted_results() -> Result<()> {
     use axum::{Json, Router, routing::post};

@@ -37,6 +37,7 @@ pub struct Pool {
     storage: Option<Storage>,
     dagger: PathBuf,
     aws: OnceCell<Aws>,
+    tart: tart::Host,
 }
 
 /// One controller observation of managed AWS capacity.
@@ -89,7 +90,15 @@ impl Pool {
             storage: None,
             dagger,
             aws: OnceCell::new(),
+            tart: tart::Host::default(),
         })
+    }
+
+    /// Point Tart work at a test home and binary instead of the host's.
+    #[cfg(test)]
+    pub(crate) fn with_tart(mut self, home: PathBuf, binary: PathBuf) -> Self {
+        self.tart = tart::Host::new(home, binary);
+        self
     }
 
     /// Load worker settings and the optional egress signer from a config file.
@@ -149,6 +158,7 @@ impl Pool {
             storage,
             dagger,
             aws: OnceCell::new(),
+            tart: tart::Host::default(),
         })
     }
 
@@ -434,7 +444,21 @@ impl Pool {
             matches!(&self.slots, Slots::Files(_)),
             "a pull worker needs file slots"
         );
-        self.slots.try_acquire_number(worker, number)
+        let slot = self.slots.try_acquire_number(worker, number)?;
+        // A supervisor left by a previous agent may still be stopping its
+        // guest. Lease nothing until it releases the Tart slot. A lock that
+        // cannot be read counts as held, so the agent keeps serving.
+        if slot.is_some() && worker.platform == "darwin/arm64" {
+            match self.tart.slot_hold(worker, number) {
+                Ok(tart::Hold::Free) => {}
+                Ok(tart::Hold::Held { .. }) => return Ok(None),
+                Err(error) => {
+                    eprintln!("buildpool: treating Tart slot {number} as held: {error:#}");
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(slot)
     }
 
     pub(crate) async fn execute_ticket(
@@ -565,8 +589,10 @@ impl Pool {
                 .map(|_| format!("{}-slot-{}", slot.worker.name, slot.number));
 
             // On a worker crash or unconfirmed shutdown, the next poll must
-            // fail closed until local cleanup has been verified.
-            let quarantine = if local_engine {
+            // fail closed until local cleanup has been verified. A macOS slot
+            // needs no marker: its Tart slot lock stays held until the guest
+            // stops, and the slot's next supervisor deletes a leftover clone.
+            let quarantine = if local_engine && session.is_some() {
                 let path = self.slots.quarantine_path(&slot.worker, slot.number)?;
                 std::fs::File::create_new(&path)?.sync_all()?;
                 Some(path)
@@ -575,11 +601,20 @@ impl Pool {
             };
             let execution = match (ticket.leased(&slot.worker.name, slot.number), &session) {
                 (Ok(()), None) => {
+                    let settings = SourceSettings {
+                        logs: ticket.log_target(number),
+                        worktree: worktree.as_deref().unwrap_or(&job.source),
+                        internal_paths: &internal_paths,
+                        scoped_caches: &self.config.source_scoped_caches,
+                        files: None,
+                        mirror_worker: &slot.worker.name,
+                        transfer: None,
+                    };
                     let run = tart::execute(
+                        &self.tart,
                         &job,
                         &slot,
-                        &internal_paths,
-                        &self.config.source_scoped_caches,
+                        &settings,
                         &mut report.timing,
                         cancel,
                         options.timeout,

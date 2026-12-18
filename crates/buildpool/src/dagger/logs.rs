@@ -19,12 +19,39 @@ pub(crate) enum LogTarget<'a> {
 }
 
 impl LogTarget<'_> {
+    /// Record output that arrives only when the command finishes, such as a
+    /// macOS guest's, within the size limit of captured logs. A macOS guest
+    /// is offline, so its output holds no egress credential to redact.
+    pub(crate) fn record_finished(self, stdout: &str, stderr: &str) -> Result<()> {
+        self.append(&finished_rows(stdout, stderr, LIMIT))
+    }
+
     fn append(self, rows: &[(&str, String)]) -> Result<()> {
         match self {
             Self::Database(database, job, attempt) => database.append_logs(job, attempt, rows),
             Self::Spool(path, attempt) => crate::controller::agent::append_log(path, attempt, rows),
         }
     }
+}
+
+/// Keeps the start of each stream within `limit` bytes in all. Stderr keeps
+/// up to half of the limit however long stdout is, and either stream may use
+/// what the other leaves.
+fn finished_rows(stdout: &str, stderr: &str, limit: usize) -> Vec<(&'static str, String)> {
+    let out = stdout.floor_char_boundary(limit - stderr.len().min(limit / 2));
+    let err = stderr.floor_char_boundary(limit - out);
+    let mut rows: Vec<_> = [(STREAMS[0], &stdout[..out]), (STREAMS[1], &stderr[..err])]
+        .into_iter()
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(stream, text)| (stream, text.to_owned()))
+        .collect();
+    if out < stdout.len() || err < stderr.len() {
+        rows.push((
+            "notice",
+            "Log limit reached. Use the finished job result for full output.\n".into(),
+        ));
+    }
+    rows
 }
 
 struct Capture<'a> {
@@ -231,5 +258,60 @@ impl Session {
             eprintln!("buildpool: could not persist live job logs");
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::finished_rows as rows;
+
+    const NOTICE: (&str, &str) = (
+        "notice",
+        "Log limit reached. Use the finished job result for full output.\n",
+    );
+
+    #[test]
+    fn finished_output_is_cut_at_the_limit_and_stderr_keeps_its_share() {
+        assert_eq!(
+            rows("out\n", "", 10),
+            [("stdout", "out\n".to_owned())],
+            "short output is kept whole"
+        );
+        let long = "o".repeat(30);
+        assert_eq!(
+            rows(&long, "err\n", 10),
+            [
+                ("stdout", "o".repeat(6)),
+                ("stderr", "err\n".into()),
+                (NOTICE.0, NOTICE.1.into())
+            ],
+            "oversized stdout is cut, not dropped, and leaves room for stderr"
+        );
+        assert_eq!(
+            rows(&long, &"e".repeat(30), 10),
+            [
+                ("stdout", "o".repeat(5)),
+                ("stderr", "e".repeat(5)),
+                (NOTICE.0, NOTICE.1.into())
+            ]
+        );
+        assert_eq!(
+            rows("o\n", &"e".repeat(30), 10),
+            [
+                ("stdout", "o\n".into()),
+                ("stderr", "e".repeat(8)),
+                (NOTICE.0, NOTICE.1.into())
+            ],
+            "stderr uses what stdout leaves"
+        );
+        // A three-byte character never splits.
+        assert_eq!(
+            rows("aaéé", "", 4),
+            [("stdout", "aaé".into()), (NOTICE.0, NOTICE.1.into())]
+        );
+        assert_eq!(
+            rows("ab€", "", 4),
+            [("stdout", "ab".into()), (NOTICE.0, NOTICE.1.into())]
+        );
     }
 }

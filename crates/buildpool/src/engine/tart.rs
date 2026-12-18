@@ -38,24 +38,94 @@ pub(super) fn validate(job: &Job, config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn driver() -> Command {
-    let mut cmd = Command::new("/usr/bin/python3");
-    cmd.env_clear()
-        .env("HOME", std::env::var_os("HOME").unwrap_or_default())
-        .env("PATH", "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin")
-        .env(
-            "TART_HOME",
-            std::env::var_os("TART_HOME")
-                .unwrap_or_else(|| "/Volumes/Containers/buildpool-tart".into()),
-        )
-        .env("TART_NO_AUTO_PRUNE", "1")
-        .args(["-I", "-c", include_str!("tart.py")]);
-    cmd
+/// Where Tart keeps its VMs, and Buildpool its slot locks and caches.
+#[derive(Clone, Debug)]
+pub(crate) struct Host {
+    home: PathBuf,
+    binary: PathBuf,
 }
 
-pub(super) async fn ready(worker: &Worker) -> Result<()> {
+impl Default for Host {
+    fn default() -> Self {
+        Self {
+            home: std::env::var_os("TART_HOME")
+                .unwrap_or_else(|| "/Volumes/Containers/buildpool-tart".into())
+                .into(),
+            binary: "/opt/homebrew/bin/tart".into(),
+        }
+    }
+}
+
+/// Who holds a Tart slot's lock.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Hold {
+    Free,
+    /// A supervisor or its VM holds the slot. `clone` is the clone it
+    /// recorded, if any, so that an orphaned guest can be found and stopped.
+    Held {
+        clone: Option<String>,
+    },
+}
+
+impl Host {
+    #[cfg(test)]
+    pub(crate) fn new(home: PathBuf, binary: PathBuf) -> Self {
+        Self { home, binary }
+    }
+
+    /// Whether a supervisor, or the VM it started, still holds this slot.
+    /// Every Buildpool process sharing the Tart home shares these locks, so a
+    /// restarted agent or a controller never starts a second guest on a busy
+    /// slot.
+    pub(super) fn slot_hold(&self, worker: &Worker, slot: u16) -> Result<Hold> {
+        let base = base(worker).context("missing Tart base")?;
+        let path = self
+            .home
+            .join("buildpool-slots")
+            .join(format!("{base}-{slot}.lock"));
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Hold::Free),
+            Err(error) => return Err(error).with_context(|| format!("opening {}", path.display())),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(Hold::Free),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(Hold::Held {
+                clone: recorded_clone(&file),
+            }),
+            Err(std::fs::TryLockError::Error(error)) => {
+                Err(error).with_context(|| format!("locking {}", path.display()))
+            }
+        }
+    }
+
+    fn driver(&self) -> Command {
+        let mut cmd = Command::new("/usr/bin/python3");
+        cmd.env_clear()
+            .env("HOME", std::env::var_os("HOME").unwrap_or_default())
+            .env("PATH", "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("TART_HOME", &self.home)
+            .env("BUILDPOOL_TART", &self.binary)
+            .env("TART_NO_AUTO_PRUNE", "1")
+            .args(["-I", "-c", include_str!("tart.py")]);
+        cmd
+    }
+}
+
+/// The clone name a holder recorded in its lock file. Read without the lock,
+/// so it can be stale or partly written; only a well-formed name is shown.
+fn recorded_clone(file: &std::fs::File) -> Option<String> {
+    use std::io::Read;
+    let mut record = String::new();
+    file.take(64).read_to_string(&mut record).ok()?;
+    let id = record.strip_prefix("bp-job-")?;
+    (id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(record)
+}
+
+pub(super) async fn ready(host: &Host, worker: &Worker) -> Result<()> {
     ensure!(cfg!(target_os = "macos"), "Tart requires a macOS host");
-    let status = driver()
+    let status = host
+        .driver()
         .arg(base(worker).context("missing Tart base")?)
         .kill_on_drop(true)
         .status()
@@ -77,11 +147,23 @@ struct Reply {
 
 type Run = std::result::Result<Result<JobResult>, tokio::time::error::Elapsed>;
 
+/// The supervisor's request. Caches are keyed by the submitting worktree,
+/// which a pull job's private snapshot does not change.
+fn request(
+    job: &Job,
+    slot: u16,
+    worktree: &Path,
+    scoped: &HashSet<String>,
+    rules: &[String],
+) -> serde_json::Value {
+    serde_json::json!({"job":job,"slot":slot,"worktree":worktree,"scoped":scoped,"rules":rules})
+}
+
 pub(super) async fn execute(
+    host: &Host,
     job: &Job,
     slot: &Slot,
-    internal: &[PathBuf],
-    scoped: &HashSet<String>,
+    settings: &SourceSettings<'_>,
     timing: &mut Timing,
     cancel: &CancellationToken,
     limit: Duration,
@@ -94,7 +176,10 @@ pub(super) async fn execute(
     };
     let run = async {
         ensure!(
-            !internal.iter().any(|p| p.starts_with(&job.source)),
+            !settings
+                .internal_paths
+                .iter()
+                .any(|p| p.starts_with(&job.source)),
             "macOS source cannot contain controller state"
         );
         ensure!(
@@ -108,12 +193,17 @@ pub(super) async fn execute(
         })
         .await??
         .context("macOS cannot safely stage these source filters or tree size")?;
-        let request =
-            serde_json::json!({"job":job,"slot":slot.number,"scoped":scoped,"rules":rules});
+        let request = request(
+            job,
+            slot.number,
+            settings.worktree,
+            settings.scoped_caches,
+            &rules,
+        );
         std::fs::write(work.path().join("request"), serde_json::to_vec(&request)?)?;
         // EOF tells the supervisor to destroy its clone even if the controller exits.
         let child = process.insert(
-            driver()
+            host.driver()
                 .arg(base(&slot.worker).context("missing Tart base")?)
                 .arg(work.path())
                 .stdin(Stdio::piped())
@@ -132,6 +222,11 @@ pub(super) async fn execute(
         timing.environment_ms = Some(reply.environment_ms);
         timing.execution_request_ms = Some(reply.execution_request_ms);
         timing.export_ms = reply.export_ms;
+        if let Some(logs) = settings.logs
+            && logs.record_finished(&reply.stdout, &reply.stderr).is_err()
+        {
+            eprintln!("buildpool: could not persist macOS job logs");
+        }
         Ok(JobResult {
             worker: slot.worker.name.clone(),
             slot: slot.number,
@@ -223,5 +318,190 @@ mod tests {
         assert!(validate(&job, &cfg).is_err());
         job.container = ContainerSource::DockerContext(".".into());
         assert!(validate(&job, &cfg).is_err());
+    }
+
+    /// Runs `script` after loading the supervisor as a module, with
+    /// `TART_HOME` at `home`. The script reads its arguments as `sys.argv[2:]`.
+    fn supervisor(home: &Path, script: &str, args: &[&str]) -> Result<String> {
+        let output = std::process::Command::new("python3")
+            .args(["-I", "-c"])
+            .arg(format!(
+                "import json, os, sys\nfrom pathlib import Path\n\
+                 tart = {{'__name__': 'tart'}}\nexec(sys.argv[1], tart)\n{script}"
+            ))
+            .arg(include_str!("tart.py"))
+            .args(args)
+            .env_clear()
+            .env("TART_HOME", home)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    }
+
+    /// A stand-in for the `tart` binary that only logs its arguments.
+    fn fake_tart(dir: &Path) -> Result<(PathBuf, PathBuf)> {
+        use std::os::unix::fs::PermissionsExt;
+        let (bin, log) = (dir.join("tart"), dir.join("tart.log"));
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display()),
+        )?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
+        Ok((bin, log))
+    }
+
+    fn worker() -> Worker {
+        Config::parse(POOL).unwrap().workers.remove(0)
+    }
+
+    #[test]
+    fn caches_follow_the_worktree_not_a_pull_snapshot() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut keys = Vec::new();
+        for (worktree, tree, scoped) in [
+            ("/repo", "one", false),
+            ("/repo", "two", false),
+            ("/other", "one", false),
+            ("/repo", "one", true),
+            ("/repo", "two", true),
+        ] {
+            // Each private snapshot of the same worktree has its own path.
+            let source = tmp.path().join(format!("{tree}-{}", keys.len()));
+            std::fs::create_dir(&source)?;
+            std::fs::write(source.join("file"), tree)?;
+            let job = Job {
+                source: source.clone(),
+                container: ContainerSource::Image("buildpool-golden-gate".into()),
+                argv: vec!["true".into()],
+                env: Default::default(),
+                exclude: vec![],
+                caches: [("target".into(), "/workspace/target".into())].into(),
+                output: None,
+                fresh: false,
+                network: Networks {
+                    run: Network::None {},
+                    build: Network::None {},
+                },
+            };
+            let scoped = if scoped {
+                HashSet::from(["target".to_owned()])
+            } else {
+                HashSet::new()
+            };
+            let request = request(&job, 1, Path::new(worktree), &scoped, &[]);
+            keys.push(supervisor(
+                tmp.path(),
+                "print(tart['mounts']('buildpool-golden-gate', \
+                 json.loads(sys.argv[2]), Path(sys.argv[3]))[0])",
+                &[&request.to_string(), source.to_str().unwrap()],
+            )?);
+        }
+        assert_eq!(keys[0], keys[1], "a new snapshot keeps the worktree cache");
+        assert_ne!(keys[0], keys[2], "another worktree gets its own cache");
+        assert_ne!(keys[0], keys[3], "a source-scoped cache is separate");
+        assert_ne!(
+            keys[3], keys[4],
+            "a source-scoped cache follows the content"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_held_slot_blocks_a_second_run() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (bin, log) = fake_tart(tmp.path())?;
+        let worker = worker();
+        let host = Host::new(tmp.path().into(), bin.clone());
+        assert_eq!(host.slot_hold(&worker, 1)?, Hold::Free, "no lock file yet");
+        let slots = tmp.path().join("buildpool-slots");
+        std::fs::create_dir(&slots)?;
+        let path = slots.join("buildpool-golden-gate-1.lock");
+        let lock = std::fs::File::create(&path)?;
+        lock.lock()?;
+        assert_eq!(host.slot_hold(&worker, 1)?, Hold::Held { clone: None });
+        let clone = format!("bp-job-{}", "c".repeat(32));
+        for (record, shown) in [
+            (clone.as_str(), Some(clone.clone())),
+            ("bp-job-../../etc", None),
+            ("golden-gate", None),
+        ] {
+            std::fs::write(&path, record)?;
+            assert_eq!(host.slot_hold(&worker, 1)?, Hold::Held { clone: shown });
+        }
+        assert_eq!(host.slot_hold(&worker, 2)?, Hold::Free);
+        let work = tmp.path().join("work");
+        std::fs::create_dir(&work)?;
+        std::fs::write(
+            work.join("request"),
+            r#"{"job":{"caches":{}},"slot":1,"rules":[]}"#,
+        )?;
+        let refused = supervisor(
+            tmp.path(),
+            "tart['TART'] = sys.argv[2]\n\
+             try:\n    tart['run']('buildpool-golden-gate', Path(sys.argv[3]))\n\
+             except RuntimeError as error:\n    print(error)",
+            &[bin.to_str().unwrap(), work.to_str().unwrap()],
+        )?;
+        assert_eq!(
+            refused.trim(),
+            "Tart slot 1 is still held by another supervisor"
+        );
+        assert!(!log.exists(), "no clone was created");
+        lock.unlock()?;
+        assert_eq!(host.slot_hold(&worker, 1)?, Hold::Free);
+        Ok(())
+    }
+
+    #[test]
+    fn a_slot_holder_deletes_only_the_clone_recorded_by_its_last_holder() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (bin, log) = fake_tart(tmp.path())?;
+        let clone = format!("bp-job-{}", "a".repeat(32));
+        let sweep = |recorded: &str| {
+            supervisor(
+                tmp.path(),
+                "tart['TART'] = sys.argv[2]\n\
+                 lock = tart['claim']('buildpool-golden-gate', 1)\n\
+                 tart['record'](lock, sys.argv[3])\n\
+                 tart['sweep'](lock)\n\
+                 print(repr(os.pread(lock, 64, 0)))",
+                &[bin.to_str().unwrap(), recorded],
+            )
+            .map(|left| left.trim().to_owned())
+        };
+        assert_eq!(sweep(&clone)?, "b''", "the record is cleared");
+        assert_eq!(
+            std::fs::read_to_string(&log)?,
+            format!("get {clone}\ndelete {clone}\n")
+        );
+        std::fs::remove_file(&log)?;
+        for foreign in ["", "golden-gate", "bp-job-../../etc"] {
+            assert_eq!(sweep(foreign)?, "b''");
+        }
+        assert!(!log.exists(), "no unrecorded clone is touched");
+        Ok(())
+    }
+
+    #[test]
+    fn finished_output_reaches_the_pull_spool() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("logs");
+        crate::dagger::LogTarget::Spool(&path, 1).record_finished("built\n", "warned\n")?;
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            rows,
+            [
+                serde_json::json!({"attempt": 1, "stream": "stdout", "text": "built\n"}),
+                serde_json::json!({"attempt": 1, "stream": "stderr", "text": "warned\n"}),
+            ]
+        );
+        Ok(())
     }
 }

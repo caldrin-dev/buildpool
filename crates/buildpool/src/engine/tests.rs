@@ -184,3 +184,66 @@ fn a_leased_aws_worker_needs_a_suffix_and_port_and_stays_out_of_controllers() {
     let managed = Pool::managed(&config, db, "dagger".into(), &root);
     assert!(matches!(managed, Err(error) if error.to_string().contains("pull agent config")));
 }
+
+#[cfg(target_os = "macos")]
+const TART: &str = r#"default_platform = "darwin/arm64"
+[[workers]]
+name = "studio-macos"
+provider = "mac"
+platform = "darwin/arm64"
+slots = 2
+engine = "tart://buildpool-golden-gate""#;
+
+/// A Tart home and a stand-in `tart` binary that accepts every command.
+#[cfg(target_os = "macos")]
+fn tart_host(dir: &Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let (home, bin) = (dir.join("tart-home"), dir.join("tart"));
+    std::fs::create_dir_all(home.join("buildpool-slots")).unwrap();
+    std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    (home, bin)
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_held_tart_slot_leaves_the_other_slot_to_the_scheduler() {
+    let dir = tempfile::tempdir().unwrap();
+    let (home, bin) = tart_host(dir.path());
+    let pool = Pool::new(Config::parse(TART).unwrap(), dir.path(), "dagger".into())
+        .unwrap()
+        .with_tart(home.clone(), bin);
+    let mut macos = job(dir.path(), Network::None {}, Network::None {});
+    macos.container = ContainerSource::Image("buildpool-golden-gate".into());
+    let ticket = Ticket::new(dir.path(), pool.request(&RunOptions::default())).unwrap();
+    let clone = format!("bp-job-{}", "d".repeat(32));
+    let held = |slot: u16| {
+        let path = home.join(format!("buildpool-slots/buildpool-golden-gate-{slot}.lock"));
+        std::fs::write(&path, &clone).unwrap();
+        let lock = std::fs::File::open(path).unwrap();
+        lock.lock().unwrap();
+        lock
+    };
+    let acquire = |wait| pool.acquire(&macos, &ticket, 1, wait, Duration::from_secs(60), false);
+
+    // An orphaned supervisor holds slot 1; the job still runs on slot 2.
+    let first = held(1);
+    let connected = acquire(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(connected.slot.number, 2);
+    drop(connected);
+
+    // With both held, the refusal names each slot and its recorded clone.
+    let second = held(2);
+    let error = format!("{:#}", acquire(Duration::ZERO).await.err().unwrap());
+    for slot in 1..=2 {
+        assert!(
+            error.contains(&format!(
+                "studio-macos slot {slot}: Tart slot {slot} is still held by a stopping \
+                 supervisor or another Buildpool process (recorded clone {clone})"
+            )),
+            "{error}"
+        );
+    }
+    drop((first, second));
+    assert_eq!(acquire(Duration::ZERO).await.unwrap().slot.number, 1);
+}
