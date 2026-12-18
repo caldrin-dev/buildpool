@@ -273,7 +273,7 @@ async fn assigned(
                     slot: leased,
                     worktree: manifest.worktree,
                     target,
-                    egress,
+                    egress: egress.map(Box::new),
                 }
             }
         };

@@ -152,6 +152,7 @@ fn leased(database: &crate::controller::Database) -> crate::controller::pull::Le
         digest: "d".repeat(64),
         platform: "linux/amd64".into(),
         wait_ms: 600_000,
+        egress: None,
     };
     database
         .submit_local(worker, &ticket, Some(Market::OnDemand))

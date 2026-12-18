@@ -69,8 +69,8 @@ pub(crate) enum Placement<'a> {
         worktree: PathBuf,
         target: Target,
         /// The controller's egress authorization, checked against the job
-        /// before the session opens.
-        egress: Option<crate::controller::pull::EgressGrant>,
+        /// before the session opens. Boxed to keep the common variants small.
+        egress: Option<Box<crate::controller::pull::EgressGrant>>,
     },
 }
 
@@ -429,7 +429,13 @@ impl Pool {
                 egress,
             } => {
                 ensure!(options.spot_retries.is_none(), "reserved work cannot retry");
-                (None, Some(slot), Some(worktree), Some(target), egress)
+                (
+                    None,
+                    Some(slot),
+                    Some(worktree),
+                    Some(target),
+                    egress.map(|grant| *grant),
+                )
             }
         };
         // Only a local VM keeps state across sessions. A leased AWS engine gets

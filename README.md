@@ -120,8 +120,11 @@ fleets on the Tailscale transport are leased. The agent stays the Dagger
 client and drives the leased engine over Tailscale. Its config holds one
 worker with `provider = "aws"` and
 `engine = "tailscale://<suffix>:<base engine port>"`. The agent accepts only
-`buildpool-<instance id>.<suffix>` endpoints on the port its slot implies,
-and refuses jobs with an egress allowlist. An interruption notice fails the
+`buildpool-<instance id>.<suffix>` endpoints on the port its slot implies.
+For a job with an egress allowlist, the controller signs that job's hosts
+into the lease with its `[egress]` key; a controller without one refuses
+the ticket. The agent checks the tokens against its own job and requires
+the worker's proxy to trust the same key. An interruption notice fails the
 next renewal. Identities default to `"local"`. Remove AWS identities before
 rolling a controller back to 0.11.0, which rejects them. See
 [AWS-backed pull leases](docs/plans/2026-12-18-aws-pull-leases.md).

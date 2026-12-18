@@ -54,7 +54,13 @@ fn local_authorization_binds_snapshot_and_job_once() -> Result<()> {
     let tmp = fixture()?;
     let root = tmp.path().canonicalize()?;
     let spool = spool::root(&root)?;
-    let pending = spool::Pending::stage(&spool, submission(&root), "linux/arm64".into(), 60_000)?;
+    let pending = spool::Pending::stage(
+        &spool,
+        submission(&root),
+        "linux/arm64".into(),
+        60_000,
+        false,
+    )?;
     let dir = spool.join(&pending.ticket.handle);
     pending.bind(13)?;
     fs::write(root.join("worktree/file"), "changed")?;
@@ -81,8 +87,13 @@ fn changed_snapshot_or_manifest_cannot_be_consumed() -> Result<()> {
     let root = tmp.path().canonicalize()?;
     let spool = spool::root(&root)?;
     for path in ["source/file", "context/Dockerfile", "manifest"] {
-        let pending =
-            spool::Pending::stage(&spool, submission(&root), "linux/arm64".into(), 60_000)?;
+        let pending = spool::Pending::stage(
+            &spool,
+            submission(&root),
+            "linux/arm64".into(),
+            60_000,
+            false,
+        )?;
         let dir = spool.join(&pending.ticket.handle);
         pending.bind(13)?;
         fs::write(dir.join(path), "changed")?;
@@ -103,8 +114,13 @@ fn publication_requires_matching_success_and_never_clobbers() -> Result<()> {
         (Some(0), true),
         (Some(0), true),
     ] {
-        let pending =
-            spool::Pending::stage(&spool, submission(&root), "linux/arm64".into(), 60_000)?;
+        let pending = spool::Pending::stage(
+            &spool,
+            submission(&root),
+            "linux/arm64".into(),
+            60_000,
+            false,
+        )?;
         let dir = spool.join(&pending.ticket.handle);
         let existing = output.exists();
         fs::write(
@@ -179,7 +195,8 @@ async fn worker_releases_the_slot_but_withholds_unaccepted_results() -> Result<(
     let durable = spool::durable_root(&root)?;
     // The worker serves leases for foreground and durable entries alike.
     for (accepted, base) in [(false, &spool), (true, &spool), (true, &durable)] {
-        let pending = spool::Pending::stage(base, submission(&root), "linux/arm64".into(), 60_000)?;
+        let pending =
+            spool::Pending::stage(base, submission(&root), "linux/arm64".into(), 60_000, false)?;
         pending.bind(13)?;
         let ticket = pending.ticket.clone();
         let stop = CancellationToken::new();
@@ -200,6 +217,7 @@ async fn worker_releases_the_slot_but_withholds_unaccepted_results() -> Result<(
                             session: poll.session,
                             ticket,
                             remote: None,
+                            egress: None,
                         })
                     }
                 }),

@@ -96,6 +96,7 @@ slots=1"#,
                 digest: "digest".into(),
                 platform: "linux/amd64".into(),
                 wait_ms: 60000,
+                egress: None,
             },
             None,
         )
