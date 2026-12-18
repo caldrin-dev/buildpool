@@ -92,6 +92,32 @@ provisioner runs it before the bootstrap writes the firewall.
 `services.py install` copies the current worker scripts to an installed
 Studio. The worker uses them at its next start.
 
+## AWS credentials
+
+The controller uses the `buildpool` AWS profile, which assumes the
+`buildpool` IAM role. Its source is the `buildpool-operator` IAM user, read
+by `aws-credentials.sh` from the login Keychain item
+`dev.buildpool.aws-operator`. The item holds the `credential_process` JSON
+(`Version`, `AccessKeyId`, `SecretAccessKey`). Don't source the profile from
+an `aws login` session: it expires within a day and stops AWS capacity until
+someone signs in again.
+
+```ini
+[profile buildpool]
+role_arn = arn:aws:iam::<account-id>:role/buildpool
+source_profile = buildpool-operator
+region = us-east-2
+
+[profile buildpool-operator]
+credential_process = "/Users/<account>/Library/Application Support/Buildpool/aws-credentials.sh"
+region = us-east-2
+```
+
+`services.py install` copies the helper with the worker scripts. The AWS SDK
+reads the profile when the controller starts. After changing it,
+pause admissions, restart the controller and check its log for
+`reconciliation failed`.
+
 ## Recovery on a clean Studio
 
 1. Drain the original controller, verify zero active jobs and leases, take
@@ -100,7 +126,7 @@ Studio. The worker uses them at its next start.
    unfinished jobs needs manual reconciliation before use.
 2. Restore a trusted matching binary set under one directory with names
    `buildpool`, `dagger` and `session-manager-plugin`. Restore the egress
-   signing key separately. Configure the AWS profile, Tailscale grants and
+   signing key separately. Configure the AWS profiles (see AWS credentials), Tailscale grants and
    three login Keychain items named `dev.buildpool.api-token`,
    `dev.buildpool.maintenance-token` and `dev.buildpool.observer-token`
    for the current account. Use distinct, randomly generated tokens.

@@ -125,6 +125,7 @@ class Studio(unittest.TestCase):
         base.mkdir()
         (source / "run-worker.sh").write_text("new worker")
         (source / "guest-dns.sh").write_text("new dns")
+        (source / "aws-credentials.sh").write_text("new aws")
         services.refresh_worker_scripts(source, base)
         self.assertEqual(list(base.iterdir()), [])
         (base / "run-worker.sh").write_text("old worker")
@@ -133,7 +134,8 @@ class Studio(unittest.TestCase):
         self.assertEqual((base / "run-worker.sh").stat().st_mode & 0o777, 0o700)
         self.assertEqual((base / "guest-dns.sh").read_text(), "new dns")
         self.assertEqual((base / "guest-dns.sh").stat().st_mode & 0o777, 0o600)
-        self.assertEqual(sorted(p.name for p in base.iterdir()), ["guest-dns.sh", "run-worker.sh"])
+        self.assertEqual((base / "aws-credentials.sh").stat().st_mode & 0o777, 0o700)
+        self.assertEqual(sorted(p.name for p in base.iterdir()), ["aws-credentials.sh", "guest-dns.sh", "run-worker.sh"])
 
     def test_health_rejects_stale_snapshot(self):
         with patch.object(services, "BACKUPS", self.backups):

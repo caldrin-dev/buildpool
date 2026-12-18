@@ -63,7 +63,7 @@ def restore(args):
     (LOCAL / "bin/buildpool").symlink_to(BASE / "current")
     (LOCAL / "state/buildpool/engine.sock").symlink_to(BASE / "engine.sock")
     copy(HERE / "buildpool-studio", LOCAL / "bin/buildpool-studio", 0o700)
-    for script in ("run-controller.sh", "run-worker.sh"):
+    for script in ("run-controller.sh", "run-worker.sh", "aws-credentials.sh"):
         copy(HERE / script, BASE / script, 0o700)
     copy(HERE / "guest-dns.sh", BASE / "guest-dns.sh", 0o600)
     subprocess.run([HERE / "linux.sh"], check=True)

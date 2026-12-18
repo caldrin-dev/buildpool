@@ -255,7 +255,7 @@ def refresh_worker_scripts(source, base=BASE):
     if not (base / "run-worker.sh").exists():
         return
     # run-worker.sh reads guest-dns.sh, so that one goes first.
-    for name, mode in [("guest-dns.sh", 0o600), ("run-worker.sh", 0o700)]:
+    for name, mode in [("guest-dns.sh", 0o600), ("aws-credentials.sh", 0o700), ("run-worker.sh", 0o700)]:
         staged = base / (name + ".new")
         shutil.copyfile(source / name, staged)
         staged.chmod(mode)
