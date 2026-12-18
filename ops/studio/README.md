@@ -76,6 +76,20 @@ sends a local notification on changes in failed checks. Inspect
 `~/Library/Application Support/Buildpool/operations/health.json` for the
 timestamp and current errors and `~/Library/Logs/Buildpool` for service logs.
 
+## Guest DNS
+
+Colima's own DNS setup binds a guest dnsmasq to the guest's DHCP address.
+Guests on the shared `user-v2` network can swap addresses when they boot in
+a different order, and Colima stops refreshing that setup once apt lists a
+newer dnsmasq. `guest-dns.sh` removes that dnsmasq and points the guest at
+the network's resolver from Lima's cloud-init data, which is fixed. The
+egress firewall allows DNS only to that address. The worker runs the script
+before it forwards the engine socket, so a mismatch stops the worker with a
+`guest-dns:` error in `~/Library/Logs/Buildpool/worker.log` and never serves jobs. The Linux
+provisioner runs it before the bootstrap writes the firewall.
+`services.py install` copies the current worker scripts to an installed
+Studio. The worker uses them at its next start.
+
 ## Recovery on a clean Studio
 
 1. Drain the original controller, verify zero active jobs and leases, take

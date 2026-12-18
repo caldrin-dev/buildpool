@@ -246,10 +246,23 @@ def agent(task, arguments, interval=None, environ=None):
     subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
 
 
+def refresh_worker_scripts(source, base=BASE):
+    # The worker LaunchAgent reads these at its next start, so an update
+    # takes effect at the next restart or reboot without stopping the worker.
+    if not (base / "run-worker.sh").exists():
+        return
+    for name, mode in [("run-worker.sh", 0o700), ("guest-dns.sh", 0o600)]:
+        staged = base / (name + ".new")
+        shutil.copyfile(source / name, staged)
+        staged.chmod(mode)
+        staged.replace(base / name)
+
+
 def install():
     ui = Path(__file__).resolve().parents[2] / "control-ui"
     for path in [ROOT, AGENTS, LOG]:
         path.mkdir(mode=0o700, exist_ok=True, parents=True)
+    refresh_worker_scripts(Path(__file__).resolve().parent)
     shutil.copy2(__file__, ROOT / "services.py")
     shutil.copy2(ui / "serve.py", ROOT)
     shutil.copytree(ui / "static", ROOT / "static", dirs_exist_ok=True)
