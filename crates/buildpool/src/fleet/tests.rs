@@ -88,6 +88,7 @@ fn assigns_backlog_to_standby_when_running_slots_are_reserved() {
             (&standby, InstanceState::Stopped),
         ],
         fleets: Vec::new(),
+        held: BTreeSet::new(),
     };
     let demand = |view: &AwsView<'_>| {
         let available = view
@@ -158,6 +159,7 @@ max_instances = 1"#,
                 )
             })
             .collect(),
+        held: BTreeSet::new(),
     };
     let mut request = Request {
         platform: "linux/amd64".into(),

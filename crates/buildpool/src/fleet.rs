@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
-use std::{future::Future, time::Duration};
+use std::{collections::BTreeSet, future::Future, time::Duration};
 
 mod interruptions;
 
@@ -131,6 +131,11 @@ pub(crate) async fn contains_member(
 struct AwsView<'a> {
     instances: Vec<(&'a AwsInstance, InstanceState)>,
     fleets: Vec<(&'a AwsFleet, Group)>,
+    /// Indexes into `fleets` of the Spot fleets whose interruption queue could
+    /// not be read. They still count as the Spot choice when demand is assigned,
+    /// as in admission, so Spot demand does not leak to On-Demand capacity
+    /// before its fallback delay. They get no placement or capacity changes.
+    held: BTreeSet<usize>,
 }
 
 async fn inspect<'a>(config: &'a AwsConfig, aws: &Aws) -> Result<AwsView<'a>> {
@@ -148,6 +153,7 @@ async fn inspect<'a>(config: &'a AwsConfig, aws: &Aws) -> Result<AwsView<'a>> {
     Ok(AwsView {
         instances: instances.into_iter().collect::<Result<_, _>>()?,
         fleets: fleets.into_iter().collect::<Result<_, _>>()?,
+        held: BTreeSet::new(),
     })
 }
 
@@ -359,18 +365,18 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
             },
         );
     };
-    let inventory = cached()?;
-    if now_ms().saturating_sub(inventory.refreshed_ms) < 2_000 {
-        return Ok(inventory);
+    let previous = cached()?;
+    if now_ms().saturating_sub(previous.refreshed_ms) < 2_000 {
+        return Ok(previous);
     }
 
     let mut view = inspect(config, aws).await?;
     let problems = interruptions::apply(config, aws, slots, &mut view).await;
-    for problem in &problems {
-        eprintln!("buildpool: controller reconciliation failed for {problem}");
-    }
-    for (fleet, group) in &view.fleets {
-        slots.observe_fleet_members(&fleet.group, &group.members)?;
+    log_changed_problems(&previous.problems, &problems);
+    for (i, (fleet, group)) in view.fleets.iter().enumerate() {
+        if !view.held.contains(&i) {
+            slots.observe_fleet_members(&fleet.group, &group.members)?;
+        }
     }
     let requests = slots.pending()?;
     let capacities = view
@@ -458,6 +464,9 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
         }
     }
     for (i, (fleet, group)) in view.fleets.iter().enumerate() {
+        if view.held.contains(&i) {
+            continue;
+        }
         let replacement = slots.fleet_replacement(&fleet.group, group)?;
         let demand = &fleet_demand[i];
         let desired = capacities[i]
@@ -533,6 +542,17 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
     };
     slots.save_state("aws-inventory.json", &inventory)?;
     Ok(inventory)
+}
+
+/// Log a problem when it appears or changes, and once when all have cleared,
+/// so a queue that stays unreadable does not log on every pass.
+fn log_changed_problems(previous: &[String], current: &[String]) {
+    for problem in current.iter().filter(|problem| !previous.contains(problem)) {
+        eprintln!("buildpool: controller reconciliation failed for {problem}");
+    }
+    if current.is_empty() && !previous.is_empty() {
+        eprintln!("buildpool: every interruption queue is readable again");
+    }
 }
 
 // The caller holds RECONCILE_GATE. Recheck AWS while the spare is also fenced.

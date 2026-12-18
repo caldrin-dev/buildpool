@@ -38,7 +38,7 @@ pub use config::{
     Worker,
 };
 #[cfg(feature = "engine")]
-pub use engine::Pool;
+pub use engine::{Pool, Reconciliation};
 pub use history::{Attempt, Outcome, Percentiles, Stats, Timing};
 pub use job::{ContainerSource, Job, JobResult, Network, Networks, Output, RunOptions};
 

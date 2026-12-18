@@ -45,8 +45,9 @@ engine = "tcp://127.0.0.1:23491"
 
 # To manage AWS capacity, remove the static EC2 entry above and configure
 # one or both of the following. Replace the sample instance and group names.
-# `tailscale_dns_suffix` and `interruption_queue` here are the defaults of every
-# instance and fleet below. Without a suffix, engines are reached through SSM.
+# `tailscale_dns_suffix` here is the default of every instance and fleet below,
+# and `interruption_queue` the default of every Spot fleet. Without a suffix,
+# engines are reached through SSM.
 # [aws]
 # region = "us-east-2"
 # profile = "buildpool"

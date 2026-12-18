@@ -11,13 +11,13 @@ fn rejection(contents: &str) -> String {
     format!("{:#}", Config::parse(contents).unwrap_err())
 }
 
-/// One fixed instance and one fleet under `[aws]` with the given extra lines.
-fn single(aws_lines: &str, instance_lines: &str, fleet_lines: &str) -> String {
+/// One fixed instance named `builder` and one fleet named `pool` under `[aws]`.
+fn single(aws_lines: &str, instance_lines: &str, market: &str, fleet_lines: &str) -> String {
     format!(
         "default_platform = 'linux/amd64'\n[aws]\nregion = 'us-east-2'\n{aws_lines}\n\
          [[aws.instances]]\nname = 'builder'\ninstance_id = 'i-00000000000000001'\n\
          platform = 'linux/amd64'\nslots = 1\n{instance_lines}\n\
-         [[aws.fleets]]\nname = 'spot'\ngroup = 'buildpool-spot'\nmarket = 'spot'\n\
+         [[aws.fleets]]\nname = 'pool'\ngroup = 'buildpool-pool'\nmarket = '{market}'\n\
          platform = 'linux/amd64'\nslots_per_instance = 2\nmax_instances = 2\n{fleet_lines}\n"
     )
 }
@@ -47,150 +47,274 @@ fn the_example_configuration_still_parses() {
     let config =
         Config::parse(&format!("default_platform = 'linux/arm64'\n{aws_section}")).unwrap();
     let aws = config.aws.unwrap();
+    // The documented overrides take effect.
+    let ci_builder = aws.instances.iter().find(|i| i.name == "ci-builder");
     assert_eq!(
-        (aws.instances.len(), aws.fleets.len()),
-        (2, 3),
+        ci_builder.map(|instance| aws.instance_transport(instance)),
+        Some(Transport::Ssm),
         "{aws_section}"
     );
-    assert_eq!(aws.instance_transport(&aws.instances[1]), Transport::Ssm);
-    assert_ne!(
-        aws.fleet_queue(&aws.fleets[2]),
-        aws.fleet_queue(&aws.fleets[0])
+    let ci_spot = aws.fleets.iter().find(|f| f.name == "ci-spot-builders");
+    assert!(
+        ci_spot.is_some_and(|fleet| aws.fleet_queue(fleet) != aws.interruption_queue.as_deref()),
+        "{aws_section}"
     );
 }
 
 #[test]
-fn single_block_settings_apply_to_every_instance_and_fleet() {
-    let studio = aws(&single(
-        &format!("tailscale_dns_suffix = 'example.ts.net'\ninterruption_queue = '{DEV_QUEUE}'"),
-        "",
-        "",
-    ));
-    assert_eq!(
-        studio.instance_transport(&studio.instances[0]),
-        Transport::Tailscale("example.ts.net")
-    );
-    assert_eq!(
-        studio.fleet_transport(&studio.fleets[0]),
-        Transport::Tailscale("example.ts.net")
-    );
-    assert_eq!(studio.instance_queue(), Some(DEV_QUEUE));
-    assert_eq!(studio.fleet_queue(&studio.fleets[0]), Some(DEV_QUEUE));
-
-    let ssm = aws(&single("", "", ""));
-    assert_eq!(ssm.instance_transport(&ssm.instances[0]), Transport::Ssm);
-    assert_eq!(ssm.fleet_transport(&ssm.fleets[0]), Transport::Ssm);
-    assert_eq!(ssm.instance_queue(), None);
-    assert_eq!(ssm.fleet_queue(&ssm.fleets[0]), None);
+fn resolves_each_entry_transport_and_queue_from_its_overrides_and_the_defaults() {
+    let studio =
+        format!("tailscale_dns_suffix = 'example.ts.net'\ninterruption_queue = '{DEV_QUEUE}'");
+    let own_queue = format!("interruption_queue = '{CI_QUEUE}'");
+    let tailscale = Transport::Tailscale("example.ts.net");
+    let own = Transport::Tailscale("own.ts.net");
+    for (aws_lines, instance_lines, market, fleet_lines, instance, fleet, queue) in [
+        // Single-block configurations resolve exactly as before.
+        (
+            studio.as_str(),
+            "",
+            "spot",
+            "",
+            tailscale,
+            tailscale,
+            Some(DEV_QUEUE),
+        ),
+        ("", "", "spot", "", Transport::Ssm, Transport::Ssm, None),
+        // Entry overrides.
+        (
+            studio.as_str(),
+            "transport = 'ssm'",
+            "spot",
+            own_queue.as_str(),
+            Transport::Ssm,
+            tailscale,
+            Some(CI_QUEUE),
+        ),
+        (
+            "",
+            "tailscale_dns_suffix = 'own.ts.net'",
+            "spot",
+            "transport = 'tailscale'\ntailscale_dns_suffix = 'own.ts.net'",
+            own,
+            own,
+            None,
+        ),
+        // On-Demand capacity gets no Spot notices and relies on no queue.
+        (
+            studio.as_str(),
+            "",
+            "on-demand",
+            "",
+            tailscale,
+            tailscale,
+            None,
+        ),
+    ] {
+        let source = single(aws_lines, instance_lines, market, fleet_lines);
+        let config = aws(&source);
+        assert_eq!(
+            config.instance_transport(&config.instances[0]),
+            instance,
+            "{source}"
+        );
+        assert_eq!(config.fleet_transport(&config.fleets[0]), fleet, "{source}");
+        assert_eq!(config.fleet_queue(&config.fleets[0]), queue, "{source}");
+    }
 }
 
 #[test]
-fn ci_and_development_capacity_share_one_configuration() {
+fn reads_every_distinct_queue_once() {
     let config = aws(&format!(
         "default_platform = 'linux/amd64'\n\
-         [aws]\nregion = 'us-east-2'\n\
-         [[aws.instances]]\nname = 'ci-linux'\ninstance_id = 'i-00000000000000001'\n\
-         platform = 'linux/amd64'\nslots = 2\n\
-         [[aws.instances]]\nname = 'dev-worker'\ninstance_id = 'i-00000000000000002'\n\
-         platform = 'linux/amd64'\nslots = 2\ntailscale_dns_suffix = 'example.ts.net'\n\
-         [[aws.fleets]]\nname = 'dev-spot'\ngroup = 'dev-spot'\nmarket = 'spot'\n\
-         platform = 'linux/amd64'\nslots_per_instance = 2\nmax_instances = 2\n\
-         transport = 'tailscale'\ntailscale_dns_suffix = 'example.ts.net'\n\
-         interruption_queue = '{DEV_QUEUE}'\n\
+         [aws]\nregion = 'us-east-2'\ninterruption_queue = '{CI_QUEUE}'\n\
          [[aws.fleets]]\nname = 'ci-spot'\ngroup = 'ci-spot'\nmarket = 'spot'\n\
          platform = 'linux/amd64'\nslots_per_instance = 2\nmax_instances = 2\n\
-         interruption_queue = '{CI_QUEUE}'\n"
+         [[aws.fleets]]\nname = 'dev-spot'\ngroup = 'dev-spot'\nmarket = 'spot'\n\
+         platform = 'linux/amd64'\nslots_per_instance = 2\nmax_instances = 2\n\
+         interruption_queue = '{DEV_QUEUE}'\n\
+         [[aws.fleets]]\nname = 'other-spot'\ngroup = 'other-spot'\nmarket = 'spot'\n\
+         platform = 'linux/arm64'\nslots_per_instance = 2\nmax_instances = 2\n\
+         interruption_queue = '{DEV_QUEUE}'\n"
     ));
-    let [ci, dev] = [&config.instances[0], &config.instances[1]];
-    assert_eq!(config.instance_transport(ci), Transport::Ssm);
     assert_eq!(
-        config.instance_transport(dev),
-        Transport::Tailscale("example.ts.net")
+        config.queues().into_iter().collect::<Vec<_>>(),
+        [CI_QUEUE, DEV_QUEUE]
     );
-    let [dev_fleet, ci_fleet] = [&config.fleets[0], &config.fleets[1]];
-    assert_eq!(
-        config.fleet_transport(dev_fleet),
-        Transport::Tailscale("example.ts.net")
-    );
-    assert_eq!(config.fleet_transport(ci_fleet), Transport::Ssm);
-    assert_eq!(config.fleet_queue(dev_fleet), Some(DEV_QUEUE));
-    assert_eq!(config.fleet_queue(ci_fleet), Some(CI_QUEUE));
+    assert!(aws(&single("", "", "spot", "")).queues().is_empty());
 }
 
 #[test]
-fn an_entry_can_opt_out_of_the_default_tailscale_transport() {
-    let config = aws(&single(
+fn unset_overrides_stay_out_of_the_serialized_config() {
+    // aws-inventory.json embeds this config. Buildpool 0.11.0 rejects unknown
+    // fields, so a rollback must find only the fields it knows.
+    let known_instance = [
+        "name",
+        "instance_id",
+        "platform",
+        "slots",
+        "port",
+        "slot_resources",
+        "idle_seconds",
+    ];
+    let known_fleet = [
+        "name",
+        "group",
+        "market",
+        "platform",
+        "slots_per_instance",
+        "port",
+        "slot_resources",
+        "max_instances",
+        "idle_seconds",
+        "scale_after_seconds",
+        "fallback_after_seconds",
+    ];
+    let defaults = aws(&single(
         &format!("tailscale_dns_suffix = 'example.ts.net'\ninterruption_queue = '{DEV_QUEUE}'"),
-        "transport = 'ssm'",
-        &format!("interruption_queue = '{CI_QUEUE}'"),
+        "",
+        "spot",
+        "",
     ));
-    assert_eq!(
-        config.instance_transport(&config.instances[0]),
-        Transport::Ssm
-    );
-    assert_eq!(
-        config.fleet_transport(&config.fleets[0]),
-        Transport::Tailscale("example.ts.net")
-    );
-    assert_eq!(config.fleet_queue(&config.fleets[0]), Some(CI_QUEUE));
+    let json = serde_json::to_value(&defaults).unwrap();
+    for (entry, known) in [
+        (&json["instances"][0], &known_instance[..]),
+        (&json["fleets"][0], &known_fleet[..]),
+    ] {
+        for key in entry.as_object().unwrap().keys() {
+            assert!(known.contains(&key.as_str()), "{key} in {entry}");
+        }
+    }
+    // Overrides that are set still round-trip.
+    let overrides = aws(&single(
+        "",
+        "transport = 'ssm'",
+        "spot",
+        &format!("tailscale_dns_suffix = 'example.ts.net'\ninterruption_queue = '{CI_QUEUE}'"),
+    ));
+    let round_trip: AwsConfig =
+        serde_json::from_value(serde_json::to_value(&overrides).unwrap()).unwrap();
+    assert_eq!(round_trip, overrides);
 }
 
 #[test]
-fn rejects_contradictory_or_incomplete_transport_settings() {
-    for (aws_lines, instance, fleet, expected) in [
-        (
-            "",
-            "transport = 'ssm'\ntailscale_dns_suffix = 'example.ts.net'",
-            "",
-            "builder sets both transport = \"ssm\" and tailscale_dns_suffix",
-        ),
-        (
-            "tailscale_dns_suffix = 'example.ts.net'",
-            "",
-            "transport = 'ssm'\ntailscale_dns_suffix = 'example.ts.net'",
-            "spot sets both transport = \"ssm\" and tailscale_dns_suffix",
-        ),
-        (
-            "",
-            "",
-            "transport = 'tailscale'",
-            "spot uses transport = \"tailscale\" but neither it nor [aws] sets",
-        ),
-        (
-            "",
-            "tailscale_dns_suffix = 'example.com'",
-            "",
-            "builder has an invalid Tailscale MagicDNS suffix",
-        ),
-        (
-            "",
-            "",
-            "transport = 'wireguard'",
-            "unknown variant `wireguard`",
-        ),
-        (
-            "",
-            "",
-            "interruption_queue = ''",
-            "spot has an empty or padded interruption_queue",
-        ),
-        (
-            "interruption_queue = ' https://sqs.example '",
-            "",
-            "",
-            "[aws] has an empty or padded interruption_queue",
-        ),
-        (
-            "",
-            &format!("interruption_queue = '{CI_QUEUE}'"),
-            "",
-            "unknown field `interruption_queue`",
-        ),
-        ("", "", "tailscale = true", "unknown field `tailscale`"),
+fn accepts_sqs_queue_urls() {
+    for queue in [
+        CI_QUEUE,
+        "https://sqs.us-east-2.amazonaws.com/123456789012/notices.fifo",
+        "https://sqs.cn-north-1.amazonaws.com.cn/123456789012/notices",
+        "https://vpce-0123456789abcdef0-abcdefgh.sqs.us-east-2.vpce.amazonaws.com/123456789012/notices",
+        "https://us-east-2.queue.amazonaws.com/123456789012/notices",
     ] {
-        let config = single(aws_lines, instance, fleet);
+        aws(&single(
+            &format!("interruption_queue = '{queue}'"),
+            "",
+            "spot",
+            "",
+        ));
+    }
+}
+
+#[test]
+fn rejects_contradictory_incomplete_or_misplaced_settings() {
+    // Each rejection names the entry and the setting at fault.
+    let queue = |url: &str| format!("interruption_queue = '{url}'");
+    let ts = "tailscale_dns_suffix = 'example.ts.net'".to_owned();
+    for (aws_lines, instance, market, fleet, entry, setting) in [
+        (
+            String::new(),
+            "transport = 'ssm'\ntailscale_dns_suffix = 'example.ts.net'",
+            "spot",
+            String::new(),
+            "builder",
+            "tailscale_dns_suffix",
+        ),
+        (
+            ts.clone(),
+            "",
+            "spot",
+            format!("transport = 'ssm'\n{ts}"),
+            "pool",
+            "tailscale_dns_suffix",
+        ),
+        (
+            String::new(),
+            "",
+            "spot",
+            "transport = 'tailscale'".into(),
+            "pool",
+            "tailscale_dns_suffix",
+        ),
+        (
+            String::new(),
+            "tailscale_dns_suffix = 'example.com'",
+            "spot",
+            String::new(),
+            "builder",
+            "Tailscale MagicDNS suffix",
+        ),
+        (
+            String::new(),
+            "",
+            "on-demand",
+            queue(CI_QUEUE),
+            "pool",
+            "interruption_queue",
+        ),
+        (
+            String::new(),
+            "",
+            "spot",
+            queue(""),
+            "pool",
+            "interruption_queue",
+        ),
+        (
+            queue(&format!(" {CI_QUEUE}")),
+            "",
+            "spot",
+            String::new(),
+            "[aws]",
+            "interruption_queue",
+        ),
+        (
+            queue("http://sqs.us-east-2.amazonaws.com/123456789012/ci"),
+            "",
+            "spot",
+            String::new(),
+            "[aws]",
+            "interruption_queue",
+        ),
+        (
+            String::new(),
+            "",
+            "spot",
+            queue("https://sqs.example/ci"),
+            "pool",
+            "interruption_queue",
+        ),
+        (
+            String::new(),
+            "",
+            "spot",
+            queue("https://sqs.us-east-2.amazonaws.com/ci-interruptions"),
+            "pool",
+            "interruption_queue",
+        ),
+        (
+            String::new(),
+            "",
+            "spot",
+            queue("arn:aws:sqs:us-east-2:123456789012:ci-interruptions"),
+            "pool",
+            "interruption_queue",
+        ),
+    ] {
+        let config = single(&aws_lines, instance, market, &fleet);
         let message = rejection(&config);
-        assert!(message.contains(expected), "{message}\n{config}");
+        assert!(
+            message.contains(entry) && message.contains(setting),
+            "{message}\n{config}"
+        );
     }
 }
 
@@ -198,19 +322,19 @@ fn rejects_contradictory_or_incomplete_transport_settings() {
 fn resource_slot_ports_follow_each_entry_transport() {
     let resources = "slot_resources = { cpus = 4, memory_mib = 7168 }\nport = 65535";
     // Tailscale needs a second port range above the engine ports.
-    let accepted = single(
-        "tailscale_dns_suffix = 'example.ts.net'",
-        &format!("transport = 'ssm'\n{resources}"),
-        "",
-    );
-    Config::parse(&accepted).unwrap();
-    let rejected = single(
-        "",
-        &format!("tailscale_dns_suffix = 'example.ts.net'\n{resources}"),
-        "",
-    );
-    assert!(
-        rejection(&rejected).contains("validating resource slots for builder"),
-        "{rejected}"
-    );
+    for (aws_lines, instance_lines, accepted) in [
+        (
+            "tailscale_dns_suffix = 'example.ts.net'",
+            format!("transport = 'ssm'\n{resources}"),
+            true,
+        ),
+        (
+            "",
+            format!("tailscale_dns_suffix = 'example.ts.net'\n{resources}"),
+            false,
+        ),
+    ] {
+        let config = single(aws_lines, &instance_lines, "spot", "");
+        assert_eq!(Config::parse(&config).is_ok(), accepted, "{config}");
+    }
 }

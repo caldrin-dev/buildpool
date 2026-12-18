@@ -512,9 +512,15 @@ async fn run(cli: Cli) -> Result<u8> {
                 "the reconciliation interval must be positive"
             );
             if once {
+                let reconciliation = pool.reconcile().await?;
                 println!(
                     "{} managed workers ready to probe",
-                    pool.reconcile().await?.len()
+                    reconciliation.workers.len()
+                );
+                ensure!(
+                    reconciliation.problems.is_empty(),
+                    "AWS reconciliation held back capacity: {}",
+                    reconciliation.problems.join("; ")
                 );
                 return Ok(0);
             }

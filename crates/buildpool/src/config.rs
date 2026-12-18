@@ -133,8 +133,12 @@ pub struct AwsInstance {
     pub port: NonZeroU16,
     pub slot_resources: Option<SlotResources>,
     pub idle_seconds: Option<u64>,
+    // Unset overrides stay out of the serialized form: aws-inventory.json
+    // embeds this config, and 0.11.0 rejects unknown fields after a rollback.
     /// Overrides the `[aws]` transport for this instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<TransportKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale_dns_suffix: Option<String>,
 }
 
@@ -154,10 +158,14 @@ pub struct AwsFleet {
     #[serde(default = "scale_after")]
     pub scale_after_seconds: u64,
     pub fallback_after_seconds: Option<u64>,
+    // Unset overrides stay out of the serialized form, as on `AwsInstance`.
     /// Overrides the `[aws]` transport for this fleet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<TransportKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale_dns_suffix: Option<String>,
-    /// Overrides the `[aws]` interruption queue for this fleet.
+    /// Overrides the `[aws]` interruption queue of this Spot fleet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interruption_queue: Option<String>,
 }
 
@@ -186,18 +194,31 @@ impl AwsConfig {
         self.transport(fleet.transport, fleet.tailscale_dns_suffix.as_deref())
     }
 
-    /// Fixed instances are On-Demand, so they only use the `[aws]` queue.
-    #[cfg(any(feature = "engine", test))]
-    pub(crate) fn instance_queue(&self) -> Option<&str> {
-        self.interruption_queue.as_deref()
-    }
-
+    /// The queue that carries the Spot notices of `fleet`. On-Demand fleets
+    /// and fixed instances get no Spot notices, so they rely on no queue.
     #[cfg(any(feature = "engine", test))]
     pub(crate) fn fleet_queue<'a>(&'a self, fleet: &'a AwsFleet) -> Option<&'a str> {
+        if fleet.market != Market::Spot {
+            return None;
+        }
         fleet
             .interruption_queue
             .as_deref()
             .or(self.interruption_queue.as_deref())
+    }
+
+    /// Every distinct interruption queue to read.
+    #[cfg(any(feature = "engine", test))]
+    pub(crate) fn queues(&self) -> std::collections::BTreeSet<&str> {
+        self.interruption_queue
+            .as_deref()
+            .into_iter()
+            .chain(
+                self.fleets
+                    .iter()
+                    .filter_map(|fleet| self.fleet_queue(fleet)),
+            )
+            .collect()
     }
 
     fn transport<'a>(
@@ -252,11 +273,40 @@ fn valid_tailscale_suffix(domain: &str) -> bool {
 fn validate_queue(owner: &str, queue: Option<&str>) -> Result<()> {
     if let Some(queue) = queue {
         ensure!(
-            !queue.is_empty() && queue.trim() == queue,
-            "{owner} has an empty or padded interruption_queue"
+            valid_queue_url(queue),
+            "{owner} has an invalid interruption_queue: expected an SQS queue URL such as \
+             https://sqs.us-east-2.amazonaws.com/123456789012/buildpool-interruptions"
         );
     }
     Ok(())
+}
+
+/// `https://<SQS endpoint>/<account id>/<queue name>`, as SQS prints it.
+fn valid_queue_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let (Some(host), Some(account), Some(name), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let base = name.strip_suffix(".fifo").unwrap_or(name);
+    (host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn"))
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        })
+        && account.len() == 12
+        && account.bytes().all(|byte| byte.is_ascii_digit())
+        && (1..=80).contains(&name.len())
+        && !base.is_empty()
+        && base
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 /// The CPU affinity and memory budget of each engine on a managed worker.
@@ -493,6 +543,11 @@ impl Config {
                     fleet.transport,
                     fleet.tailscale_dns_suffix.as_deref(),
                 )?;
+                ensure!(
+                    fleet.market == Market::Spot || fleet.interruption_queue.is_none(),
+                    "{} sets interruption_queue, which applies only to Spot fleets",
+                    fleet.name
+                );
                 validate_queue(&fleet.name, fleet.interruption_queue.as_deref())?;
                 if fleet.slot_resources.is_some() {
                     validate_slot_ports(
