@@ -1,7 +1,7 @@
 use crate::aws::{Aws, InstanceState, Tunnel};
 use crate::dagger::{self, Session, SourceSettings};
 use crate::egress::Egress;
-use crate::fleet::{self, Candidate, Target};
+use crate::fleet::{self, Inventory, Target};
 use crate::queue::{Request, Ticket, milliseconds, now_ms};
 use crate::slots::{Slot, Slots};
 use crate::source_files::SourceFiles;
@@ -184,17 +184,17 @@ impl Pool {
         Ok(self
             .cloud_candidates()
             .await?
+            .candidates
             .into_iter()
             .map(|candidate| candidate.worker)
             .collect())
     }
 
-    async fn cloud_candidates(&self) -> Result<Vec<Candidate>> {
+    async fn cloud_candidates(&self) -> Result<Inventory> {
         let Some(config) = &self.config.aws else {
-            return Ok(Vec::new());
+            return Ok(Inventory::default());
         };
-        let inventory = fleet::refresh(config, self.aws(config).await, &self.slots).await?;
-        Ok(inventory.candidates)
+        fleet::refresh(config, self.aws(config).await, &self.slots).await
     }
 
     pub fn history(&self, since: Duration) -> Result<Vec<Attempt>> {

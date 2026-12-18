@@ -110,7 +110,9 @@ pub struct AwsConfig {
     pub profile: Option<String>,
     pub region: String,
     /// MagicDNS domain of workers enrolled as `buildpool-<instance-id>`.
+    /// The default transport of every instance and fleet that sets none.
     pub tailscale_dns_suffix: Option<String>,
+    /// The default interruption queue of every instance and fleet.
     pub interruption_queue: Option<String>,
     /// Override the queue deadline of Spot-eligible submissions in seconds.
     pub spot_queue_seconds: Option<NonZeroU16>,
@@ -131,6 +133,9 @@ pub struct AwsInstance {
     pub port: NonZeroU16,
     pub slot_resources: Option<SlotResources>,
     pub idle_seconds: Option<u64>,
+    /// Overrides the `[aws]` transport for this instance.
+    pub transport: Option<TransportKind>,
+    pub tailscale_dns_suffix: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -149,6 +154,109 @@ pub struct AwsFleet {
     #[serde(default = "scale_after")]
     pub scale_after_seconds: u64,
     pub fallback_after_seconds: Option<u64>,
+    /// Overrides the `[aws]` transport for this fleet.
+    pub transport: Option<TransportKind>,
+    pub tailscale_dns_suffix: Option<String>,
+    /// Overrides the `[aws]` interruption queue for this fleet.
+    pub interruption_queue: Option<String>,
+}
+
+/// How the controller reaches the engines of a managed worker.
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum TransportKind {
+    Ssm,
+    Tailscale,
+}
+
+/// The transport of one instance or fleet once `[aws]` defaults apply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Transport<'a> {
+    Ssm,
+    /// The MagicDNS domain of workers enrolled as `buildpool-<instance-id>`.
+    Tailscale(&'a str),
+}
+
+impl AwsConfig {
+    pub(crate) fn instance_transport<'a>(&'a self, instance: &'a AwsInstance) -> Transport<'a> {
+        self.transport(instance.transport, instance.tailscale_dns_suffix.as_deref())
+    }
+
+    pub(crate) fn fleet_transport<'a>(&'a self, fleet: &'a AwsFleet) -> Transport<'a> {
+        self.transport(fleet.transport, fleet.tailscale_dns_suffix.as_deref())
+    }
+
+    /// Fixed instances are On-Demand, so they only use the `[aws]` queue.
+    #[cfg(any(feature = "engine", test))]
+    pub(crate) fn instance_queue(&self) -> Option<&str> {
+        self.interruption_queue.as_deref()
+    }
+
+    #[cfg(any(feature = "engine", test))]
+    pub(crate) fn fleet_queue<'a>(&'a self, fleet: &'a AwsFleet) -> Option<&'a str> {
+        fleet
+            .interruption_queue
+            .as_deref()
+            .or(self.interruption_queue.as_deref())
+    }
+
+    fn transport<'a>(
+        &'a self,
+        kind: Option<TransportKind>,
+        suffix: Option<&'a str>,
+    ) -> Transport<'a> {
+        match (kind, suffix.or(self.tailscale_dns_suffix.as_deref())) {
+            (Some(TransportKind::Ssm), _) | (_, None) => Transport::Ssm,
+            (_, Some(suffix)) => Transport::Tailscale(suffix),
+        }
+    }
+
+    /// Reject an entry's transport settings that contradict each other.
+    fn validate_transport(
+        &self,
+        name: &str,
+        kind: Option<TransportKind>,
+        suffix: Option<&str>,
+    ) -> Result<()> {
+        if let Some(suffix) = suffix {
+            ensure!(
+                kind != Some(TransportKind::Ssm),
+                "{name} sets both transport = \"ssm\" and tailscale_dns_suffix; remove one"
+            );
+            ensure!(
+                valid_tailscale_suffix(suffix),
+                "{name} has an invalid Tailscale MagicDNS suffix"
+            );
+        }
+        ensure!(
+            kind != Some(TransportKind::Tailscale)
+                || suffix.is_some()
+                || self.tailscale_dns_suffix.is_some(),
+            "{name} uses transport = \"tailscale\" but neither it nor [aws] sets tailscale_dns_suffix"
+        );
+        Ok(())
+    }
+}
+
+fn valid_tailscale_suffix(domain: &str) -> bool {
+    domain.ends_with(".ts.net")
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+fn validate_queue(owner: &str, queue: Option<&str>) -> Result<()> {
+    if let Some(queue) = queue {
+        ensure!(
+            !queue.is_empty() && queue.trim() == queue,
+            "{owner} has an empty or padded interruption_queue"
+        );
+    }
+    Ok(())
 }
 
 /// The CPU affinity and memory budget of each engine on a managed worker.
@@ -325,17 +433,11 @@ impl Config {
             ensure!(!aws.region.is_empty(), "AWS region is required");
             if let Some(domain) = &aws.tailscale_dns_suffix {
                 ensure!(
-                    domain.ends_with(".ts.net")
-                        && domain.split('.').all(|label| {
-                            !label.is_empty()
-                                && label.len() <= 63
-                                && label
-                                    .bytes()
-                                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                        }),
+                    valid_tailscale_suffix(domain),
                     "invalid Tailscale MagicDNS suffix"
                 );
             }
+            validate_queue("[aws]", aws.interruption_queue.as_deref())?;
             let mut instances = HashSet::new();
             for instance in &aws.instances {
                 ensure!(
@@ -352,11 +454,16 @@ impl Config {
                     instance.platform.starts_with("linux/"),
                     "an AWS worker must use a Linux platform"
                 );
+                aws.validate_transport(
+                    &instance.name,
+                    instance.transport,
+                    instance.tailscale_dns_suffix.as_deref(),
+                )?;
                 if instance.slot_resources.is_some() {
                     validate_slot_ports(
                         instance.port,
                         instance.slots,
-                        aws.tailscale_dns_suffix.is_some(),
+                        matches!(aws.instance_transport(instance), Transport::Tailscale(_)),
                     )
                     .with_context(|| format!("validating resource slots for {}", instance.name))?;
                 }
@@ -381,11 +488,17 @@ impl Config {
                     fleet.market == Market::OnDemand || fleet.fallback_after_seconds.is_none(),
                     "fallback_after_seconds applies only to On-Demand fleets"
                 );
+                aws.validate_transport(
+                    &fleet.name,
+                    fleet.transport,
+                    fleet.tailscale_dns_suffix.as_deref(),
+                )?;
+                validate_queue(&fleet.name, fleet.interruption_queue.as_deref())?;
                 if fleet.slot_resources.is_some() {
                     validate_slot_ports(
                         fleet.port,
                         fleet.slots_per_instance,
-                        aws.tailscale_dns_suffix.is_some(),
+                        matches!(aws.fleet_transport(fleet), Transport::Tailscale(_)),
                     )
                     .with_context(|| format!("validating resource slots for {}", fleet.name))?;
                 }
@@ -394,6 +507,9 @@ impl Config {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod transport_tests;
 
 #[cfg(test)]
 mod tests {

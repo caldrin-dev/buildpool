@@ -1,0 +1,247 @@
+use super::*;
+
+#[test]
+fn routes_resource_leases_to_separate_engine_ports() {
+    let mut target: Target = serde_json::from_value(serde_json::json!({
+        "id": "i-00000000000000001", "market": "on-demand", "port": 1234
+    }))
+    .unwrap();
+    assert_eq!(target.engine_port(2).unwrap(), 1234);
+    target.slot_resources = Some(SlotResources {
+        cpus: 4.try_into().unwrap(),
+        memory_mib: 7168.try_into().unwrap(),
+    });
+    assert_eq!(target.engine_port(1).unwrap(), 1234);
+    assert_eq!(target.engine_port(2).unwrap(), 1235);
+    assert!(target.engine_port(0).is_err());
+    target.port = u16::MAX;
+    assert!(target.engine_port(2).is_err());
+}
+
+#[test]
+fn reaches_each_target_through_the_transport_of_its_entry() {
+    let config = crate::Config::parse(
+        "default_platform = 'linux/amd64'\n[aws]\nregion = 'us-east-2'\n\
+         tailscale_dns_suffix = 'example.ts.net'\n\
+         [[aws.instances]]\nname = 'ci-linux'\ninstance_id = 'i-00000000000000001'\n\
+         platform = 'linux/amd64'\nslots = 2\ntransport = 'ssm'\n\
+         [[aws.fleets]]\nname = 'dev-spot'\ngroup = 'dev-spot'\nmarket = 'spot'\n\
+         platform = 'linux/amd64'\nslots_per_instance = 2\nmax_instances = 2\n",
+    )
+    .unwrap()
+    .aws
+    .unwrap();
+    let target = |id: &str, group: Option<&str>| Target {
+        id: id.into(),
+        market: Market::OnDemand,
+        port: 1234,
+        slot_resources: None,
+        capacity_requested_ms: None,
+        fallback_after_seconds: None,
+        fleet: group.map(|group| FleetMembership {
+            group: group.into(),
+            launch_template: None,
+        }),
+    };
+    assert_eq!(
+        transport(&config, &target("i-00000000000000001", None)).unwrap(),
+        Transport::Ssm
+    );
+    assert_eq!(
+        transport(&config, &target("i-00000000000000002", Some("dev-spot"))).unwrap(),
+        Transport::Tailscale("example.ts.net")
+    );
+    let removed = transport(&config, &target("i-00000000000000003", Some("gone")));
+    assert!(format!("{:#}", removed.unwrap_err()).contains("no longer in the AWS configuration"));
+}
+
+#[test]
+fn assigns_backlog_to_standby_when_running_slots_are_reserved() {
+    let directory = tempfile::tempdir().unwrap();
+    let slots = Slots::Files(directory.path().into());
+    let pilot = AwsInstance {
+        name: "pilot".into(),
+        instance_id: "i-00000000000000001".into(),
+        platform: "linux/amd64".into(),
+        slots: 2.try_into().unwrap(),
+        port: 1234.try_into().unwrap(),
+        slot_resources: None,
+        idle_seconds: None,
+        transport: None,
+        tailscale_dns_suffix: None,
+    };
+    let standby = AwsInstance {
+        name: "standby".into(),
+        instance_id: "i-00000000000000002".into(),
+        slots: 6.try_into().unwrap(),
+        ..pilot.clone()
+    };
+    let request = Request {
+        platform: pilot.platform.clone(),
+        provider: Some(Provider::Aws),
+        spot: false,
+        submitted_ms: now_ms(),
+    };
+    let mut view = AwsView {
+        instances: vec![
+            (&pilot, InstanceState::Running),
+            (&standby, InstanceState::Stopped),
+        ],
+        fleets: Vec::new(),
+    };
+    let demand = |view: &AwsView<'_>| {
+        let available = view
+            .instances
+            .iter()
+            .map(|(instance, state)| instance_available(instance, *state, &slots).unwrap())
+            .collect::<Vec<_>>();
+        assign(std::slice::from_ref(&request), view, &available, &[])
+            .0
+            .into_iter()
+            .map(|demand| demand.count)
+            .collect::<Vec<_>>()
+    };
+
+    let pilot_worker = instance_worker(&pilot);
+    let _first = slots.try_acquire(&pilot_worker).unwrap().unwrap();
+    assert_eq!(demand(&view), [1, 0]);
+    let _second = slots.try_acquire(&pilot_worker).unwrap().unwrap();
+    assert_eq!(demand(&view), [0, 1]);
+
+    view.instances[0].1 = InstanceState::Stopped;
+    view.instances[1].1 = InstanceState::Starting;
+    assert_eq!(demand(&view), [0, 1]);
+    view.instances[1].1 = InstanceState::Running;
+    assert_eq!(demand(&view), [0, 1]);
+}
+
+#[test]
+fn spot_demand_requests_fallback_at_the_threshold_even_with_in_service_hosts() {
+    let config = crate::Config::parse(
+        r#"default_platform = "linux/amd64"
+[aws]
+region = "us-east-2"
+[[aws.fleets]]
+name = "fallback"
+group = "test-on-demand"
+market = "on-demand"
+platform = "linux/amd64"
+slots_per_instance = 1
+max_instances = 1
+fallback_after_seconds = 60
+[[aws.fleets]]
+name = "spot"
+group = "test-spot"
+market = "spot"
+platform = "linux/amd64"
+slots_per_instance = 1
+max_instances = 1"#,
+    )
+    .unwrap()
+    .aws
+    .unwrap();
+    let view = AwsView {
+        instances: vec![],
+        fleets: config
+            .fleets
+            .iter()
+            .map(|fleet| {
+                (
+                    fleet,
+                    Group {
+                        desired: 1,
+                        min: 0,
+                        max: 1,
+                        members: vec![],
+                        counts_instances: true,
+                    },
+                )
+            })
+            .collect(),
+    };
+    let mut request = Request {
+        platform: "linux/amd64".into(),
+        provider: Some(Provider::Aws),
+        spot: true,
+        submitted_ms: now_ms(),
+    };
+    let ready = Capacity {
+        desired: 1,
+        ready: 1,
+        busy_slots: 0,
+        draining_slots: 0,
+        slots: 1,
+        floor: 0,
+        ceiling: 1,
+    };
+    let booting = Capacity { ready: 0, ..ready };
+    let demand = |request: &Request, spot: Capacity| {
+        assign(std::slice::from_ref(request), &view, &[], &[ready, spot])
+            .1
+            .into_iter()
+            .map(|demand| demand.count)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(demand(&request, ready), [0, 1]);
+    assert_eq!(demand(&request, booting), [0, 1]);
+    request.submitted_ms = now_ms().saturating_sub(61_000);
+    assert_eq!(demand(&request, ready), [1, 0]);
+    assert_eq!(demand(&request, booting), [1, 0]);
+    request.spot = false;
+    assert_eq!(demand(&request, ready), [1, 0]);
+}
+
+#[test]
+fn idle_retirement_and_aws_drain_preserve_active_leases() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = r#"default_platform = "linux/amd64"
+[[workers]]
+name = "test-engine"
+provider = "aws"
+platform = "linux/amd64"
+slots = 2
+engine = "tcp://127.0.0.1:1234""#;
+    let worker = crate::Config::parse(config).unwrap().workers.remove(0);
+    let slots = Slots::Sqlite(
+        crate::controller::Database::open(&directory.path().join("test.sqlite"), config).unwrap(),
+    );
+    let lease = slots.try_acquire(&worker).unwrap().unwrap();
+    let eligible = |_: &Request| true;
+    assert!(!retire_idle(&slots, &worker, Some(0), &[], eligible).unwrap());
+
+    slots.mark_draining(&worker.name).unwrap();
+    assert_eq!(slots.occupied(&worker).unwrap(), 1);
+    assert!(slots.try_acquire(&worker).unwrap().is_none());
+    drop(lease);
+    assert_eq!(slots.occupied(&worker).unwrap(), 0);
+    assert!(!retire_idle(&slots, &worker, Some(0), &[], eligible).unwrap());
+    assert_eq!(slots.worker_flags(&worker.name).unwrap(), (true, false));
+
+    slots.clear_draining(&worker.name).unwrap();
+    assert!(retire_idle(&slots, &worker, Some(0), &[], eligible).unwrap());
+    assert_eq!(slots.worker_flags(&worker.name).unwrap(), (true, true));
+    assert!(slots.try_acquire(&worker).unwrap().is_none());
+}
+
+#[test]
+fn starts_one_worker_from_zero_and_accounts_for_pending_slots() {
+    let empty = Capacity {
+        desired: 0,
+        ready: 0,
+        busy_slots: 0,
+        draining_slots: 0,
+        slots: 8,
+        floor: 0,
+        ceiling: 4,
+    };
+    assert_eq!(empty.scale_target(16, 0, 20), 1);
+    let starting = Capacity {
+        desired: 1,
+        ..empty
+    };
+    assert_eq!(starting.scale_target(8, 25, 20), 1);
+    assert_eq!(starting.scale_target(9, 10, 20), 1);
+    assert_eq!(starting.scale_target(9, 25, 20), 2);
+    assert_eq!(starting.scale_target(1000, 25, 20), 4);
+}

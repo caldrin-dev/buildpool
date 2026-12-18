@@ -1,5 +1,6 @@
 use super::{Connected, Pool};
 use crate::aws::Tunnel;
+use crate::config::Transport;
 use crate::dagger::Session;
 use crate::egress::JobEgress;
 use crate::fleet::{self, Candidate, Target};
@@ -78,9 +79,10 @@ impl Pool {
                 )
                 .await
                 {
-                    Ok(Ok(ready)) => {
-                        cloud = ready;
-                        cloud_problem = None;
+                    Ok(Ok(inventory)) => {
+                        cloud = inventory.candidates;
+                        cloud_problem =
+                            (!inventory.problems.is_empty()).then(|| inventory.problems.join("; "));
                     }
                     Ok(Err(error)) => cloud_problem = Some(format!("{error:#}")),
                     Err(_) => cloud_problem = Some("AWS inventory refresh timed out".into()),
@@ -280,13 +282,16 @@ impl Pool {
                         .as_ref()
                         .context("AWS worker without AWS configuration")?;
                     let port = target.engine_port(slot.number)?;
-                    if let Some(suffix) = &aws.tailscale_dns_suffix {
-                        slot.worker.engine =
-                            Some(format!("tcp://buildpool-{}.{suffix}:{port}", target.id));
-                    } else {
-                        let session = Tunnel::open(aws, &target.id, port.try_into()?).await?;
-                        slot.worker.engine = Some(session.endpoint.clone());
-                        tunnel = Some(session);
+                    match fleet::transport(aws, target)? {
+                        Transport::Tailscale(suffix) => {
+                            slot.worker.engine =
+                                Some(format!("tcp://buildpool-{}.{suffix}:{port}", target.id));
+                        }
+                        Transport::Ssm => {
+                            let session = Tunnel::open(aws, &target.id, port.try_into()?).await?;
+                            slot.worker.engine = Some(session.endpoint.clone());
+                            tunnel = Some(session);
+                        }
                     }
                 }
                 let authorization = self.egress.as_ref().map_or_else(

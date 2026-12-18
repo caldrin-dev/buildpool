@@ -34,7 +34,8 @@ mod storage;
 pub mod upgrade;
 
 pub use config::{
-    AwsConfig, AwsFleet, AwsInstance, Config, Market, Provider, SlotResources, Worker,
+    AwsConfig, AwsFleet, AwsInstance, Config, Market, Provider, SlotResources, TransportKind,
+    Worker,
 };
 #[cfg(feature = "engine")]
 pub use engine::Pool;
