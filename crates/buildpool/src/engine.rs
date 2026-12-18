@@ -1,7 +1,7 @@
 use crate::aws::{Aws, InstanceState, Tunnel};
 use crate::dagger::{self, Session, SourceSettings};
 use crate::egress::Egress;
-use crate::fleet::{self, Candidate, Target};
+use crate::fleet::{self, Inventory, Target};
 use crate::queue::{Request, Ticket, milliseconds, now_ms};
 use crate::slots::{Slot, Slots};
 use crate::source_files::SourceFiles;
@@ -34,6 +34,15 @@ pub struct Pool {
     storage: Option<Storage>,
     dagger: PathBuf,
     aws: OnceCell<Aws>,
+}
+
+/// One controller observation of managed AWS capacity.
+pub struct Reconciliation {
+    /// Managed workers ready to probe.
+    pub workers: Vec<Worker>,
+    /// Why some configured capacity was held back, such as an unreadable
+    /// interruption queue. The rest of the inventory was still reconciled.
+    pub problems: Vec<String>,
 }
 
 struct Connected {
@@ -180,21 +189,23 @@ impl Pool {
 
     /// Take one controller observation and apply any needed capacity changes.
     /// Run periodically for idle release even when no jobs are being submitted.
-    pub async fn reconcile(&self) -> Result<Vec<Worker>> {
-        Ok(self
-            .cloud_candidates()
-            .await?
-            .into_iter()
-            .map(|candidate| candidate.worker)
-            .collect())
+    pub async fn reconcile(&self) -> Result<Reconciliation> {
+        let inventory = self.cloud_candidates().await?;
+        Ok(Reconciliation {
+            workers: inventory
+                .candidates
+                .into_iter()
+                .map(|candidate| candidate.worker)
+                .collect(),
+            problems: inventory.problems,
+        })
     }
 
-    async fn cloud_candidates(&self) -> Result<Vec<Candidate>> {
+    async fn cloud_candidates(&self) -> Result<Inventory> {
         let Some(config) = &self.config.aws else {
-            return Ok(Vec::new());
+            return Ok(Inventory::default());
         };
-        let inventory = fleet::refresh(config, self.aws(config).await, &self.slots).await?;
-        Ok(inventory.candidates)
+        fleet::refresh(config, self.aws(config).await, &self.slots).await
     }
 
     pub fn history(&self, since: Duration) -> Result<Vec<Attempt>> {

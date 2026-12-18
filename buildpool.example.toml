@@ -45,6 +45,9 @@ engine = "tcp://127.0.0.1:23491"
 
 # To manage AWS capacity, remove the static EC2 entry above and configure
 # one or both of the following. Replace the sample instance and group names.
+# `tailscale_dns_suffix` here is the default of every instance and fleet below,
+# and `interruption_queue` the default of every Spot fleet. Without a suffix,
+# engines are reached through SSM.
 # [aws]
 # region = "us-east-2"
 # profile = "buildpool"
@@ -60,6 +63,15 @@ engine = "tcp://127.0.0.1:23491"
 # slot_resources = { cpus = 4, memory_mib = 7168 }
 # port = 1234
 # idle_seconds = 900
+#
+# An instance or fleet can override the transport: `transport = "ssm"`, or
+# `tailscale_dns_suffix` (or `transport = "tailscale"` to use the default suffix).
+# [[aws.instances]]
+# name = "ci-builder"
+# instance_id = "i-00000000000000002"
+# platform = "linux/amd64"
+# slots = 2
+# transport = "ssm"
 #
 # [[aws.fleets]]
 # name = "spot-builders"
@@ -82,3 +94,14 @@ engine = "tcp://127.0.0.1:23491"
 # idle_seconds = 300
 # After this many seconds, an opted-in job may use this fleet if no Spot slot is ready.
 # fallback_after_seconds = 60
+#
+# A fleet can read its Spot notices from its own queue.
+# [[aws.fleets]]
+# name = "ci-spot-builders"
+# group = "buildpool-ci-spot"
+# market = "spot"
+# platform = "linux/amd64"
+# slots_per_instance = 2
+# max_instances = 2
+# transport = "ssm"
+# interruption_queue = "https://sqs.us-east-2.amazonaws.com/123456789012/buildpool-ci-interruptions"
