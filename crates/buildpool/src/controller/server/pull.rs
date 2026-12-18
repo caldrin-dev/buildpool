@@ -35,6 +35,29 @@ struct Identity {
     slots: NonZeroU16,
     worker_sha256: String,
     submit_sha256: String,
+    /// Deny by default: only an `aws` identity may lease AWS slots.
+    #[serde(default)]
+    placement: Placement,
+    #[serde(default)]
+    spot: bool,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum Placement {
+    #[default]
+    Local,
+    Aws,
+}
+
+impl Identity {
+    fn market(&self) -> Option<crate::Market> {
+        (self.placement == Placement::Aws).then_some(if self.spot {
+            crate::Market::Spot
+        } else {
+            crate::Market::OnDemand
+        })
+    }
 }
 
 pub(super) struct Bound {
@@ -79,6 +102,10 @@ impl PullListener {
             ensure!(
                 matches!(worker.platform.as_str(), "linux/arm64" | "linux/amd64"),
                 "unsupported pull platform"
+            );
+            ensure!(
+                !worker.spot || worker.placement == Placement::Aws,
+                "only an AWS pull worker can use Spot capacity"
             );
             for hash in [&worker.worker_sha256, &worker.submit_sha256] {
                 ensure!(
@@ -206,7 +233,7 @@ async fn submit(
     Json(ticket): Json<LocalTicket>,
 ) -> ApiResult<Json<i64>> {
     id.ticket(&ticket)?;
-    match app.database.submit_local(&id.name, &ticket) {
+    match app.database.submit_local(&id.name, &ticket, id.market()) {
         Ok(job) => Ok(Json(job)),
         Err(error) if error.is::<crate::controller::database::LocalConflict>() => Err(ApiError(
             StatusCode::CONFLICT,
@@ -252,7 +279,14 @@ async fn poll(
     Json(poll): Json<Poll>,
 ) -> ApiResult<Json<Option<Lease>>> {
     id.slot(&poll.session, poll.slot)?;
-    check(identifier(&poll.nonce) && id.platform == poll.platform)?;
+    check(
+        identifier(&poll.nonce)
+            && id.platform == poll.platform
+            && poll.remote == (id.placement == Placement::Aws),
+    )?;
+    if let Some(market) = id.market() {
+        return remote::claim(&app, &id.name, market, &poll).await.map(Json);
+    }
     let limit = app.max_in_flight.lock().map_err(|_| unavailable())?;
     if app.shutdown.is_cancelled() {
         return Ok(Json(None));
@@ -289,5 +323,6 @@ async fn complete(
     )?))
 }
 
+mod remote;
 #[cfg(test)]
 mod tests;

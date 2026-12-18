@@ -33,6 +33,25 @@ pub struct Worker {
     pub engine: Option<String>,
 }
 
+impl Worker {
+    /// A pull agent's `tailscale://<suffix>` worker drives AWS engines that a
+    /// controller leases under that MagicDNS suffix. A controller never selects it.
+    pub(crate) fn leased_suffix(&self) -> Option<&str> {
+        self.engine.as_deref()?.strip_prefix("tailscale://")
+    }
+}
+
+fn tailnet_suffix(domain: &str) -> bool {
+    domain.ends_with(".ts.net")
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -296,6 +315,13 @@ impl Config {
                     worker.name
                 );
             }
+            if let Some(suffix) = worker.leased_suffix() {
+                ensure!(
+                    worker.provider == Provider::Aws && tailnet_suffix(suffix),
+                    "{} must be an AWS worker with a Tailscale MagicDNS suffix",
+                    worker.name
+                );
+            }
             if let Some(engine) = &worker.engine {
                 ensure!(
                     !engine.is_empty(),
@@ -324,17 +350,7 @@ impl Config {
         if let Some(aws) = &self.aws {
             ensure!(!aws.region.is_empty(), "AWS region is required");
             if let Some(domain) = &aws.tailscale_dns_suffix {
-                ensure!(
-                    domain.ends_with(".ts.net")
-                        && domain.split('.').all(|label| {
-                            !label.is_empty()
-                                && label.len() <= 63
-                                && label
-                                    .bytes()
-                                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                        }),
-                    "invalid Tailscale MagicDNS suffix"
-                );
+                ensure!(tailnet_suffix(domain), "invalid Tailscale MagicDNS suffix");
             }
             let mut instances = HashSet::new();
             for instance in &aws.instances {

@@ -35,6 +35,14 @@ impl Drop for LocalLocks {
 }
 
 impl Slot {
+    pub(crate) fn remote(worker: Worker, number: u16) -> Self {
+        Self {
+            worker,
+            number,
+            _lease: Lease::Remote,
+        }
+    }
+
     pub(crate) fn hold_until_receipt(&self) -> Result<Arc<LocalLocks>> {
         let Lease::Files { locks, .. } = &self._lease else {
             anyhow::bail!("local slot state required")
@@ -44,6 +52,8 @@ impl Slot {
 }
 
 enum Lease {
+    /// An AWS slot the controller leased to a pull agent. The controller releases it.
+    Remote,
     Files {
         locks: Arc<LocalLocks>,
         activity: PathBuf,
@@ -58,6 +68,7 @@ enum Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         let result = match self {
+            Self::Remote => Ok(()),
             Self::Files { activity, .. } => touch(activity),
             Self::Sqlite {
                 database,
@@ -126,10 +137,14 @@ impl Slots {
         }
     }
 
+    /// The worker is interrupted or lost. Pull leases on it fail their next renewal.
     pub(crate) fn mark_draining(&self, name: &str) -> Result<()> {
         match self {
             Self::Files(dir) => touch(&dir.join(format!("{name}.draining"))),
-            Self::Sqlite(database) => database.set_draining(name, false),
+            Self::Sqlite(database) => {
+                database.set_draining(name, false)?;
+                database.fence_remote_pull(name)
+            }
         }
     }
 

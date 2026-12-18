@@ -9,6 +9,8 @@ fn policy() -> PullListener {
             name: "studio".into(),
             platform: "linux/arm64".into(),
             slots: NonZeroU16::MIN,
+            placement: Placement::Local,
+            spot: false,
             worker_sha256: digest(&"a".repeat(64)),
             submit_sha256: digest(&"b".repeat(64)),
         }],
@@ -41,6 +43,44 @@ async fn pull_listener_refuses_exposure_and_shared_credentials() {
 }
 
 #[tokio::test]
+async fn only_an_aws_identity_leases_aws_slots_and_only_to_remote_agents() {
+    let mut spot = policy();
+    spot.workers[0].spot = true;
+    assert!(spot.bind("admin", None, None).await.is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let app = test_state(dir.path());
+    let mut config = policy();
+    config.workers[0].placement = Placement::Aws;
+    let bound = config.bind(&app.token, None, None).await.unwrap();
+    let address = bound.socket.local_addr().unwrap();
+    tokio::spawn(serve(app.clone(), Some(bound)));
+    let worker = PullClient::new(&format!("http://{address}"), &"a".repeat(64)).unwrap();
+    let submitter = PullClient::new(&format!("http://{address}"), &"b".repeat(64)).unwrap();
+    let ticket = LocalTicket {
+        handle: "1".repeat(64),
+        digest: "2".repeat(64),
+        platform: "linux/arm64".into(),
+        wait_ms: 60_000,
+    };
+    submitter.submit(&ticket).await.unwrap();
+    let demand = app.database.pending().unwrap();
+    assert_eq!(demand.len(), 1);
+    assert!(!demand[0].spot && demand[0].provider == Some(crate::Provider::Aws));
+    let mut request = Poll {
+        session: "3".repeat(64),
+        nonce: "4".repeat(64),
+        slot: 1,
+        platform: ticket.platform.clone(),
+        remote: false,
+    };
+    assert!(worker.poll(&request).await.is_err());
+    request.remote = true;
+    // No AWS capacity is configured, so the ticket stays queued.
+    assert_eq!(worker.poll(&request).await.unwrap(), None);
+    app.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn pull_listener_scopes_claims_and_receipts_to_authenticated_worker() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = test_state(dir.path());
@@ -49,6 +89,8 @@ async fn pull_listener_scopes_claims_and_receipts_to_authenticated_worker() {
         name: "other".into(),
         platform: "linux/arm64".into(),
         slots: NonZeroU16::MIN,
+        placement: Placement::Local,
+        spot: false,
         worker_sha256: digest(&"c".repeat(64)),
         submit_sha256: digest(&"d".repeat(64)),
     });
@@ -78,6 +120,7 @@ async fn pull_listener_scopes_claims_and_receipts_to_authenticated_worker() {
         nonce: "4".repeat(64),
         slot: 1,
         platform: ticket.platform.clone(),
+        remote: false,
     };
     assert!(worker.submit(&ticket).await.is_err());
     assert!(local.poll(&request).await.is_err());

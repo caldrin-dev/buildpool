@@ -315,15 +315,18 @@ fn assign(
     (instances, fleets)
 }
 
+/// The last inventory a refresh saved for this exact configuration.
+pub(crate) fn cached(config: &AwsConfig, slots: &Slots) -> Result<Inventory> {
+    Ok(slots
+        .state::<Inventory>("aws-inventory.json")?
+        .filter(|inventory| {
+            inventory.config.as_ref() == Some(config) && inventory.has_fleet_membership
+        })
+        .unwrap_or_default())
+}
+
 pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Result<Inventory> {
-    let cached = || -> Result<Inventory> {
-        Ok(slots
-            .state::<Inventory>("aws-inventory.json")?
-            .filter(|inventory| {
-                inventory.config.as_ref() == Some(config) && inventory.has_fleet_membership
-            })
-            .unwrap_or_default())
-    };
+    let cached = || cached(config, slots);
     let inventory = cached()?;
     if now_ms().saturating_sub(inventory.refreshed_ms) < 2_000 {
         return Ok(inventory);

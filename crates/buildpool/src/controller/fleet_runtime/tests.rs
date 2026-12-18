@@ -72,7 +72,7 @@ fn enrolling_a_fleet_cannot_downgrade_the_pull_job_schema() {
         platform: "linux/arm64".into(),
         wait_ms: 1_000,
     };
-    db.submit_local("pull:studio", &ticket).unwrap();
+    db.submit_local("pull:studio", &ticket, None).unwrap();
     enroll(&db, &[]);
     let version: u32 = db
         .read(|conn| Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?))
