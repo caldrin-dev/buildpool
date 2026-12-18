@@ -113,7 +113,8 @@ credential_process = "/Users/<account>/Library/Application Support/Buildpool/aws
 region = us-east-2
 ```
 
-The AWS SDK reads the profile when the controller starts. After changing it,
+`services.py install` copies the helper with the worker scripts. The AWS SDK
+reads the profile when the controller starts. After changing it,
 pause admissions, restart the controller and check its log for
 `reconciliation failed`.
 
