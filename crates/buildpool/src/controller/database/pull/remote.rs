@@ -312,6 +312,7 @@ impl Database {
                     slot: poll.slot,
                     ticket,
                     remote: Some(remote),
+                    egress: None,
                 }),
                 true,
             ))

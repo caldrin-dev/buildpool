@@ -17,7 +17,7 @@ pub struct Job {
 
 /// The network each phase of a job may use. Both phases are required, so a
 /// client that does not say what its job needs is refused instead of guessed.
-#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Networks {
     /// Applies to the command's execution.
@@ -26,7 +26,7 @@ pub struct Networks {
     pub build: Network,
 }
 
-#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Network {
     // A struct variant, so `deny_unknown_fields` applies to it too.

@@ -22,12 +22,99 @@ const MAX_PRIVATE_KEY_BYTES: u64 = 16_384;
 const PROXY_USER: &str = "buildpool";
 pub(crate) const RUN_PROXY_ENV: &str = "BUILDPOOL_RUN_EGRESS";
 
+mod lease;
+pub(crate) use lease::{accept, request};
+
 pub(crate) struct Egress {
     proxy: Url,
-    attest: Url,
     key: SigningKey,
     key_path: PathBuf,
+    attestation: Attestation,
+}
+
+/// What a worker's egress proxy must answer at `/attest`: the fingerprint of
+/// the key its job credentials are signed with.
+#[derive(Clone, Debug)]
+pub(crate) struct Attestation {
+    url: Url,
     fingerprint: String,
+}
+
+impl Attestation {
+    fn new(proxy: &Url, key: &ed25519_dalek::VerifyingKey) -> Result<Self> {
+        Ok(Self {
+            url: proxy.join("/attest")?,
+            fingerprint: egress_token::fingerprint(key)
+                .context("fingerprinting the egress public key")?,
+        })
+    }
+
+    pub(crate) fn url(&self) -> &str {
+        self.url.as_str()
+    }
+
+    pub(crate) fn verify(&self, reply: &str) -> Result<()> {
+        ensure!(
+            reply.trim() == self.fingerprint,
+            "worker egress proxy public key does not match the controller"
+        );
+        Ok(())
+    }
+}
+
+/// The workers' proxy: an HTTP host and optional port, nothing else.
+fn proxy_url(value: &str) -> Result<Url> {
+    let proxy = Url::parse(value).context("invalid egress proxy URL")?;
+    ensure!(
+        proxy.scheme() == "http"
+            && proxy.host().is_some()
+            && proxy.username().is_empty()
+            && proxy.password().is_none()
+            && proxy.path() == "/"
+            && proxy.query().is_none()
+            && proxy.fragment().is_none(),
+        "egress proxy must be an HTTP host and optional port without credentials or a path"
+    );
+    Ok(proxy)
+}
+
+/// Sorted, deduplicated hosts: the form tokens carry and cache keys hash.
+fn canonical(hosts: &[String]) -> Vec<String> {
+    let mut hosts = hosts.to_vec();
+    hosts.sort_unstable();
+    hosts.dedup();
+    hosts
+}
+
+/// Proxy access for one phase with an already signed token.
+fn access(proxy: &Url, hosts: &[String], token: String) -> Result<ProxyAccess> {
+    let policy = serde_json::to_vec(&(proxy.as_str(), hosts))?;
+    let cache_key = format!(
+        "buildpool-egress-{}",
+        crate::digest_hex(&Sha256::digest(policy))
+    );
+    let basic = STANDARD.encode(format!("{PROXY_USER}:{token}"));
+    let mut url = proxy.clone();
+    url.set_username(PROXY_USER)
+        .map_err(|_| anyhow::anyhow!("egress proxy URL cannot carry credentials"))?;
+    url.set_password(Some(&token))
+        .map_err(|_| anyhow::anyhow!("egress proxy URL cannot carry credentials"))?;
+    Ok(ProxyAccess {
+        url,
+        token,
+        basic,
+        cache_key,
+    })
+}
+
+/// The latest expiry a credential for a job with `timeout` may carry.
+fn expires_at(timeout: Duration) -> Result<u64> {
+    Ok(egress_token::unix_now()
+        .context("the system clock reads before the Unix epoch")?
+        .checked_add(timeout)
+        .and_then(|expiry| expiry.checked_add(TOKEN_GRACE))
+        .context("egress credential expiry is out of range")?
+        .as_secs())
 }
 
 #[derive(Debug, Default)]
@@ -76,17 +163,7 @@ impl JobEgress {
 
 impl Egress {
     pub(crate) fn load(settings: EgressSettings) -> Result<Self> {
-        let proxy = Url::parse(&settings.proxy).context("invalid egress proxy URL")?;
-        ensure!(
-            proxy.scheme() == "http"
-                && proxy.host().is_some()
-                && proxy.username().is_empty()
-                && proxy.password().is_none()
-                && proxy.path() == "/"
-                && proxy.query().is_none()
-                && proxy.fragment().is_none(),
-            "egress proxy must be an HTTP host and optional port without credentials or a path"
-        );
+        let proxy = proxy_url(&settings.proxy)?;
         ensure!(
             settings.signing_key.is_absolute(),
             "egress signing key path must be absolute"
@@ -112,19 +189,16 @@ impl Egress {
         );
         let key =
             egress_token::signing_key_from_pem(&pem).context("invalid Ed25519 signing key")?;
-        let fingerprint = egress_token::fingerprint(&key.verifying_key())
-            .context("fingerprinting the egress public key")?;
+        let attestation = Attestation::new(&proxy, &key.verifying_key())?;
         let key_path = settings
             .signing_key
             .canonicalize()
             .context("resolving the egress signing key")?;
-        let attest = proxy.join("/attest")?;
         Ok(Self {
             proxy,
-            attest,
             key,
             key_path,
-            fingerprint,
+            attestation,
         })
     }
 
@@ -136,16 +210,8 @@ impl Egress {
         Ok(())
     }
 
-    pub(crate) fn attest_url(&self) -> &str {
-        self.attest.as_str()
-    }
-
-    pub(crate) fn verify_fingerprint(&self, reply: &str) -> Result<()> {
-        ensure!(
-            reply.trim() == self.fingerprint,
-            "worker egress proxy public key does not match the controller"
-        );
-        Ok(())
+    pub(crate) fn attestation(&self) -> &Attestation {
+        &self.attestation
     }
 
     pub(crate) fn issue(
@@ -155,7 +221,7 @@ impl Egress {
         attempt: u16,
         timeout: Duration,
     ) -> Result<JobEgress> {
-        let expires_at = Self::expires_at(timeout)?;
+        let expires_at = expires_at(timeout)?;
         let issue = |network| self.issue_for(network, job, attempt, expires_at);
         Ok(JobEgress {
             run: issue(&networks.run)?,
@@ -170,17 +236,8 @@ impl Egress {
         attempt: u16,
         timeout: Duration,
     ) -> Result<ProxyAccess> {
-        self.issue_for(network, job, attempt, Self::expires_at(timeout)?)?
+        self.issue_for(network, job, attempt, expires_at(timeout)?)?
             .context("storage transfer requires an egress host")
-    }
-
-    fn expires_at(timeout: Duration) -> Result<u64> {
-        Ok(egress_token::unix_now()
-            .context("the system clock reads before the Unix epoch")?
-            .checked_add(timeout)
-            .and_then(|expiry| expiry.checked_add(TOKEN_GRACE))
-            .context("egress credential expiry is out of range")?
-            .as_secs())
     }
 
     fn issue_for(
@@ -193,33 +250,20 @@ impl Egress {
         let Network::Allow { hosts } = network else {
             return Ok(None);
         };
-        let mut hosts = hosts.clone();
-        hosts.sort_unstable();
-        hosts.dedup();
-        let policy = serde_json::to_vec(&(self.proxy.as_str(), &hosts))?;
-        let cache_key = format!(
-            "buildpool-egress-{}",
-            crate::digest_hex(&Sha256::digest(policy))
-        );
+        let hosts = canonical(hosts);
+        let token = self.sign(&hosts, job, attempt, expires_at);
+        access(&self.proxy, &hosts, token).map(Some)
+    }
+
+    /// The one place a token is signed. `hosts` are canonical.
+    fn sign(&self, hosts: &[String], job: &str, attempt: u16, expires_at: u64) -> String {
         let claims = Claims {
             job: job.to_owned(),
             attempt: u32::from(attempt),
-            hosts,
+            hosts: hosts.to_vec(),
             expires_at,
         };
-        let token = egress_token::sign(&claims, &self.key);
-        let basic = STANDARD.encode(format!("{PROXY_USER}:{token}"));
-        let mut url = self.proxy.clone();
-        url.set_username(PROXY_USER)
-            .map_err(|_| anyhow::anyhow!("egress proxy URL cannot carry credentials"))?;
-        url.set_password(Some(&token))
-            .map_err(|_| anyhow::anyhow!("egress proxy URL cannot carry credentials"))?;
-        Ok(Some(ProxyAccess {
-            url,
-            token,
-            basic,
-            cache_key,
-        }))
+        egress_token::sign(&claims, &self.key)
     }
 }
 
@@ -297,8 +341,9 @@ pub(crate) mod tests {
             first.redact(format!("{} {} {}", run.url(), build.token, build.basic)),
             "[redacted] [redacted] [redacted]"
         );
-        signer.verify_fingerprint(&signer.fingerprint).unwrap();
-        assert!(signer.verify_fingerprint("different-key").is_err());
+        let attestation = signer.attestation();
+        attestation.verify(&attestation.fingerprint).unwrap();
+        assert!(attestation.verify("different-key").is_err());
     }
 
     #[test]

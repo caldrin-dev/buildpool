@@ -104,9 +104,6 @@ fn admit(pool: &Pool, submission: Submission) -> Result<(Submission, String, u64
         options.timeout <= Duration::from_secs(86_400),
         "local timeout exceeds one day"
     );
-    if worker.leases_aws() {
-        remote::egress_free(&submission.job.network)?;
-    }
     let budget = options.wait_for_slot + options.timeout + Duration::from_secs(60);
     pool.prepare(&mut submission.job, options)?;
     Ok((submission, platform, wait_ms, budget))
@@ -123,7 +120,10 @@ pub async fn submit(
 ) -> Result<Option<JobResult>> {
     let (submission, platform, wait_ms, budget) = admit(pool, submission)?;
     let root = spool::root(state)?;
-    let stage = spawn_blocking(move || spool::Pending::stage(&root, submission, platform, wait_ms));
+    let leased = local(pool)?.leases_aws();
+    let stage = spawn_blocking(move || {
+        spool::Pending::stage(&root, submission, platform, wait_ms, leased)
+    });
     tokio::pin!(shutdown);
     let pending = tokio::select! {
         biased;
@@ -266,7 +266,7 @@ async fn assigned(
                 worktree: manifest.worktree,
             },
             Some(remote) => {
-                remote::egress_free(&job.network)?;
+                let egress = remote::grant(&lease, &job.network, options.timeout)?;
                 let (leased, target) =
                     remote::placement(worker.leased_engine()?, &worker.platform, remote)?;
                 held = Some(slot);
@@ -274,6 +274,7 @@ async fn assigned(
                     slot: leased,
                     worktree: manifest.worktree,
                     target,
+                    egress,
                 }
             }
         };

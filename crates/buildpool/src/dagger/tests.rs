@@ -100,7 +100,7 @@ slots=1"#,
             None,
         )
         .unwrap();
-    let signer = Egress::load(crate::egress::tests::fixture(dir.path())).unwrap();
+    let signer = crate::egress::Egress::load(crate::egress::tests::fixture(dir.path())).unwrap();
     let authorization = signer
         .issue(
             &Networks {

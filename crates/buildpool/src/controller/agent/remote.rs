@@ -1,19 +1,36 @@
 //! Validate an AWS slot a controller leased to this agent. The agent sends its
 //! source to that engine, so it trusts only its own tailnet's worker names.
 use crate::{
-    Provider, Worker, config::instance_id, controller::pull::Remote, fleet::Target, slots::Slot,
+    Provider, Worker,
+    config::instance_id,
+    controller::pull::{EgressGrant, Lease, Remote},
+    fleet::Target,
+    slots::Slot,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::num::NonZeroU16;
 
-/// AWS egress proxies trust only the controller's signing key, so an agent
-/// cannot authorize egress on a leased slot. Such jobs stay local.
-pub(super) fn egress_free(network: &crate::Networks) -> Result<()> {
+/// The controller's egress authorization of a remote lease. The ticket must
+/// ask for exactly what the spooled job needs; the tokens themselves are
+/// checked against the job when its session opens.
+pub(super) fn grant(
+    lease: &Lease,
+    network: &crate::Networks,
+    timeout: std::time::Duration,
+) -> Result<Option<EgressGrant>> {
     ensure!(
-        network.run == crate::Network::None {} && network.build == crate::Network::None {},
-        "jobs that allow egress hosts cannot run on leased AWS slots; use a local pull agent"
+        lease.ticket.egress == crate::egress::request(network, timeout)?,
+        "the leased ticket's egress does not match the spooled job"
     );
-    Ok(())
+    match (&lease.ticket.egress, &lease.egress) {
+        (None, None) => Ok(None),
+        (Some(_), Some(grant)) => Ok(Some(grant.clone())),
+        (Some(_), None) => bail!(
+            "the controller sent no egress authorization for this job's allowed hosts; \
+             leased AWS slots need a controller that issues it"
+        ),
+        (None, Some(_)) => bail!("the controller sent egress authorization this job did not ask for"),
+    }
 }
 
 /// The AWS slot of a lease, if any. A remote agent accepts only remote leases
@@ -102,16 +119,50 @@ mod tests {
     }
 
     #[test]
-    fn refuses_egress_allowlists_on_leased_slots() {
-        let mut network = crate::Networks {
+    fn a_remote_lease_carries_authorization_exactly_when_its_job_allows_hosts() {
+        use crate::controller::pull::LocalTicket;
+        let timeout = std::time::Duration::from_secs(60);
+        let none = crate::Networks {
             run: crate::Network::None {},
             build: crate::Network::None {},
         };
-        assert!(egress_free(&network).is_ok());
-        network.run = crate::Network::Allow {
-            hosts: vec!["example.org".into()],
+        let allow = crate::Networks {
+            run: crate::Network::Allow {
+                hosts: vec!["example.org".into()],
+            },
+            build: crate::Network::None {},
         };
-        assert!(egress_free(&network).is_err());
+        let grant_value = EgressGrant {
+            proxy: "http://10.87.0.1:3128/".into(),
+            key: String::new(),
+            run: Some("token".into()),
+            build: None,
+        };
+        let lease = |egress: Option<&crate::Networks>, grant_sent: bool| Lease {
+            job_id: 1,
+            token: String::new(),
+            session: String::new(),
+            slot: 1,
+            ticket: LocalTicket {
+                handle: String::new(),
+                digest: String::new(),
+                platform: "linux/amd64".into(),
+                wait_ms: 1,
+                egress: egress.and_then(|n| crate::egress::request(n, timeout).unwrap()),
+            },
+            remote: None,
+            egress: grant_sent.then(|| grant_value.clone()),
+        };
+        assert!(grant(&lease(None, false), &none, timeout).unwrap().is_none());
+        assert!(grant(&lease(Some(&allow), true), &allow, timeout).unwrap().is_some());
+        // An older controller sends no grant: refuse cleanly.
+        let refused = grant(&lease(Some(&allow), false), &allow, timeout).unwrap_err();
+        assert!(refused.to_string().contains("no egress authorization"));
+        // A grant nobody asked for, or a ticket that differs from the spooled job.
+        assert!(grant(&lease(None, true), &none, timeout).is_err());
+        assert!(grant(&lease(Some(&allow), true), &none, timeout).is_err());
+        assert!(grant(&lease(None, false), &allow, timeout).is_err());
+        assert!(grant(&lease(Some(&allow), true), &allow, timeout * 2).is_err());
     }
 
     #[test]

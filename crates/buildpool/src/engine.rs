@@ -68,6 +68,9 @@ pub(crate) enum Placement<'a> {
         slot: Slot,
         worktree: PathBuf,
         target: Target,
+        /// The controller's egress authorization, checked against the job
+        /// before the session opens.
+        egress: Option<crate::controller::pull::EgressGrant>,
     },
 }
 
@@ -146,6 +149,11 @@ impl Pool {
 
     pub fn workers(&self) -> &[Worker] {
         &self.config.workers
+    }
+
+    /// The controller's egress signer, when one is configured.
+    pub(crate) fn egress(&self) -> Option<&Egress> {
+        self.egress.as_ref()
     }
 
     pub(crate) fn fleet_group_name(&self, fleet: &str) -> Option<&str> {
@@ -273,8 +281,11 @@ impl Pool {
                 || job.network.build == Network::None {},
             "a job with an image has no build step, so its build network must be none"
         );
+        // A pull agent leasing AWS slots receives each job's credentials from
+        // its controller instead of holding the key.
         ensure!(
             self.egress.is_some()
+                || self.workers().iter().any(Worker::leases_aws)
                 || (job.network.run == Network::None {} && job.network.build == Network::None {}),
             "Buildpool requires an egress signing key for jobs that allow hosts"
         );
@@ -405,19 +416,20 @@ impl Pool {
         cancel: &CancellationToken,
         placement: Placement<'_>,
     ) -> Result<controller::StorageResult> {
-        let (transfer, mut reserved, worktree, mut leased_target) = match placement {
-            Placement::Scheduled(transfer) => (transfer, None, None, None),
+        let (transfer, mut reserved, worktree, mut leased_target, granted) = match placement {
+            Placement::Scheduled(transfer) => (transfer, None, None, None, None),
             Placement::Local { slot, worktree } => {
                 ensure!(options.spot_retries.is_none(), "reserved work cannot retry");
-                (None, Some(slot), Some(worktree), None)
+                (None, Some(slot), Some(worktree), None, None)
             }
             Placement::Remote {
                 slot,
                 worktree,
                 target,
+                egress,
             } => {
                 ensure!(options.spot_retries.is_none(), "reserved work cannot retry");
-                (None, Some(slot), Some(worktree), Some(target))
+                (None, Some(slot), Some(worktree), Some(target), egress)
             }
         };
         // Only a local VM keeps state across sessions. A leased AWS engine gets
@@ -473,7 +485,7 @@ impl Pool {
                     _ = cancel.cancelled() => Err(anyhow::anyhow!("job cancelled while waiting for a slot")),
                     outcome = async {
                         if let Some(slot) = reserved.take() {
-                            self.connect(slot, leased_target.take(), &job, &ticket.id, number, (options.timeout, false)).await
+                            self.connect(slot, leased_target.take(), &job, &ticket.id, number, (options.timeout, false, granted.as_ref())).await
                         } else {
                             self.acquire(&job, ticket, number, wait, options.timeout, transfer.is_some()).await
                         }

@@ -2,12 +2,13 @@ use super::{Connected, Pool};
 use crate::aws::Tunnel;
 use crate::config::Transport;
 use crate::dagger::Session;
-use crate::egress::JobEgress;
+use crate::controller::pull::EgressGrant;
+use crate::egress::{self, JobEgress};
 use crate::fleet::{self, Candidate, Target};
 use crate::queue::{Request, Ticket, milliseconds};
 use crate::slots::Slot;
 use crate::source_files::SourceFiles;
-use crate::{Job, Market, Provider};
+use crate::{Job, Market, Network, Provider};
 use anyhow::{Context, Result, bail, ensure};
 use std::{collections::HashMap, time::Duration};
 use tokio::time::{Instant, sleep_until, timeout};
@@ -165,7 +166,7 @@ impl Pool {
                             job,
                             &ticket.id,
                             attempt,
-                            (job_timeout, storage),
+                            (job_timeout, storage, None),
                         ),
                     )
                     .await
@@ -243,7 +244,7 @@ impl Pool {
         job: &Job,
         job_id: &str,
         attempt: u16,
-        (job_timeout, storage): (Duration, bool),
+        (job_timeout, storage, granted): (Duration, bool, Option<&EgressGrant>),
     ) -> Result<Connected> {
         let start = Instant::now();
         if slot.worker.platform == "darwin/arm64" {
@@ -298,11 +299,27 @@ impl Pool {
                         }
                     }
                 }
-                let authorization = self.egress.as_ref().map_or_else(
-                    || Ok(JobEgress::default()),
-                    |egress| egress.issue(&job.network, job_id, attempt, job_timeout),
-                )?;
-                let verify_proxy = storage || authorization.needs_proxy();
+                let (authorization, attestation) = match (granted, &self.egress) {
+                    (Some(grant), _) => {
+                        let (authorization, attestation) =
+                            egress::accept(grant, &job.network, job_id, attempt, job_timeout)?;
+                        (authorization, Some(attestation))
+                    }
+                    (None, Some(egress)) => (
+                        egress.issue(&job.network, job_id, attempt, job_timeout)?,
+                        Some(egress.attestation().clone()),
+                    ),
+                    (None, None) => (JobEgress::default(), None),
+                };
+                // Never run a job whose allowed hosts would be silently unreachable.
+                ensure!(
+                    authorization.run.is_some() == (job.network.run != Network::None {})
+                        && authorization.build.is_some() == (job.network.build != Network::None {}),
+                    "no egress authorization for this job's allowed hosts"
+                );
+                let verify_proxy = (storage || authorization.needs_proxy())
+                    .then(|| attestation.context("egress signer missing"))
+                    .transpose()?;
                 let session_start = Instant::now();
                 let session = Session::open(
                     &self.dagger,
@@ -332,9 +349,8 @@ impl Pool {
             if readiness.is_none() {
                 session.probe_isolation(&slot.worker, resources).await?;
             }
-            if verify_proxy {
-                let egress = self.egress.as_ref().context("egress signer missing")?;
-                session.probe_proxy(&slot.worker, egress).await?;
+            if let Some(expected) = &verify_proxy {
+                session.probe_proxy(&slot.worker, expected).await?;
             }
             if let Some((ready, socket)) = readiness {
                 ready.admit(socket).await?;

@@ -221,8 +221,9 @@ pub async fn submit_durable(
     let (submission, platform, wait_ms, budget) = super::admit(pool, submission)?;
     let keep_until = now_ms().saturating_add(u64::try_from((budget + RETENTION).as_millis())?);
     let stage_root = root.clone();
+    let leased = super::local(pool)?.leases_aws();
     let pending = spawn_blocking(move || {
-        let pending = spool::Pending::stage(&stage_root, submission, platform, wait_ms)?;
+        let pending = spool::Pending::stage(&stage_root, submission, platform, wait_ms, leased)?;
         pending.persist(keep_until, scope, detached)?;
         Ok::<_, anyhow::Error>(pending)
     })

@@ -270,7 +270,14 @@ impl Pending {
         mut submission: Submission,
         platform: String,
         wait_ms: u64,
+        leased: bool,
     ) -> Result<Self> {
+        // An agent leasing AWS slots asks its controller to sign the job's egress.
+        let egress = if leased {
+            crate::egress::request(&submission.job.network, submission.options.timeout)?
+        } else {
+            None
+        };
         let handle = random_id()?;
         let directory = tempfile::Builder::new()
             .prefix(&handle)
@@ -312,6 +319,7 @@ impl Pending {
             digest: digest(dir, &bytes)?,
             platform,
             wait_ms,
+            egress,
         };
         save(dir, "manifest", &bytes)?;
         save(dir, "ticket", &serde_json::to_vec(&ticket)?)?;
@@ -388,10 +396,13 @@ pub(super) fn bound(dir: &Path) -> Result<Option<i64>> {
     }
 }
 
+/// A ticket's largest form: two egress allowlists at their host byte limits.
+const MAX_TICKET: u64 = 8192;
+
 pub(super) fn ticket(dir: &Path) -> Result<LocalTicket> {
     Ok(serde_json::from_slice(&bounded(
         &dir.join("ticket"),
-        4096,
+        MAX_TICKET,
     )?)?)
 }
 
@@ -544,7 +555,8 @@ pub(super) fn consume(dir: &Path, ticket: &LocalTicket, id: i64) -> Result<Manif
     let (job, expires): (i64, u64) = serde_json::from_slice(&bounded(&dir.join("job"), 64)?)?;
     ensure!(job == id, "job identity mismatch");
     ensure!(now_ms() <= expires, "local authorization expired");
-    let expected: LocalTicket = serde_json::from_slice(&bounded(&dir.join("ticket"), 4096)?)?;
+    let expected: LocalTicket =
+        serde_json::from_slice(&bounded(&dir.join("ticket"), MAX_TICKET)?)?;
     ensure!(&expected == ticket, "local ticket mismatch");
     let bytes = bounded(&dir.join("manifest"), MAX_MANIFEST)?;
     let manifest: Manifest = serde_json::from_slice(&bytes)?;

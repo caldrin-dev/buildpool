@@ -11,6 +11,44 @@ pub struct LocalTicket {
     pub digest: String,
     pub platform: String,
     pub wait_ms: u64,
+    /// What a job for a leased AWS slot may reach. Sent only by AWS agents
+    /// for jobs with an allowlist, so other tickets read as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress: Option<EgressRequest>,
+}
+
+/// The egress a leased job asks for. The controller signs exactly this, and
+/// the agent runs the job only if its own spooled job asks for the same.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EgressRequest {
+    pub network: crate::Networks,
+    /// The job's execution timeout, which bounds the credentials' lifetime.
+    pub timeout_ms: u64,
+}
+
+/// Controller-signed egress credentials for one remote lease: one token per
+/// phase whose network allows hosts.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EgressGrant {
+    /// The workers' egress proxy, without credentials.
+    pub proxy: String,
+    /// The controller's Ed25519 public key, standard base64.
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+}
+
+impl std::fmt::Debug for EgressGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EgressGrant")
+            .field("proxy", &self.proxy)
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -47,6 +85,9 @@ pub struct Lease {
     pub ticket: LocalTicket,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<Remote>,
+    /// Present on a remote lease whose ticket asked for egress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress: Option<EgressGrant>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -57,7 +98,7 @@ pub struct Completion {
     pub timing: crate::Timing,
 }
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use reqwest::Url;
 
 pub(crate) fn identifier(value: &str) -> bool {
@@ -144,7 +185,14 @@ impl PullClient {
     }
 
     pub async fn submit(&self, ticket: &LocalTicket) -> Result<i64> {
-        self.post("/v1/local/submit", ticket).await
+        let submitted = self.post("/v1/local/submit", ticket).await;
+        if ticket.egress.is_some() {
+            return submitted.context(
+                "submitting a job with an egress allowlist for a leased AWS slot; \
+                 the controller must issue egress authorization for pull leases",
+            );
+        }
+        submitted
     }
 
     pub async fn status(&self, ticket: &LocalTicket) -> Result<String> {
@@ -166,7 +214,8 @@ impl PullClient {
                     && identifier(&value.token)
                     && identifier(&value.ticket.handle)
                     && identifier(&value.ticket.digest)
-                    && value.remote.is_some() == poll.remote,
+                    && value.remote.is_some() == poll.remote
+                    && (value.egress.is_none() || value.ticket.egress.is_some()),
                 "invalid assignment"
             );
         }

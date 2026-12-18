@@ -172,6 +172,7 @@ impl Database {
                 slot: poll.slot,
                 ticket,
                 remote: None,
+                egress: None,
             }), true))
         })?;
         if changed {
@@ -375,6 +376,8 @@ fn replay(tx: &Transaction<'_>, worker: &str, poll: &Poll, now: u64) -> Result<O
         session: poll.session.clone(),
         slot: poll.slot,
         remote: remote.as_deref().map(serde_json::from_str).transpose()?,
+        // The server signs a remote lease's egress after the claim.
+        egress: None,
     }))
 }
 
