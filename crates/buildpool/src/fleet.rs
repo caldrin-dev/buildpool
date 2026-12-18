@@ -13,6 +13,9 @@ use std::{collections::BTreeSet, future::Future, time::Duration};
 
 mod interruptions;
 
+mod demand;
+use demand::{Capacity, assign};
+
 pub(crate) const RECONCILE_GATE: &str = ".fleet-reconcile";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -66,6 +69,28 @@ pub(crate) struct Inventory {
     /// Why some configured capacity was held back from this inventory.
     #[serde(default)]
     pub problems: Vec<String>,
+    /// EC2 workers running in AWS at refresh, ready or not, held back or not.
+    /// A pull lease on any other EC2 worker is fenced.
+    #[serde(default)]
+    pub present: Vec<String>,
+}
+
+#[cfg(test)]
+impl Inventory {
+    /// An inventory of `config` that `cached` accepts.
+    pub(crate) fn fixture(
+        config: &AwsConfig,
+        refreshed_ms: u64,
+        candidates: Vec<Candidate>,
+    ) -> Self {
+        Self {
+            config: Some(config.clone()),
+            has_fleet_membership: true,
+            refreshed_ms,
+            candidates,
+            ..Self::default()
+        }
+    }
 }
 
 /// How to reach the engines of `target`, from the entry that produced it.
@@ -86,14 +111,35 @@ pub(crate) fn transport<'a>(config: &'a AwsConfig, target: &Target) -> Result<Tr
 }
 
 pub(crate) fn supports(config: &AwsConfig, request: &Request) -> bool {
+    supports_where(config, request, |_| true, |_| true)
+}
+
+/// Whether some entry that serves `request` is reachable over Tailscale, as a
+/// pull agent's leased engine must be.
+pub(crate) fn supports_over_tailscale(config: &AwsConfig, request: &Request) -> bool {
+    supports_where(
+        config,
+        request,
+        |instance| matches!(config.instance_transport(instance), Transport::Tailscale(_)),
+        |fleet| matches!(config.fleet_transport(fleet), Transport::Tailscale(_)),
+    )
+}
+
+fn supports_where(
+    config: &AwsConfig,
+    request: &Request,
+    instance_ok: impl Fn(&AwsInstance) -> bool,
+    fleet_ok: impl Fn(&AwsFleet) -> bool,
+) -> bool {
     request.needs_aws()
         && (config
             .instances
             .iter()
-            .any(|item| item.platform == request.platform)
+            .any(|item| item.platform == request.platform && instance_ok(item))
             || config.fleets.iter().any(|fleet| {
                 fleet.platform == request.platform
                     && (fleet.market == Market::OnDemand || request.spot)
+                    && fleet_ok(fleet)
             }))
 }
 
@@ -215,143 +261,18 @@ fn candidate(
     }))
 }
 
-#[derive(Clone, Copy)]
-struct Capacity {
-    desired: u32,
-    ready: u32,
-    busy_slots: u32,
-    draining_slots: u32,
-    slots: u32,
-    floor: u32,
-    ceiling: u32,
-}
-
-impl Capacity {
-    fn available(self) -> u32 {
-        self.desired
-            .max(self.ready)
-            .saturating_mul(self.slots)
-            .saturating_sub(self.busy_slots.saturating_add(self.draining_slots))
-    }
-
-    fn scale_target(self, waiting: u32, oldest: u64, scale_after_seconds: u64) -> u32 {
-        if waiting > 0 && self.desired == 0 {
-            return 1.max(self.floor).min(self.ceiling);
-        }
-        if waiting > self.available() && oldest >= scale_after_seconds {
-            return self
-                .desired
-                .max(self.ready)
-                .saturating_add((waiting - self.available()).div_ceil(self.slots))
-                .min(self.ceiling)
-                .max(self.desired);
-        }
-        self.desired
-    }
-}
-
-#[derive(Default)]
-struct Demand {
-    count: u32,
-    oldest: u64,
-}
-
-impl Demand {
-    fn add(&mut self, request: &Request) {
-        self.count = self.count.saturating_add(1);
-        self.oldest = self.oldest.max(request.age_seconds());
-    }
-}
-
-fn assign(
-    requests: &[Request],
-    view: &AwsView<'_>,
-    instance_capacity: &[u32],
-    capacities: &[Capacity],
-) -> (Vec<Demand>, Vec<Demand>) {
-    let mut instances: Vec<Demand> = view.instances.iter().map(|_| Demand::default()).collect();
-    let mut fleets: Vec<Demand> = view.fleets.iter().map(|_| Demand::default()).collect();
-    for request in requests {
-        let group_choices: Vec<usize> = view
-            .fleets
-            .iter()
-            .enumerate()
-            .filter(|(_, (fleet, _))| {
-                fleet.platform == request.platform && fleet.market == Market::Spot && request.spot
-            })
-            .map(|(i, _)| i)
-            .collect();
-        let fleet_options = view
-            .fleets
-            .iter()
-            .enumerate()
-            .filter(|(i, (fleet, _))| {
-                fleet.market == Market::OnDemand
-                    && fleet.platform == request.platform
-                    && allows_on_demand(
-                        request,
-                        !group_choices.is_empty(),
-                        fleet.fallback_after_seconds,
-                    )
-                    && capacities[*i].ceiling > 0
-            })
-            .map(|(i, _)| i);
-        let on_demand: Vec<usize> = fleet_options.collect();
-        // A queued job can outlive the fallback threshold even when EC2
-        // reports a Spot host InService. The Dagger engine may be unreachable.
-        // Admission still tries usable Spot slots first.
-        if on_demand.is_empty()
-            && let Some(i) = group_choices
-                .iter()
-                .copied()
-                .find(|&i| fleets[i].count < capacities[i].available())
-        {
-            fleets[i].add(request);
-            continue;
-        }
-        let standalone = view
-            .instances
-            .iter()
-            .enumerate()
-            .filter(|(i, (instance, _))| {
-                instance.platform == request.platform
-                    && group_choices.is_empty()
-                    && instances[*i].count < instance_capacity[*i]
-            })
-            .min_by_key(|(_, (_, state))| match state {
-                InstanceState::Running => 0,
-                InstanceState::Starting => 1,
-                _ => 2,
-            })
-            .map(|(i, _)| i);
-        let fleet = on_demand
-            .iter()
-            .copied()
-            .find(|&i| fleets[i].count < capacities[i].available());
-        if let Some(i) = fleet {
-            fleets[i].add(request);
-        } else if let Some(i) = standalone {
-            instances[i].add(request);
-        } else if let Some(i) = on_demand
-            .into_iter()
-            .chain(group_choices)
-            .find(|&i| capacities[i].desired < capacities[i].ceiling)
-        {
-            fleets[i].add(request);
-        }
-    }
-    (instances, fleets)
+/// The last inventory a refresh saved for this exact configuration.
+pub(crate) fn cached(config: &AwsConfig, slots: &Slots) -> Result<Inventory> {
+    Ok(slots
+        .state::<Inventory>("aws-inventory.json")?
+        .filter(|inventory| {
+            inventory.config.as_ref() == Some(config) && inventory.has_fleet_membership
+        })
+        .unwrap_or_default())
 }
 
 pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Result<Inventory> {
-    let cached = || -> Result<Inventory> {
-        Ok(slots
-            .state::<Inventory>("aws-inventory.json")?
-            .filter(|inventory| {
-                inventory.config.as_ref() == Some(config) && inventory.has_fleet_membership
-            })
-            .unwrap_or_default())
-    };
+    let cached = || cached(config, slots);
     let inventory = cached()?;
     if now_ms().saturating_sub(inventory.refreshed_ms) < 2_000 {
         return Ok(inventory);
@@ -533,12 +454,22 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
         }
     }
 
+    let running = view
+        .instances
+        .iter()
+        .filter(|(_, state)| *state == InstanceState::Running);
+    let present = running.map(|(instance, _)| instance_worker(instance).name);
+    let members = view.fleets.iter().flat_map(|(fleet, group)| {
+        let in_service = group.members.iter().filter(|member| member.in_service);
+        in_service.map(|member| fleet_worker(fleet, &member.id).name)
+    });
     let inventory = Inventory {
         config: Some(config.clone()),
         has_fleet_membership: true,
         refreshed_ms: now_ms(),
         candidates,
         problems,
+        present: present.chain(members).collect(),
     };
     slots.save_state("aws-inventory.json", &inventory)?;
     Ok(inventory)

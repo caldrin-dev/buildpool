@@ -173,13 +173,17 @@ pub async fn serve_with_pull(
     let observer = observer_token
         .map(|token| observer::Access::new(token, &database))
         .transpose()?;
+    let pool = Pool::managed(
+        &config.toml,
+        database.clone(),
+        options.dagger.clone(),
+        &root,
+    )?;
+    if let Some(bound) = &outbound {
+        bound.check_placement(pool.aws_config())?;
+    }
     let state = Arc::new(StateData {
-        pool: RwLock::new(Arc::new(Pool::managed(
-            &config.toml,
-            database.clone(),
-            options.dagger.clone(),
-            &root,
-        )?)),
+        pool: RwLock::new(Arc::new(pool)),
         database,
         max_in_flight: Mutex::new(max_in_flight),
         root,

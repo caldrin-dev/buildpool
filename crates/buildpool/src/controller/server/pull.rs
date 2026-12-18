@@ -4,7 +4,7 @@ use crate::{
     controller::pull::{Completion, Lease, LocalTicket, Poll, identifier},
     queue::now_ms,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Request, State},
@@ -35,6 +35,29 @@ struct Identity {
     slots: NonZeroU16,
     worker_sha256: String,
     submit_sha256: String,
+    /// Deny by default: only an `aws` identity may lease AWS slots.
+    #[serde(default)]
+    placement: Placement,
+    #[serde(default)]
+    spot: bool,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum Placement {
+    #[default]
+    Local,
+    Aws,
+}
+
+impl Identity {
+    fn market(&self) -> Option<crate::Market> {
+        (self.placement == Placement::Aws).then_some(if self.spot {
+            crate::Market::Spot
+        } else {
+            crate::Market::OnDemand
+        })
+    }
 }
 
 pub(super) struct Bound {
@@ -45,6 +68,30 @@ pub(super) struct Bound {
 impl Bound {
     pub(super) fn names(&self) -> Vec<String> {
         self.workers.iter().map(|id| id.name.clone()).collect()
+    }
+
+    /// Fail at startup when an AWS identity could never be offered a slot.
+    pub(super) fn check_placement(&self, aws: Option<&crate::config::AwsConfig>) -> Result<()> {
+        for identity in self
+            .workers
+            .iter()
+            .filter(|id| id.placement == Placement::Aws)
+        {
+            let aws = aws.with_context(|| format!("{} requires [aws]", identity.name))?;
+            let request = crate::queue::Request {
+                platform: identity.platform.clone(),
+                provider: Some(crate::Provider::Aws),
+                spot: identity.spot,
+                submitted_ms: now_ms(),
+            };
+            ensure!(
+                crate::fleet::supports_over_tailscale(aws, &request),
+                "{} has no AWS instance or fleet for {} reachable over Tailscale",
+                identity.name,
+                identity.platform
+            );
+        }
+        Ok(())
     }
 }
 
@@ -79,6 +126,10 @@ impl PullListener {
             ensure!(
                 matches!(worker.platform.as_str(), "linux/arm64" | "linux/amd64"),
                 "unsupported pull platform"
+            );
+            ensure!(
+                !worker.spot || worker.placement == Placement::Aws,
+                "only an AWS pull worker can use Spot capacity"
             );
             for hash in [&worker.worker_sha256, &worker.submit_sha256] {
                 ensure!(
@@ -206,7 +257,7 @@ async fn submit(
     Json(ticket): Json<LocalTicket>,
 ) -> ApiResult<Json<i64>> {
     id.ticket(&ticket)?;
-    match app.database.submit_local(&id.name, &ticket) {
+    match app.database.submit_local(&id.name, &ticket, id.market()) {
         Ok(job) => Ok(Json(job)),
         Err(error) if error.is::<crate::controller::database::LocalConflict>() => Err(ApiError(
             StatusCode::CONFLICT,
@@ -252,7 +303,16 @@ async fn poll(
     Json(poll): Json<Poll>,
 ) -> ApiResult<Json<Option<Lease>>> {
     id.slot(&poll.session, poll.slot)?;
-    check(identifier(&poll.nonce) && id.platform == poll.platform)?;
+    check(
+        identifier(&poll.nonce)
+            && id.platform == poll.platform
+            && poll.remote == (id.placement == Placement::Aws),
+    )?;
+    if id.placement == Placement::Aws {
+        return remote::claim(&app, &id.name, id.slots.get(), &poll)
+            .await
+            .map(Json);
+    }
     let limit = app.max_in_flight.lock().map_err(|_| unavailable())?;
     if app.shutdown.is_cancelled() {
         return Ok(Json(None));
@@ -289,5 +349,6 @@ async fn complete(
     )?))
 }
 
+mod remote;
 #[cfg(test)]
 mod tests;

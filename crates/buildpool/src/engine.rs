@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 mod admission;
 mod readiness;
+mod remote;
 mod tart;
 
 pub struct Pool {
@@ -57,7 +58,17 @@ struct Connected {
 
 pub(crate) enum Placement<'a> {
     Scheduled(Option<Transfer<'a>>),
-    Local { slot: Slot, worktree: PathBuf },
+    Local {
+        slot: Slot,
+        worktree: PathBuf,
+    },
+    /// An AWS slot the controller leased to this pull agent. The slot's
+    /// worker carries the validated engine endpoint.
+    Remote {
+        slot: Slot,
+        worktree: PathBuf,
+        target: Target,
+    },
 }
 
 impl Pool {
@@ -93,6 +104,10 @@ impl Pool {
         workspace_root: &Path,
     ) -> Result<Self> {
         let config = Config::parse_file(contents)?;
+        ensure!(
+            !config.pool.workers.iter().any(Worker::leases_aws),
+            "tailscale:// workers belong in a pull agent config, not a controller config"
+        );
         let egress = config.egress.map(Egress::load).transpose()?;
         let storage = config.storage.map(Storage::new).transpose()?;
         ensure!(
@@ -123,6 +138,10 @@ impl Pool {
             dagger,
             aws: OnceCell::new(),
         })
+    }
+
+    pub(crate) fn aws_config(&self) -> Option<&AwsConfig> {
+        self.config.aws.as_ref()
     }
 
     pub fn workers(&self) -> &[Worker] {
@@ -191,6 +210,7 @@ impl Pool {
     /// Run periodically for idle release even when no jobs are being submitted.
     pub async fn reconcile(&self) -> Result<Reconciliation> {
         let inventory = self.cloud_candidates().await?;
+        self.fence_departed()?;
         Ok(Reconciliation {
             workers: inventory
                 .candidates
@@ -385,13 +405,24 @@ impl Pool {
         cancel: &CancellationToken,
         placement: Placement<'_>,
     ) -> Result<controller::StorageResult> {
-        let (transfer, mut reserved, worktree) = match placement {
-            Placement::Scheduled(transfer) => (transfer, None, None),
+        let (transfer, mut reserved, worktree, mut leased_target) = match placement {
+            Placement::Scheduled(transfer) => (transfer, None, None, None),
             Placement::Local { slot, worktree } => {
                 ensure!(options.spot_retries.is_none(), "reserved work cannot retry");
-                (None, Some(slot), Some(worktree))
+                (None, Some(slot), Some(worktree), None)
+            }
+            Placement::Remote {
+                slot,
+                worktree,
+                target,
+            } => {
+                ensure!(options.spot_retries.is_none(), "reserved work cannot retry");
+                (None, Some(slot), Some(worktree), Some(target))
             }
         };
+        // Only a local VM keeps state across sessions. A leased AWS engine gets
+        // a fresh Dagger session, as controller-run AWS jobs do.
+        let local_engine = worktree.is_some() && leased_target.is_none();
         let internal_paths = match &self.slots {
             Slots::Files(_) => Vec::new(),
             Slots::Sqlite(database) => database.internal_paths(),
@@ -442,7 +473,7 @@ impl Pool {
                     _ = cancel.cancelled() => Err(anyhow::anyhow!("job cancelled while waiting for a slot")),
                     outcome = async {
                         if let Some(slot) = reserved.take() {
-                            self.connect(slot, None, &job, &ticket.id, number, (options.timeout, false)).await
+                            self.connect(slot, leased_target.take(), &job, &ticket.id, number, (options.timeout, false)).await
                         } else {
                             self.acquire(&job, ticket, number, wait, options.timeout, transfer.is_some()).await
                         }
@@ -488,7 +519,7 @@ impl Pool {
 
             // On a worker crash or unconfirmed shutdown, the next poll must
             // fail closed until local cleanup has been verified.
-            let quarantine = if worktree.is_some() {
+            let quarantine = if local_engine {
                 let path = self.slots.quarantine_path(&slot.worker, slot.number)?;
                 std::fs::File::create_new(&path)?.sync_all()?;
                 Some(path)
