@@ -70,7 +70,8 @@ They protect against database damage, not loss of the Mac or disk. They do
 not include signing keys, Keychain contents, VM disks or credentials.
 
 Every five minutes, the health agent checks a live controller snapshot through
-the console, the Linux engine and proxy, firewall services and backup age. It
+the console, the Linux engine and proxy, firewall services, guest DNS
+resolution of the image registry and backup age. It
 also checks the Tart base after `operations/macos-enabled` is present. It
 sends a local notification on changes in failed checks. Inspect
 `~/Library/Application Support/Buildpool/operations/health.json` for the
