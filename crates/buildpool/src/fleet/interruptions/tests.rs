@@ -214,9 +214,11 @@ async fn a_held_spot_fleet_keeps_spot_demand_until_the_on_demand_fallback() {
             provider: Some(Provider::Aws),
             spot: true,
             submitted_ms: now_ms().saturating_sub(age_ms),
+            pull: false,
         };
         let (instances, fleets) = assign(
             std::slice::from_ref(&request),
+            &config,
             &view,
             &[2],
             &[capacity(2), capacity(1)],

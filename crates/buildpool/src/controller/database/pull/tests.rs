@@ -65,6 +65,7 @@ fn enqueue_push(db: &Database) -> i64 {
             provider: None,
             spot: false,
             submitted_ms: now_ms(),
+            pull: false,
         },
     )
     .unwrap()

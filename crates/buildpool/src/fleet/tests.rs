@@ -107,7 +107,16 @@ fn assigns_backlog_to_standby_when_running_slots_are_reserved() {
         provider: Some(Provider::Aws),
         spot: false,
         submitted_ms: now_ms(),
+        pull: false,
     };
+    let config = crate::Config::parse(
+        "default_platform = 'linux/amd64'\n[aws]\nregion = 'us-east-2'\n\
+         [[aws.instances]]\nname = 'pilot'\ninstance_id = 'i-00000000000000001'\n\
+         platform = 'linux/amd64'\nslots = 2\n",
+    )
+    .unwrap()
+    .aws
+    .unwrap();
     let mut view = AwsView {
         instances: vec![
             (&pilot, InstanceState::Running),
@@ -122,11 +131,17 @@ fn assigns_backlog_to_standby_when_running_slots_are_reserved() {
             .iter()
             .map(|(instance, state)| instance_available(instance, *state, &slots).unwrap())
             .collect::<Vec<_>>();
-        assign(std::slice::from_ref(&request), view, &available, &[])
-            .0
-            .into_iter()
-            .map(|demand| demand.count)
-            .collect::<Vec<_>>()
+        assign(
+            std::slice::from_ref(&request),
+            &config,
+            view,
+            &available,
+            &[],
+        )
+        .0
+        .into_iter()
+        .map(|demand| demand.count)
+        .collect::<Vec<_>>()
     };
 
     let pilot_worker = instance_worker(&pilot);
@@ -192,6 +207,7 @@ max_instances = 1"#,
         provider: Some(Provider::Aws),
         spot: true,
         submitted_ms: now_ms(),
+        pull: false,
     };
     let ready = Capacity {
         desired: 1,
@@ -204,11 +220,17 @@ max_instances = 1"#,
     };
     let booting = Capacity { ready: 0, ..ready };
     let demand = |request: &Request, spot: Capacity| {
-        assign(std::slice::from_ref(request), &view, &[], &[ready, spot])
-            .1
-            .into_iter()
-            .map(|demand| demand.count)
-            .collect::<Vec<_>>()
+        assign(
+            std::slice::from_ref(request),
+            &config,
+            &view,
+            &[],
+            &[ready, spot],
+        )
+        .1
+        .into_iter()
+        .map(|demand| demand.count)
+        .collect::<Vec<_>>()
     };
 
     assert_eq!(demand(&request, ready), [0, 1]);
@@ -218,6 +240,225 @@ max_instances = 1"#,
     assert_eq!(demand(&request, booting), [1, 0]);
     request.spot = false;
     assert_eq!(demand(&request, ready), [1, 0]);
+}
+
+#[test]
+fn pull_demand_counts_only_toward_entries_reachable_over_tailscale() {
+    let config = crate::Config::parse(
+        "default_platform = 'linux/amd64'\n[aws]\nregion = 'us-east-2'\n\
+         tailscale_dns_suffix = 'example.ts.net'\n\
+         [[aws.instances]]\nname = 'ci-linux'\ninstance_id = 'i-00000000000000001'\n\
+         platform = 'linux/amd64'\nslots = 2\ntransport = 'ssm'\n\
+         [[aws.fleets]]\nname = 'ci-on-demand'\ngroup = 'ci-on-demand'\n\
+         market = 'on-demand'\nplatform = 'linux/amd64'\nslots_per_instance = 2\n\
+         max_instances = 1\ntransport = 'ssm'\n\
+         [[aws.fleets]]\nname = 'dev-on-demand'\ngroup = 'dev-on-demand'\n\
+         market = 'on-demand'\nplatform = 'linux/amd64'\nslots_per_instance = 2\n\
+         max_instances = 1\n",
+    )
+    .unwrap()
+    .aws
+    .unwrap();
+    let group = || Group {
+        desired: 0,
+        min: 0,
+        max: 1,
+        members: vec![],
+        counts_instances: true,
+    };
+    let view = AwsView {
+        instances: vec![(&config.instances[0], InstanceState::Stopped)],
+        fleets: vec![(&config.fleets[0], group()), (&config.fleets[1], group())],
+        held: BTreeSet::new(),
+    };
+    let capacity = Capacity {
+        desired: 0,
+        ready: 0,
+        busy_slots: 0,
+        draining_slots: 0,
+        slots: 2,
+        floor: 0,
+        ceiling: 1,
+    };
+    let demand = |pull: bool| {
+        let request = Request {
+            platform: "linux/amd64".into(),
+            provider: Some(Provider::Aws),
+            spot: false,
+            submitted_ms: now_ms(),
+            pull,
+        };
+        let (instances, fleets) = assign(
+            std::slice::from_ref(&request),
+            &config,
+            &view,
+            &[2],
+            &[capacity, capacity],
+        );
+        (
+            instances
+                .iter()
+                .map(|demand| demand.count)
+                .collect::<Vec<_>>(),
+            fleets.iter().map(|demand| demand.count).collect::<Vec<_>>(),
+        )
+    };
+
+    // Both fleets are at zero, so push demand lands on the SSM instance.
+    assert_eq!(demand(false), (vec![1], vec![0, 0]));
+    // Pull demand skips the SSM instance and the SSM fleet listed before the
+    // Tailscale fleet, and scales only the Tailscale fleet.
+    assert_eq!(demand(true), (vec![0], vec![0, 1]));
+}
+
+const AWS_HEAD: &str = "default_platform = 'linux/amd64'\n[aws]\nregion = 'us-east-2'\n\
+    tailscale_dns_suffix = 'example.ts.net'\n\
+    [[aws.instances]]\nname = 'ci-linux'\ninstance_id = 'i-00000000000000001'\n\
+    platform = 'linux/amd64'\nslots = 2\ntransport = 'ssm'\n";
+const SSM_SPOT: &str = "[[aws.fleets]]\nname = 'ssm-spot'\ngroup = 'ssm-spot'\nmarket = 'spot'\n\
+    platform = 'linux/amd64'\nslots_per_instance = 2\nmax_instances = 1\ntransport = 'ssm'\n";
+const TAILSCALE_SPOT: &str = "[[aws.fleets]]\nname = 'ts-spot'\ngroup = 'ts-spot'\nmarket = 'spot'\n\
+    platform = 'linux/amd64'\nslots_per_instance = 2\nmax_instances = 1\n";
+const TAILSCALE_ON_DEMAND: &str = "[[aws.fleets]]\nname = 'ts-on-demand'\ngroup = 'ts-on-demand'\n\
+    market = 'on-demand'\nplatform = 'linux/amd64'\nslots_per_instance = 2\nmax_instances = 1\n\
+    fallback_after_seconds = 60\n";
+fn aws_request(spot: bool, pull: bool, age_seconds: u64) -> Request {
+    Request {
+        platform: "linux/amd64".into(),
+        provider: Some(Provider::Aws),
+        spot,
+        submitted_ms: now_ms() - age_seconds * 1_000,
+        pull,
+    }
+}
+
+#[test]
+fn spot_demand_for_a_pull_lease_chooses_only_tailscale_fleets() {
+    let config = aws_config(&[SSM_SPOT, TAILSCALE_SPOT, TAILSCALE_ON_DEMAND]);
+    let group = || Group {
+        desired: 0,
+        min: 0,
+        max: 1,
+        members: vec![],
+        counts_instances: true,
+    };
+    let view = AwsView {
+        instances: vec![],
+        fleets: config.fleets.iter().map(|fleet| (fleet, group())).collect(),
+        held: BTreeSet::new(),
+    };
+    let capacity = Capacity {
+        desired: 0,
+        ready: 0,
+        busy_slots: 0,
+        draining_slots: 0,
+        slots: 2,
+        floor: 0,
+        ceiling: 1,
+    };
+    let demand = |request: Request| {
+        assign(&[request], &config, &view, &[], &[capacity; 3])
+            .1
+            .iter()
+            .map(|demand| demand.count)
+            .collect::<Vec<_>>()
+    };
+    // Push Spot demand takes the first Spot fleet, which sits behind SSM.
+    assert_eq!(demand(aws_request(true, false, 0)), [1, 0, 0]);
+    // Pull Spot demand skips it for the Tailscale Spot fleet.
+    assert_eq!(demand(aws_request(true, true, 0)), [0, 1, 0]);
+}
+
+fn aws_config(fleets: &[&str]) -> AwsConfig {
+    crate::Config::parse(&format!("{AWS_HEAD}{}", fleets.concat()))
+        .unwrap()
+        .aws
+        .unwrap()
+}
+
+fn fleet_demand(config: &AwsConfig, request: Request) -> Vec<u32> {
+    let group = || Group {
+        desired: 0,
+        min: 0,
+        max: 1,
+        members: vec![],
+        counts_instances: true,
+    };
+    let view = AwsView {
+        instances: vec![],
+        fleets: config.fleets.iter().map(|fleet| (fleet, group())).collect(),
+        held: BTreeSet::new(),
+    };
+    let capacity = Capacity {
+        desired: 0,
+        ready: 0,
+        busy_slots: 0,
+        draining_slots: 0,
+        slots: 2,
+        floor: 0,
+        ceiling: 1,
+    };
+    let capacities = vec![capacity; config.fleets.len()];
+    assign(&[request], config, &view, &[], &capacities)
+        .1
+        .iter()
+        .map(|demand| demand.count)
+        .collect()
+}
+
+#[test]
+fn a_pull_request_is_not_spot_first_when_only_an_ssm_spot_fleet_exists() {
+    let config = aws_config(&[SSM_SPOT, TAILSCALE_ON_DEMAND]);
+    for age in [0, 600] {
+        // The SSM Spot fleet cannot serve a pull lease, so On-Demand scales at
+        // once, as pull offers allow, before and after the fallback age.
+        assert!(
+            !spot_first(&config, &aws_request(true, true, age)),
+            "age {age}"
+        );
+        assert_eq!(fleet_demand(&config, aws_request(true, true, age)), [0, 1]);
+    }
+    // A push request still waits for its Spot fleet until the fallback age.
+    assert!(spot_first(&config, &aws_request(true, false, 0)));
+    assert_eq!(fleet_demand(&config, aws_request(true, false, 0)), [1, 0]);
+    assert_eq!(fleet_demand(&config, aws_request(true, false, 600)), [0, 1]);
+}
+
+#[test]
+fn pull_demand_does_not_keep_an_ssm_entry_from_idling() {
+    let config = aws_config(&[SSM_SPOT, TAILSCALE_SPOT, TAILSCALE_ON_DEMAND]);
+    let instance = &config.instances[0];
+    let (ssm_spot, ts_spot, ts_on_demand) =
+        (&config.fleets[0], &config.fleets[1], &config.fleets[2]);
+    let push = aws_request(false, false, 0);
+    let pull = aws_request(false, true, 0);
+    assert!(instance_serves(&config, instance, &push));
+    assert!(!instance_serves(&config, instance, &pull));
+    assert!(fleet_serves(
+        &config,
+        ssm_spot,
+        &aws_request(true, false, 0)
+    ));
+    assert!(!fleet_serves(
+        &config,
+        ssm_spot,
+        &aws_request(true, true, 0)
+    ));
+    assert!(fleet_serves(&config, ts_spot, &aws_request(true, true, 0)));
+    assert!(fleet_serves(&config, ts_on_demand, &pull));
+
+    let directory = tempfile::tempdir().unwrap();
+    let worker = instance_worker(instance);
+    let database = crate::controller::Database::open(
+        &directory.path().join("test.sqlite"),
+        &format!("{AWS_HEAD}{SSM_SPOT}{TAILSCALE_SPOT}{TAILSCALE_ON_DEMAND}"),
+    )
+    .unwrap();
+    let slots = Slots::Sqlite(database);
+    let serves = |request: &Request| instance_serves(&config, instance, request);
+    assert!(!retire_idle(&slots, &worker, Some(0), &[push], serves).unwrap());
+    slots.reset_idle(&worker.name).unwrap();
+    assert!(retire_idle(&slots, &worker, Some(0), &[pull], serves).unwrap());
 }
 
 #[test]
