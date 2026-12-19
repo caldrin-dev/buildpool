@@ -112,7 +112,9 @@ if [[ $profile == macos ]]; then
     export TART_HOME=/Volumes/Containers/buildpool-tart
     test -d "$TART_HOME"
 fi
-# True when the engine agent's forwarded socket accepts a connection: a stale file does not.
+# True when the engine agent's forwarded socket accepts a connection: a stale file does not. A connect-only
+# check: a forward whose guest end is dead still passes it. Only the start-up wait uses it; the worker's
+# HTTP/2 gate checks the engine itself afterwards.
 serving() { /usr/bin/nc -U -w 1 "$root/engine.sock" </dev/null >/dev/null 2>&1; }
 if [[ $profile == linux ]]; then
     # The engine agent (dev.buildpool.pull-linux-engine) owns this socket. A slot
@@ -130,27 +132,6 @@ fi
 BUILDPOOL_WORKER_TOKEN=$(credential worker)
 test -n "$BUILDPOOL_WORKER_TOKEN"
 export BUILDPOOL_WORKER_TOKEN
-if [[ $profile != linux ]]; then
-    exec "${cli[@]}" worker --slot "$slot"
-fi
-# A worker must not lease while its engine is gone, so the slot stops it, with the signal that
-# drains and cancels, when the socket stops accepting. launchd then restarts the slot into the wait.
-"${cli[@]}" worker --slot "$slot" &
-worker=$!
-trap 'kill -TERM "$worker" 2>/dev/null || true' TERM INT
-lost=0
-while kill -0 "$worker" 2>/dev/null; do
-    if ! serving; then
-        echo "pull-agent: engine socket stopped accepting; stopping the worker" >&2
-        lost=1
-        kill -TERM "$worker" 2>/dev/null || true
-        break
-    fi
-    sleep "${PULL_ENGINE_POLL:-2}" &
-    wait $! || true
-done
-status=0
-wait "$worker" || status=$?
-while kill -0 "$worker" 2>/dev/null; do wait "$worker" || status=$?; done
-if [[ $lost == 1 ]]; then exit 1; fi
-exit "$status"
+# The worker itself leases only while its engine answers (Buildpool 0.13.0 or later), and running
+# jobs keep their leases through an engine blip, so the slot does not watch the socket after the wait.
+exec "${cli[@]}" worker --slot "$slot"

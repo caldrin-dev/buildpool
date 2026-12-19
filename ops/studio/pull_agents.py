@@ -103,6 +103,9 @@ def worker(name, root=ROOT):
         raise ValueError(f"invalid slot count: the {name} agent runs 1 to {most} slots")
     if not isinstance(item.get("name"), str):
         raise ValueError("worker has no name")
+    if name == "linux" and item.get("engine") != f"unix://{root}/engine.sock":
+        # The engine agent forwards the guest's engine to that socket; the worker gates its leasing on `engine`.
+        raise ValueError(f'the engine must be "unix://{root}/engine.sock", the socket the engine agent forwards')
     return item
 
 

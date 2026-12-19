@@ -14,7 +14,7 @@ import services
 
 HERE = Path(__file__).resolve().parent
 ENGINE = "dev.buildpool." + pull_agents.ENGINE
-LINUX = '[[workers]]\nname="studio"\nprovider="mac"\nplatform="linux/arm64"\nslots={slots}\nengine="unix:///x.sock"\n'
+LINUX = '[[workers]]\nname="studio"\nprovider="mac"\nplatform="linux/arm64"\nslots={slots}\nengine="unix://ROOT/engine.sock"\n'
 MACOS = '[[workers]]\nname="studio-macos"\nprovider="mac"\nplatform="darwin/arm64"\nslots={slots}\nengine="tart://buildpool-golden-gate"\n'
 AWS = '[[workers]]\nname="studio-aws"\nprovider="{provider}"\nplatform="linux/amd64"\nslots=1\nengine="tailscale://t.ts.net:7400"\n'
 
@@ -142,7 +142,7 @@ class PullAgents(unittest.TestCase):
         return errors
 
     def configure(self, name, text):
-        (pull_agents.home(name, self.root) / "worker.toml").write_text(text)
+        (pull_agents.home(name, self.root) / "worker.toml").write_text(text.replace("ROOT", str(self.root)))
 
     def studio(self, workers):
         database = self.work / "controller.sqlite"
@@ -184,6 +184,17 @@ class PullAgents(unittest.TestCase):
                 self.assertEqual((got, skipped, set(holds)), (runs, {}, held))
         (self.root / "aws/worker.toml").unlink()
         self.assertEqual(set(self.plan(clear, lambda _: True)[1]), {"aws"})
+
+    def test_a_linux_engine_other_than_the_forwarded_socket_holds_the_agent(self):
+        for engine in ("unix:///x.sock", "tart://buildpool-golden-gate", "tailscale://t.ts.net:7400"):
+            with self.subTest(engine=engine):
+                self.configure("linux", LINUX.format(slots=1).replace("unix://ROOT/engine.sock", engine))
+                slots, _, held = self.plan(self.work / "retired.sqlite", lambda _: True)
+                self.assertNotIn("linux", slots)
+                self.assertIn(f'unix://{self.root}/engine.sock', held["linux"])
+                self.assertIn("pull_linux", self.health())
+        self.configure("linux", LINUX.format(slots=1))
+        self.assertEqual(self.plan(self.work / "retired.sqlite", lambda _: True)[2], {})
 
     def test_keychain_item_is_absent_only_on_item_not_found(self):
         def exits(code):

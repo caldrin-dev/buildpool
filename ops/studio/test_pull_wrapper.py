@@ -5,7 +5,6 @@ import shutil
 import socket
 import subprocess
 import tempfile
-import threading
 import time
 import unittest
 
@@ -71,7 +70,7 @@ class PullWrapper(unittest.TestCase):
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertFalse(log.exists(), "refused before touching Colima")
 
-    def slot(self, script, wait="2", poll="0.2"):
+    def slot(self, script, wait="2"):
         """A Linux slot with a Keychain worker token, an agent binary stub and no engine socket yet."""
         # A short path: a Unix socket path is limited to about 100 bytes.
         short = tempfile.TemporaryDirectory(dir="/tmp")
@@ -92,7 +91,7 @@ class PullWrapper(unittest.TestCase):
         self.forget_keychain(keychain)
         subprocess.run(["/usr/bin/security", "add-generic-password", "-s", "dev.buildpool.ohio.worker", "-a", user,
                         "-w", "worker-secret", str(keychain)], check=True, capture_output=True)
-        env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "PULL_ENGINE_WAIT": wait, "PULL_ENGINE_POLL": poll}
+        env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "PULL_ENGINE_WAIT": wait}
         return root / "engine.sock", lambda: subprocess.Popen(["/bin/bash", HERE / "pull-agent.sh", "worker", "1"],
                                                               env=env, stderr=subprocess.PIPE, text=True)
 
@@ -126,22 +125,40 @@ class PullWrapper(unittest.TestCase):
         self.assertEqual(slot.returncode, 0, err)
         self.assertEqual(out.read_text().splitlines()[-3:], ["--slot", "1", "token=worker-secret"])
 
-    def test_slot_stops_its_worker_with_sigterm_when_the_engine_stops_accepting(self):
+    @staticmethod
+    def wait_for(path):
+        deadline = time.monotonic() + 20
+        while not (path.exists() and path.read_text().endswith("\n")) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return path.read_text().split()
+
+    def test_slot_becomes_the_worker_and_leaves_it_alone_when_the_engine_stops_accepting(self):
         marks = self.work / "marks"
-        path, start = self.slot(f'trap \'echo term >>"{marks}"; exit 0\' TERM\necho up >>"{marks}"\n'
-                                'while :; do sleep 0.1; done\n')
+        path, start = self.slot(f'echo "up $$" >>"{marks}"\n'
+                                'while [ ! -e "$(dirname "$0")/finish" ]; do sleep 0.1; done\nexit 3\n')
         server = self.listen(path)
         slot = start()
-        deadline = time.monotonic() + 20
-        while not marks.exists() and time.monotonic() < deadline:
-            time.sleep(0.1)
-        time.sleep(0.5)
-        self.assertIsNone(slot.poll(), "a worker with a live engine keeps running")
-        threading.Thread(target=server.close).start()
+        # exec: the worker is the slot's own process, so nothing supervises it or can stop it on an engine blip.
+        self.assertEqual(self.wait_for(marks), ["up", str(slot.pid)])
+        server.close()
+        self.assertIsNone(slot.poll(), "an engine blip does not stop a running worker")
+        (path.parent / "finish").touch()
         _, err = slot.communicate(timeout=30)
-        self.assertEqual(slot.returncode, 1, err)
-        self.assertEqual(marks.read_text().split(), ["up", "term"])
-        self.assertIn("stopped accepting", err)
+        self.assertEqual(slot.returncode, 3, "the worker's exit code passes through")
+        self.assertNotIn("stopping the worker", err)
+
+    def test_slot_hands_sigterm_to_the_worker_and_passes_its_exit_code_through(self):
+        marks = self.work / "marks"
+        path, start = self.slot(f'trap \'echo term >>"{marks}"; exit 7\' TERM\necho "up $$" >>"{marks}"\n'
+                                'while :; do sleep 0.1; done\n')
+        server = self.listen(path)
+        self.addCleanup(server.close)
+        slot = start()
+        self.assertEqual(self.wait_for(marks), ["up", str(slot.pid)], "the worker is the slot's own process")
+        slot.terminate()
+        slot.communicate(timeout=30)
+        self.assertEqual(slot.returncode, 7, "the worker's exit code on TERM passes through")
+        self.assertEqual(marks.read_text().split(), ["up", str(slot.pid), "term"])
 
     def test_engine_check_pins_the_bootstrap_engine_image_and_needs_a_container(self):
         check = (HERE / "pull-engine-check.sh").read_text()
