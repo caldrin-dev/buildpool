@@ -14,6 +14,8 @@ import tomllib
 import urllib.request
 from contextlib import closing
 
+import pull_agents
+
 HOME = Path.home()
 BASE = HOME / "Library/Application Support/Buildpool"
 ROOT = BASE / "operations"
@@ -175,9 +177,13 @@ def engine():
                     "systemctl is-active --quiet buildpool-egress && "
                     "ss -lnt | grep -q '10.87.0.1:3128' && "
                     "timeout 5 getent ahostsv4 registry-1.docker.io >/dev/null"], check=True, timeout=15)
+    dagger_query(HOME / ".local/state/buildpool/engine.sock")
+
+
+def dagger_query(socket):
     subprocess.run([str(BASE / "bin/dagger"), "query"], input=b"{version}\n",
                    cwd=ROOT, check=True, timeout=25, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                   env=dict(os.environ, _EXPERIMENTAL_DAGGER_RUNNER_HOST="unix://" + str(HOME / ".local/state/buildpool/engine.sock"),
+                   env=dict(os.environ, _EXPERIMENTAL_DAGGER_RUNNER_HOST="unix://" + str(socket),
                             DAGGER_NO_NAG="1"))
 
 
@@ -194,6 +200,7 @@ def health():
             ["/opt/homebrew/bin/tart", "get", "buildpool-golden-gate"], check=True, timeout=15,
             env=dict(os.environ, TART_HOME="/Volumes/Containers/buildpool-tart"),
             stdout=subprocess.DEVNULL)
+    checks.update(pull_agents.checks(AGENTS, dagger_query))
     for name, check in checks.items():
         try:
             check()
@@ -227,7 +234,7 @@ def health():
     return int(bool(errors))
 
 
-def agent(task, arguments, interval=None, environ=None):
+def agent(task, arguments, interval=None, environ=None, extra=None, restart=True):
     label = "dev.buildpool." + task
     plist = AGENTS / (label + ".plist")
     spec = dict(Label=label, ProgramArguments=arguments, RunAtLoad=True,
@@ -239,11 +246,16 @@ def agent(task, arguments, interval=None, environ=None):
         spec.update(KeepAlive=True, ThrottleInterval=15)
     if environ:
         spec["EnvironmentVariables"] = environ
+    spec.update(extra or {})
     domain = f"gui/{os.getuid()}"
     if plist.exists():
         old = plistlib.loads(plist.read_bytes())
         if old["ProgramArguments"][:2] != arguments[:2]:
             raise RuntimeError(f"another installation owns {label}")
+        # An unchanged job keeps running when asked to, rather than cancel its work.
+        if not restart and old == spec and subprocess.run(
+                ["launchctl", "print", domain + "/" + label], capture_output=True).returncode == 0:
+            return
         subprocess.run(["launchctl", "bootout", domain + "/" + label], capture_output=True)
     plist.write_bytes(plistlib.dumps(spec))
     subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
@@ -267,6 +279,8 @@ def install():
     for path in [ROOT, AGENTS, LOG]:
         path.mkdir(mode=0o700, exist_ok=True, parents=True)
     refresh_worker_scripts(Path(__file__).resolve().parent)
+    # services.py imports pull_agents.py, so that one goes first.
+    shutil.copy2(Path(pull_agents.__file__), ROOT / "pull_agents.py")
     shutil.copy2(__file__, ROOT / "services.py")
     shutil.copy2(ui / "serve.py", ROOT)
     shutil.copytree(ui / "static", ROOT / "static", dirs_exist_ok=True)
@@ -283,6 +297,8 @@ token_env = "BUILDPOOL_STUDIO_OBSERVER"
                 if any(BACKUPS.glob("controller-*.sqlite")):
                     break
                 time.sleep(1)
+    pull_agents.install(lambda task, arguments, extra: agent(task, arguments, extra=extra, restart=False),
+                        AGENTS, DB, Path(__file__).resolve().parent)
 
 
 if __name__ == "__main__":

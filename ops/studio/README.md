@@ -77,6 +77,57 @@ sends a local notification on changes in failed checks. Inspect
 `~/Library/Application Support/Buildpool/operations/health.json` for the
 timestamp and current errors and `~/Library/Logs/Buildpool` for service logs.
 
+## Pull agents for the cloud controller
+
+`services.py install` also manages the agents that serve the cloud controller
+from this Mac through its pull listener. Each agent slot runs as the
+LaunchAgent `dev.buildpool.pull-<agent>-<slot>`. It starts at login, restarts on
+failure and has 60 seconds to cancel its job and clean up when it stops.
+Logs are in `~/Library/Logs/Buildpool/pull-<agent>-<slot>.err.log`. Every
+agent runs `~/.local/bin/buildpool-ohio`, which install copies from
+`pull-agent.sh`. Install also installs `guest-dns.sh` and
+`pull-engine-check.sh` beside the agents' state in
+`~/.local/state/buildpool-ohio`.
+
+| Agent | Directory | Keychain items | Worker in `worker.toml` |
+| --- | --- | --- | --- |
+| `linux` | `~/.local/state/buildpool-ohio` | `dev.buildpool.ohio.worker`, `.submit` | `provider = "mac"`, `linux/arm64`, one slot, the `engine.sock` in that directory |
+| `macos` | `…/buildpool-ohio/macos` | `dev.buildpool.ohio.macos.worker`, `.submit` | `provider = "mac"`, `darwin/arm64`, `tart://buildpool-golden-gate`, at most two slots |
+| `aws` | `…/buildpool-ohio/aws` | `dev.buildpool.ohio.aws.worker`, `.submit` | `provider = "aws"`, `tailscale://<suffix>:<port>` and `[leased_egress] public_key` |
+
+The agents share the binary `~/.local/state/buildpool-ohio/buildpool`. Install
+skips them all until it exists. An agent is enrolled when its `worker.toml`
+and its worker Keychain item exist. Install runs one LaunchAgent per
+configured slot and says why it skips each other agent. The Linux agent starts the `bp-0jo` Colima
+profile, checks guest DNS and its pinned engine, and forwards the engine
+socket. The macOS agent uses the Tart home of the Studio controller. Install
+skips it while the Studio controller's configuration still has a
+`darwin/arm64` worker, or when that configuration cannot be read. Drain that worker
+and remove it from the configuration first.
+
+To enroll the macOS or AWS agent, the cloud controller's pull policy needs
+an identity for it with its own worker and submit credential hashes. The
+macOS identity is `"darwin/arm64"` and local; the AWS one has
+`"placement": "aws"`. See "Outbound Linux workers on a Mac" in the top-level
+README. Store each credential as a login Keychain item for the current
+account under the names above. Credentials are never written to disk, plists
+or logs. Write the agent's `worker.toml` with the worker's name, then run
+install.
+
+The controller's pull origin is set once, by `CONTROLLER` in
+`pull_agents.py`. Install writes it to `~/.local/state/buildpool-ohio/controller-url`,
+which the agents and the submitter read when they start. Submit with
+`buildpool-ohio [--agent macos|aws] run [options] -- command`, which uses
+the Linux agent by default. A slot whose LaunchAgent is unchanged keeps
+running across installs, so a new wrapper or origin reaches it at its next
+restart. Install retires the earlier hand-made `dev.buildpool.ohio`
+LaunchAgent, which cancels a job it is running, and keeps a copy of the
+previous wrapper as `buildpool-ohio.pre-bp-0jo.13`. It removes the
+LaunchAgents of slots or agents no longer enrolled. The health agent checks
+that each installed slot runs and is not quarantined by an `.unclean`
+marker. For the Linux agent it also queries the engine through the forwarded
+socket. The checks are named `pull_<agent>_<slot>`.
+
 ## Guest DNS
 
 Colima's own DNS setup binds a guest dnsmasq to the guest's DHCP address.

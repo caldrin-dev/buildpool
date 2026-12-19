@@ -77,7 +77,7 @@ class Studio(unittest.TestCase):
                    argv=["true"], env={}, output=None)
         tree = tart.snapshot(job, stage, [".env"])
         self.assertFalse((tree / ".env").exists())
-        request = dict(job=job, slot=1, scoped=["target"])
+        request = dict(job=job, slot=1, worktree=str(source), scoped=["target"])
         with patch.object(tart, "HOME", self.root):
             def cache():
                 return tart.mounts("buildpool-golden-gate", request, tree)
@@ -86,7 +86,8 @@ class Studio(unittest.TestCase):
             (tree / "main").write_text("changed")
             self.assertNotEqual(first, cache())
             (tree / "main").write_text("hello")
-            job["source"] += "-other"
+            # Caches follow the submitting worktree (PR 89), not the job's source path.
+            request["worktree"] += "-other"
             self.assertNotEqual(first, cache())
 
     def test_export_never_follows_guest_link_or_overwrites(self):
