@@ -82,7 +82,7 @@ impl Pool {
                 .await
                 {
                     Ok(Ok(inventory)) => {
-                        cloud = inventory.candidates;
+                        cloud = self.admitted(inventory.candidates, request);
                         cloud_problem =
                             (!inventory.problems.is_empty()).then(|| inventory.problems.join("; "));
                     }
@@ -389,6 +389,22 @@ impl Pool {
             dagger_session_ms: Some(dagger_session_ms),
             network_checks_ms: Some(milliseconds(checks_start.elapsed())),
         })
+    }
+
+    /// The inventory candidates this controller may run `request` on. An
+    /// entry kept for pull leases only never runs a controller job: the
+    /// controller may have no route to its engine.
+    pub(super) fn admitted(&self, candidates: Vec<Candidate>, request: &Request) -> Vec<Candidate> {
+        let aws = self.config.aws.as_ref();
+        candidates
+            .into_iter()
+            .filter(|candidate| {
+                candidate
+                    .target
+                    .as_ref()
+                    .is_none_or(|target| aws.is_some_and(|aws| fleet::admits(aws, request, target)))
+            })
+            .collect()
     }
 }
 

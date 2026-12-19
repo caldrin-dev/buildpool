@@ -183,6 +183,9 @@ pub struct AwsInstance {
     pub transport: Option<TransportKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale_dns_suffix: Option<String>,
+    /// Serve pull leases only: controller-run jobs never use this instance.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pull_leases_only: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -210,6 +213,9 @@ pub struct AwsFleet {
     /// Overrides the `[aws]` interruption queue of this Spot fleet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interruption_queue: Option<String>,
+    /// Serve pull leases only: controller-run jobs never use this fleet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pull_leases_only: bool,
 }
 
 /// How the controller reaches the engines of a managed worker.
@@ -297,6 +303,21 @@ impl AwsConfig {
                 || suffix.is_some()
                 || self.tailscale_dns_suffix.is_some(),
             "{name} uses transport = \"tailscale\" but neither it nor [aws] sets tailscale_dns_suffix"
+        );
+        Ok(())
+    }
+
+    /// A pull lease reaches its engine over Tailscale only, so an entry kept
+    /// for pull leases must be on Tailscale or nothing could ever use it.
+    fn validate_pull_leases_only(
+        name: &str,
+        pull_leases_only: bool,
+        transport: Transport<'_>,
+    ) -> Result<()> {
+        ensure!(
+            !pull_leases_only || matches!(transport, Transport::Tailscale(_)),
+            "{name} sets pull_leases_only but is reached over SSM; a pull lease needs \
+             Tailscale, so set transport = \"tailscale\" with a tailscale_dns_suffix"
         );
         Ok(())
     }
@@ -570,6 +591,11 @@ impl Config {
                     instance.transport,
                     instance.tailscale_dns_suffix.as_deref(),
                 )?;
+                AwsConfig::validate_pull_leases_only(
+                    &instance.name,
+                    instance.pull_leases_only,
+                    aws.instance_transport(instance),
+                )?;
                 if instance.slot_resources.is_some() {
                     validate_slot_ports(
                         instance.port,
@@ -603,6 +629,11 @@ impl Config {
                     &fleet.name,
                     fleet.transport,
                     fleet.tailscale_dns_suffix.as_deref(),
+                )?;
+                AwsConfig::validate_pull_leases_only(
+                    &fleet.name,
+                    fleet.pull_leases_only,
+                    aws.fleet_transport(fleet),
                 )?;
                 ensure!(
                     fleet.market == Market::Spot || fleet.interruption_queue.is_none(),

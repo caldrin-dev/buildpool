@@ -116,7 +116,13 @@ An identity with `"placement": "aws"` (optionally `"spot": true`) instead
 leases a slot on a configured fixed instance or fleet member. Its queued
 tickets count as AWS demand, so the controller scales out, keeps the
 instance up while leased and idle-stops it afterwards. Only instances and
-fleets on the Tailscale transport are leased. The agent stays the Dagger
+fleets on the Tailscale transport are leased; instances and fleets behind
+SSM keep serving controller-run jobs, Spot fleets included, and never hold
+back an identity's demand. An entry with `pull_leases_only = true` is leased
+to pull agents only: the controller never runs its own jobs there, for when
+it has no route to that engine. Its pull demand, scaling, idle stop and
+interruption handling are unchanged, and Buildpool rejects the flag on an
+entry behind SSM. The agent stays the Dagger
 client and drives the leased engine over Tailscale. Its config holds one
 worker with `provider = "aws"` and
 `engine = "tailscale://<suffix>:<base engine port>"`. The agent accepts only
@@ -429,7 +435,7 @@ For direct Tailscale transport, set `tailscale_dns_suffix` to your MagicDNS doma
 
 The bootstrap derives `buildpool-<instance-id>` from IMDSv2, enrolls through the instance role, and forwards tailnet TCP 1234 to the loopback Dagger port once the firewall and listener are ready. It checks the assigned name, tag, and forwarding configuration. Host TCP 1234 stays unused so stopping the endpoint service blocks new connections to Dagger. The worker keeps its identity on disk across stops and starts and can enroll again on boot if it needs login. If MagicDNS adds a suffix, free the expected name by removing or renaming the retired node, then rename the new node before retrying the endpoint service. Restrict the grant on `tag:buildpool-worker` to TCP 1234 from the controller. A tailnet peer with access to the Dagger engine has root-equivalent access on the worker. Omit both settings when provisioning a fresh SSM worker.
 
-One controller can hold capacity reached in different ways, such as a CI instance over SSM and development fleets over Tailscale. `[aws].tailscale_dns_suffix` is the default transport for every `[[aws.instances]]` and `[[aws.fleets]]` entry, and `[aws].interruption_queue` is the default queue for every Spot fleet. An entry overrides the transport with `transport = "ssm"`, with its own `tailscale_dns_suffix`, or with `transport = "tailscale"` to use the `[aws]` suffix. A Spot fleet can also set its own `interruption_queue`. Fixed instances and On-Demand fleets get no Spot notices, so they rely on no queue, and Buildpool rejects `interruption_queue` on an On-Demand fleet. Buildpool rejects an entry that sets both `transport = "ssm"` and a suffix, and `transport = "tailscale"` with no suffix anywhere. Every `interruption_queue` must be an SQS queue URL such as `https://sqs.us-east-2.amazonaws.com/123456789012/buildpool-interruptions`; an empty value, which earlier releases accepted, is now rejected, so remove the line instead. Entries without overrides behave exactly as before.
+One controller can hold capacity reached in different ways, such as a CI instance over SSM and development fleets over Tailscale. `[aws].tailscale_dns_suffix` is the default transport for every `[[aws.instances]]` and `[[aws.fleets]]` entry, and `[aws].interruption_queue` is the default queue for every Spot fleet. An entry overrides the transport with `transport = "ssm"`, with its own `tailscale_dns_suffix`, or with `transport = "tailscale"` to use the `[aws]` suffix. A Spot fleet can also set its own `interruption_queue`. Fixed instances and On-Demand fleets get no Spot notices, so they rely on no queue, and Buildpool rejects `interruption_queue` on an On-Demand fleet. Buildpool rejects an entry that sets both `transport = "ssm"` and a suffix, and `transport = "tailscale"` with no suffix anywhere. An entry on Tailscale can set `pull_leases_only = true` to serve only AWS pull leases (see [Outbound Linux workers on a Mac](#outbound-linux-workers-on-a-mac)); it defaults to `false`. Release 0.12 rejects the key as unknown, so remove `pull_leases_only` from the configuration before rolling a controller back to 0.12. Every `interruption_queue` must be an SQS queue URL such as `https://sqs.us-east-2.amazonaws.com/123456789012/buildpool-interruptions`; an empty value, which earlier releases accepted, is now rejected, so remove the line instead. Entries without overrides behave exactly as before.
 
 ### CPU and memory per EC2 slot
 

@@ -95,6 +95,7 @@ fn assigns_backlog_to_standby_when_running_slots_are_reserved() {
         idle_seconds: None,
         transport: None,
         tailscale_dns_suffix: None,
+        pull_leases_only: false,
     };
     let standby = AwsInstance {
         name: "standby".into(),
@@ -461,6 +462,73 @@ fn pull_demand_does_not_keep_an_ssm_entry_from_idling() {
     assert!(retire_idle(&slots, &worker, Some(0), &[pull], serves).unwrap());
 }
 
+/// An entry kept for pull leases counts only pull demand: it scales, waits for
+/// Spot and stays up for pull tickets as any Tailscale entry, never for push.
+#[test]
+fn a_pull_leases_only_entry_counts_only_pull_demand() {
+    let flag = |entry: &str| format!("{entry}pull_leases_only = true\n");
+    let config = aws_config(&[&flag(TAILSCALE_SPOT), &flag(TAILSCALE_ON_DEMAND)]);
+    let (spot, on_demand) = (&config.fleets[0], &config.fleets[1]);
+    // Pull demand behaves as on unflagged Tailscale fleets: Spot first, then
+    // On-Demand after the fallback age.
+    for (age, pull_demand) in [(0, [1, 0]), (600, [0, 1])] {
+        let push = aws_request(true, false, age);
+        let pull = aws_request(true, true, age);
+        // Push demand has no fleet left, so it waits for the SSM instance.
+        assert!(!spot_first(&config, &push), "age {age}");
+        assert_eq!(fleet_demand(&config, push.clone()), [0, 0], "age {age}");
+        assert!(!fleet_serves(&config, spot, &push));
+        assert!(!fleet_serves(&config, on_demand, &push));
+        assert!(spot_first(&config, &pull), "age {age}");
+        assert_eq!(
+            fleet_demand(&config, pull.clone()),
+            pull_demand,
+            "age {age}"
+        );
+        assert!(fleet_serves(&config, spot, &pull));
+    }
+    assert!(fleet_serves(
+        &config,
+        on_demand,
+        &aws_request(true, true, 600)
+    ));
+
+    let instance = crate::Config::parse(&format!(
+        "{}tailscale_dns_suffix = 'example.ts.net'\npull_leases_only = true\n",
+        AWS_HEAD.replace("transport = 'ssm'\n", "")
+    ))
+    .unwrap()
+    .aws
+    .unwrap();
+    let push = aws_request(false, false, 0);
+    let pull = aws_request(false, true, 0);
+    assert!(!instance_serves(&instance, &instance.instances[0], &push));
+    assert!(instance_serves(&instance, &instance.instances[0], &pull));
+
+    // Admission looks the flag up from the entry that produced the target.
+    let target = |id: &str, group: Option<&str>| Target {
+        id: id.into(),
+        market: Market::OnDemand,
+        port: 1234,
+        slot_resources: None,
+        capacity_requested_ms: None,
+        fallback_after_seconds: None,
+        fleet: group.map(|group| FleetMembership {
+            group: group.into(),
+            launch_template: None,
+        }),
+    };
+    let fixed = target("i-00000000000000001", None);
+    assert!(!admits(&instance, &push, &fixed));
+    assert!(admits(&instance, &pull, &fixed));
+    let member = target("i-0000000000000000a", Some("ts-on-demand"));
+    assert!(!admits(&config, &push, &member));
+    // The unflagged SSM instance and a target gone from the configuration
+    // stay candidates; the latter fails at connection as before.
+    assert!(admits(&config, &push, &fixed));
+    assert!(admits(&config, &push, &target("i-0000000000000000b", None)));
+}
+
 #[test]
 fn idle_retirement_and_aws_drain_preserve_active_leases() {
     let directory = tempfile::tempdir().unwrap();
@@ -513,4 +581,37 @@ fn starts_one_worker_from_zero_and_accounts_for_pending_slots() {
     assert_eq!(starting.scale_target(9, 10, 20), 1);
     assert_eq!(starting.scale_target(9, 25, 20), 2);
     assert_eq!(starting.scale_target(1000, 25, 20), 4);
+}
+
+/// A controller-run job fails fast when every AWS entry for its platform
+/// serves pull leases only; a pull lease and an unflagged entry still count.
+#[test]
+fn a_platform_with_only_pull_leases_only_entries_is_unsupported_for_controller_jobs() {
+    let flag = |entry: &str| format!("{entry}pull_leases_only = true\n");
+    let tailscale_head = AWS_HEAD.replace("transport = 'ssm'\n", "");
+    let parse = |head: &str, fleets: &[&str]| {
+        crate::Config::parse(&format!("{head}{}", fleets.concat()))
+            .unwrap()
+            .aws
+            .unwrap()
+    };
+    let flagged_head = flag(&tailscale_head);
+    let only_flagged = parse(
+        &flagged_head,
+        &[&flag(TAILSCALE_SPOT), &flag(TAILSCALE_ON_DEMAND)],
+    );
+    for spot in [false, true] {
+        assert!(!supports(&only_flagged, &aws_request(spot, false, 0)));
+        assert!(supports(&only_flagged, &aws_request(spot, true, 0)));
+    }
+    // One unflagged fleet, an SSM instance or an unflagged instance is enough.
+    let unflagged_fleet = parse(&flagged_head, &[&flag(TAILSCALE_SPOT), TAILSCALE_ON_DEMAND]);
+    assert!(supports(&unflagged_fleet, &aws_request(false, false, 0)));
+    let ssm_instance = parse(AWS_HEAD, &[&flag(TAILSCALE_ON_DEMAND)]);
+    assert!(supports(&ssm_instance, &aws_request(false, false, 0)));
+    let unflagged_instance = parse(&tailscale_head, &[&flag(TAILSCALE_ON_DEMAND)]);
+    assert!(supports(&unflagged_instance, &aws_request(false, false, 0)));
+    // A flagged Spot fleet alone gives an On-Demand request nothing either.
+    let spot_only = parse(&flagged_head, &[&flag(TAILSCALE_SPOT)]);
+    assert!(!supports(&spot_only, &aws_request(false, false, 0)));
 }

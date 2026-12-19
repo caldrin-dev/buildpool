@@ -197,6 +197,84 @@ fn unset_overrides_stay_out_of_the_serialized_config() {
 }
 
 #[test]
+fn pull_leases_only_needs_a_tailscale_entry() {
+    let flag = "pull_leases_only = true";
+    let suffix = "tailscale_dns_suffix = 'example.ts.net'";
+    // Unset, the flag defaults to false.
+    let plain = aws(&single(suffix, "", "spot", ""));
+    assert!(!plain.instances[0].pull_leases_only && !plain.fleets[0].pull_leases_only);
+    // On Tailscale through the [aws] default or the entry's own override.
+    let flagged = aws(&single(suffix, flag, "spot", flag));
+    assert!(flagged.instances[0].pull_leases_only && flagged.fleets[0].pull_leases_only);
+    let own = aws(&single(
+        "",
+        &format!("{flag}\n{suffix}"),
+        "on-demand",
+        &format!("{flag}\ntransport = 'tailscale'\n{suffix}"),
+    ));
+    assert!(own.instances[0].pull_leases_only && own.fleets[0].pull_leases_only);
+    // Behind SSM, by default or by override, nothing could use the entry.
+    for (contents, name) in [
+        (single("", flag, "spot", ""), "builder"),
+        (single("", "", "spot", flag), "pool"),
+        (
+            single(suffix, &format!("{flag}\ntransport = 'ssm'"), "spot", ""),
+            "builder",
+        ),
+        (
+            single(
+                suffix,
+                "",
+                "on-demand",
+                &format!("{flag}\ntransport = 'ssm'"),
+            ),
+            "pool",
+        ),
+    ] {
+        let error = rejection(&contents);
+        assert!(
+            error.contains(&format!(
+                "{name} sets pull_leases_only but is reached over SSM"
+            )),
+            "{error}"
+        );
+    }
+}
+
+/// The controller keeps config TOML as applied, and aws-inventory.json embeds
+/// the parsed form: both carry the flag back unchanged. The controller database
+/// exists only with the `engine` feature.
+#[cfg(feature = "engine")]
+#[test]
+fn pull_leases_only_round_trips_through_config_history_and_the_inventory() {
+    let suffix = "tailscale_dns_suffix = 'example.ts.net'";
+    let flagged = single(
+        suffix,
+        "pull_leases_only = true",
+        "spot",
+        "pull_leases_only = true",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let database = crate::controller::Database::open(
+        &dir.path().join("controller.sqlite"),
+        &single(suffix, "", "spot", ""),
+    )
+    .unwrap();
+    let current = database.config().unwrap();
+    database
+        .replace_config(current.version, &flagged)
+        .unwrap()
+        .unwrap();
+    let applied = aws(&database.config().unwrap().toml);
+    assert_eq!(applied, aws(&flagged));
+    let json = serde_json::to_value(&applied).unwrap();
+    assert_eq!(json["instances"][0]["pull_leases_only"], true);
+    assert_eq!(json["fleets"][0]["pull_leases_only"], true);
+    let round_trip: AwsConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(round_trip, applied);
+}
+
+#[test]
 fn accepts_sqs_queue_urls() {
     for queue in [
         CI_QUEUE,
