@@ -445,17 +445,21 @@ fn the_local_status_says_how_the_controller_ended_the_job() {
             status: "queued".into(),
             outcome: None,
             error: None,
+            timing: None,
         }
     );
     db.expire_pull(|| now_ms() + 86_400_000).unwrap();
+    let late = status("late");
+    assert_eq!(late.status, "failed");
+    assert_eq!(late.outcome, Some(Outcome::QueueDeadline));
     assert_eq!(
-        status("late"),
-        LocalStatus {
-            status: "failed".into(),
-            outcome: Some(Outcome::QueueDeadline),
-            error: Some("job exceeded its queue deadline".into()),
-        }
+        late.error.as_deref(),
+        Some("job exceeded its queue deadline")
     );
+    // The job never started, so its whole wait is queue time and nothing synced.
+    let timing = late.timing.unwrap();
+    assert!(timing.queue_ms.unwrap() >= 86_400_000);
+    assert_eq!(timing.source_sync_ms, None);
     db.submit_local(WORKER, &ticket("ran"), None).unwrap();
     let lease = db
         .claim_pull(WORKER, &poll("a"), 1, now_ms)
@@ -463,9 +467,15 @@ fn the_local_status_says_how_the_controller_ended_the_job() {
         .unwrap();
     let mut failed = completion(lease);
     failed.exit_code = None;
+    failed.timing.source_sync_ms = Some(1234);
     assert!(db.complete_pull(WORKER, &failed, now_ms).unwrap());
     let ran = status("ran");
     assert_eq!(ran.status, "failed");
     assert_eq!(ran.outcome, Some(Outcome::InfrastructureError));
+    let timing = ran.timing.unwrap();
+    assert_eq!(timing.source_sync_ms, Some(1234));
+    // Claimed and completed within moments of submission, plus the worker's
+    // own reported queue (zero in this fixture): far below a minute.
+    assert!(timing.queue_ms.unwrap() < 60_000);
     assert!(db.local_status(WORKER, &ticket("gone")).unwrap().is_none());
 }

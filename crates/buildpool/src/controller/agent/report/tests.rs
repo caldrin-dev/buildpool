@@ -61,7 +61,7 @@ async fn a_command_that_exits_zero_succeeded() -> Result<()> {
         serde_json::to_value(&report)?,
         serde_json::json!({
             "id": 21, "status": "succeeded", "exit_code": 0, "outcome": "succeeded",
-            "error": null, "worker": "pull:studio", "attempt": 2,
+            "error": null, "worker": "pull:studio", "attempt": 2, "timing": null,
         })
     );
     Ok(())
@@ -74,7 +74,7 @@ async fn a_nonzero_exit_is_a_failed_command() -> Result<()> {
         serde_json::to_value(&report)?,
         serde_json::json!({
             "id": 21, "status": "failed", "exit_code": 3, "outcome": "failed",
-            "error": null, "worker": "pull:studio", "attempt": 2,
+            "error": null, "worker": "pull:studio", "attempt": 2, "timing": null,
         })
     );
     Ok(())
@@ -106,7 +106,7 @@ async fn execution_failures_keep_the_outcome_the_attempt_recorded() -> Result<()
                 serde_json::to_value(&report)?,
                 serde_json::json!({
                     "id": 21, "status": "failed", "exit_code": null, "outcome": outcome,
-                    "error": error, "worker": null, "attempt": null,
+                    "error": error, "worker": null, "attempt": null, "timing": null,
                 }),
                 "{outcome}"
             );
@@ -157,7 +157,7 @@ async fn a_controller_side_end_reports_its_own_outcome_at_once() -> Result<()> {
         serde_json::to_value(&report)?,
         serde_json::json!({
             "id": 21, "status": "failed", "exit_code": null, "outcome": "queue_deadline",
-            "error": "job exceeded its queue deadline", "worker": null, "attempt": null,
+            "error": "job exceeded its queue deadline", "worker": null, "attempt": null, "timing": null,
         })
     );
     let report = end_with(
@@ -223,13 +223,81 @@ async fn an_untagged_or_legacy_failure_is_an_infrastructure_failure() -> Result<
 }
 
 #[tokio::test]
+async fn the_report_carries_the_timing_the_controller_recorded() -> Result<()> {
+    let cases = [
+        (
+            serde_json::json!({"queue_ms": 4200, "source_sync_ms": 310}),
+            serde_json::json!({"queue_ms": 4200, "source_sync_ms": 310}),
+        ),
+        (
+            serde_json::json!({"queue_ms": 90000, "source_sync_ms": null}),
+            serde_json::json!({"queue_ms": 90000, "source_sync_ms": null}),
+        ),
+        // Nothing observed reads as no timing at all.
+        (
+            serde_json::json!({"queue_ms": null, "source_sync_ms": null}),
+            serde_json::Value::Null,
+        ),
+        (serde_json::Value::Null, serde_json::Value::Null),
+    ];
+    for (recorded, expected) in cases {
+        let reply = serde_json::json!({
+            "status": "failed", "outcome": "queue-deadline",
+            "error": "job exceeded its queue deadline", "timing": recorded,
+        });
+        let report = end_with(reply, |_| Ok(())).await?;
+        assert_eq!(serde_json::to_value(&report)?["timing"], expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_completed_job_reports_the_timing_of_its_terminal_reply() -> Result<()> {
+    let reply = serde_json::json!({
+        "status": "succeeded", "outcome": "passed", "error": null,
+        "timing": {"queue_ms": 4200, "source_sync_ms": 310},
+    });
+    let report = end_with(reply, |dir| {
+        fs::write(dir.join("artifact"), "built")?;
+        command(dir, 0)
+    })
+    .await?;
+    assert_eq!(
+        serde_json::to_value(&report)?,
+        serde_json::json!({
+            "id": 21, "status": "succeeded", "exit_code": 0, "outcome": "succeeded",
+            "error": null, "worker": "pull:studio", "attempt": 2,
+            "timing": {"queue_ms": 4200, "source_sync_ms": 310},
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreadable_status_leaves_the_timing_null() -> Result<()> {
+    let reply = serde_json::json!({
+        "status": "surprising", "outcome": null, "error": null,
+        "timing": {"queue_ms": 4200, "source_sync_ms": 310},
+    });
+    let report = end_with(reply, |_| Ok(())).await?;
+    assert_eq!(
+        serde_json::to_value(&report)?,
+        serde_json::json!({
+            "id": 21, "status": "unknown", "exit_code": null, "outcome": "infrastructure",
+            "error": "unknown job status", "worker": null, "attempt": null, "timing": null,
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_cancelled_job_has_no_exit_code() -> Result<()> {
     let report = end("cancelled", |_| Ok(())).await?;
     assert_eq!(
         serde_json::to_value(&report)?,
         serde_json::json!({
             "id": 21, "status": "cancelled", "exit_code": null, "outcome": "cancelled",
-            "error": null, "worker": null, "attempt": null,
+            "error": null, "worker": null, "attempt": null, "timing": null,
         })
     );
     Ok(())

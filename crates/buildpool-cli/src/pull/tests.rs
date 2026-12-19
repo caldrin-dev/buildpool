@@ -9,6 +9,7 @@ fn report(outcome: PullOutcome, exit_code: Option<u8>, error: Option<&str>) -> P
         error: error.map(Into::into),
         worker: None,
         attempt: None,
+        timing: None,
     }
 }
 
