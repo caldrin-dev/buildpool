@@ -114,11 +114,11 @@ forward drops, after removing the socket file the dead forward left behind.
 Slots only wait for that socket to accept a connection (up to 15 minutes, which
 covers a cold Colima start): they never start, check or restart the VM or the
 engine, so a slot that stops or restarts never touches the other slots' jobs.
-Each slot also watches the socket while its worker runs and, when it stops
-accepting, sends the worker SIGTERM (the drain and cancel path, within the
-60-second exit timeout); launchd then restarts the slot into the wait. A restart
-of the engine agent therefore cuts the jobs that run at the time, and a slot
-leases nothing while the engine is down, apart from the two-second poll gap. Install starts the engine
+Once a slot's worker runs, the slot only passes signals and the exit code
+through. The worker (Buildpool 0.13.0 or later) leases new work only while the
+engine answers an HTTP/2 probe, and jobs already running keep their leases
+through an engine blip. A restart of the engine agent still cuts the jobs that
+run at the time, because the engine itself goes away. Install starts the engine
 agent before the slots whenever the Linux agent is enrolled and runs, keeps it
 when the slot count changes, and removes it, after the slots, when
 `worker.toml` is removed. Health checks it once, as `pull_linux_engine`, and
