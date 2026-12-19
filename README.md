@@ -153,11 +153,6 @@ the job's queue deadline; if every slot stays held, the job fails with an
 error that names each held slot and the clone its holder recorded. An agent
 leases no work on a held slot, and treats a lock it cannot read as held. An
 older controller takes no such locks.
-A pull agent whose worker uses a local `unix://` engine probes that socket
-before each poll. While it refuses connections, the agent leases nothing, logs
-the outage once, retries every 5 seconds, and logs once when the engine is back.
-Jobs already running keep their leases. Tart and leased AWS workers have no
-engine to probe before a lease exists, so they poll as before.
 Remove darwin identities before rolling a controller back to a version
 without them, which rejects them.
 
@@ -178,6 +173,16 @@ is locked locally. Renewals stop on cancellation or lease loss. If cleanup
 is uncertain, the slot stays quarantined. Verify the dedicated engine is
 idle and the old worker has exited before clearing its `.unclean` marker.
 Use the maintenance API with the name `pull:studio` to drain the example worker.
+
+A worker whose engine is a local `unix://` socket checks that the engine
+answers before it polls: it opens an HTTP/2 connection and waits up to 2
+seconds for the engine's SETTINGS frame, so an SSH forward that accepts but
+cannot reach the engine counts as down. While the engine does not answer, the
+slot leases nothing, logs the outage once, retries every 5 seconds, and logs
+once when the engine is back. An answer holds for 5 seconds, so an idle slot
+opens at most one engine connection per 5 seconds. Jobs already running keep
+their leases. Tart and leased AWS workers have no engine to probe before a
+lease exists, so they poll as before.
 
 Pull jobs require supported snapshot filters. A foreground job needs its live
 submitter; a detached or keyed job does not.

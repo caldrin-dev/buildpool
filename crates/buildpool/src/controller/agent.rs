@@ -164,6 +164,14 @@ pub async fn submit(
     }
 }
 
+/// Sleeps for `period`, or less once the agent is stopping.
+async fn pause(period: Duration, stopping: &CancellationToken) {
+    tokio::select! {
+        () = sleep(period) => {}
+        () = stopping.cancelled() => {}
+    }
+}
+
 /// Poll only while this physical slot is locked and available. One process
 /// owns one slot, allowing independent drain and restart.
 pub async fn serve(
@@ -193,11 +201,12 @@ pub async fn serve(
             }
             // Probe before reserving or polling, so a dead engine leases
             // nothing. Jobs already running keep renewing in `assigned`.
-            if !gate.ready().await {
-                tokio::select! {
-                    () = sleep(engine_gate::BACKOFF) => {}
-                    () = stopping.cancelled() => {}
-                }
+            let ready = tokio::select! {
+                ready = gate.ready() => ready,
+                () = stopping.cancelled() => return Ok(()),
+            };
+            if !ready {
+                pause(engine_gate::BACKOFF, &stopping).await;
                 return Ok(());
             }
             if let Some(slot) = pool.reserve_local(worker, number)? {
@@ -218,7 +227,7 @@ pub async fn serve(
                     return Ok::<_, anyhow::Error>(());
                 }
             }
-            sleep(Duration::from_secs(1)).await;
+            pause(Duration::from_secs(1), &stopping).await;
             Ok(())
         };
         tokio::pin!(next);

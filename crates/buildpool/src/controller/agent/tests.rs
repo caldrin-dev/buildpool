@@ -282,9 +282,9 @@ async fn worker_releases_the_slot_but_withholds_unaccepted_results() -> Result<(
     let spool = spool::root(&root)?;
     // The external engine fails to connect. Even that failure needs an
     // acknowledged receipt before the submitter can consume its diagnostic.
-    // The engine socket accepts connections, so the agent leases.
+    // The engine socket answers the probe, so the agent leases.
     let socket = root.join("engine.sock");
-    let _engine = std::os::unix::net::UnixListener::bind(&socket)?;
+    let _engine = engine_gate::answering_engine(&socket)?;
     let pool = Pool::new(
         Config::parse(&CONFIG.replace("/tmp/test-engine.sock", &socket.display().to_string()))?,
         &root,
@@ -499,7 +499,7 @@ async fn an_agent_polls_only_while_its_engine_is_reachable() -> Result<()> {
         assert_eq!(polls.load(Ordering::SeqCst), 0);
         // The engine returns and polling resumes.
         fs::remove_file(&socket)?;
-        let _engine = tokio::net::UnixListener::bind(&socket)?;
+        let _engine = engine_gate::answering_engine(&socket)?;
         timeout(Duration::from_secs(5), async {
             while polls.load(Ordering::SeqCst) == 0 {
                 sleep(Duration::from_millis(20)).await;
@@ -512,4 +512,32 @@ async fn an_agent_polls_only_while_its_engine_is_reachable() -> Result<()> {
     let (served, driven) = tokio::join!(agent, drive);
     served?;
     driven
+}
+
+#[tokio::test]
+async fn an_agent_stops_without_waiting_out_an_engine_probe() -> Result<()> {
+    let state = tempfile::tempdir()?;
+    let socket = state.path().join("engine.sock");
+    // Accepts into its backlog and never answers, so each probe runs to its
+    // two-second timeout.
+    let _silent = tokio::net::UnixListener::bind(&socket)?;
+    let config = CONFIG.replace("/tmp/test-engine.sock", &socket.display().to_string());
+    let pool = Pool::new(
+        Config::parse(&config)?,
+        state.path(),
+        PathBuf::from("dagger"),
+    )?;
+    let (client, polls) = counting_controller().await?;
+    let stop = CancellationToken::new();
+    let agent = serve(&client, &pool, state.path(), 1, stop.cancelled());
+    let drive = async {
+        sleep(Duration::from_millis(200)).await;
+        stop.cancel();
+        Instant::now()
+    };
+    let (served, stopped) = tokio::join!(agent, drive);
+    served?;
+    assert!(stopped.elapsed() < Duration::from_millis(500));
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+    Ok(())
 }
