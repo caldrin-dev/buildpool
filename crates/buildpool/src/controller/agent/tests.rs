@@ -1,6 +1,10 @@
 use super::*;
 use crate::{Config, ContainerSource, Job, Network, Networks, Output, RunOptions, Timing};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicU64},
+};
 
 const CONFIG: &str = r#"default_platform = "linux/arm64"
 [[workers]]
@@ -278,8 +282,11 @@ async fn worker_releases_the_slot_but_withholds_unaccepted_results() -> Result<(
     let spool = spool::root(&root)?;
     // The external engine fails to connect. Even that failure needs an
     // acknowledged receipt before the submitter can consume its diagnostic.
+    // The engine socket accepts connections, so the agent leases.
+    let socket = root.join("engine.sock");
+    let _engine = std::os::unix::net::UnixListener::bind(&socket)?;
     let pool = Pool::new(
-        Config::parse(CONFIG)?,
+        Config::parse(&CONFIG.replace("/tmp/test-engine.sock", &socket.display().to_string()))?,
         &root,
         PathBuf::from("/usr/bin/false"),
     )?;
@@ -435,4 +442,74 @@ fn only_abandoned_spools_are_reclaimed() -> Result<()> {
     spool::reap(&root)?;
     assert!(!dir.exists());
     Ok(())
+}
+
+/// A loopback controller that answers every poll with "no work" and counts them.
+async fn counting_controller() -> Result<(PullClient, Arc<AtomicU64>)> {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/", listener.local_addr()?);
+    let polls = Arc::new(AtomicU64::new(0));
+    let seen = polls.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buffer = [0_u8; 8192];
+                let Ok(read) = stream.read(&mut buffer).await else {
+                    return;
+                };
+                if buffer[..read].starts_with(b"POST /v1/worker/poll") {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\nnull",
+                    )
+                    .await;
+            });
+        }
+    });
+    Ok((PullClient::new(&url, &"a".repeat(64))?, polls))
+}
+
+#[tokio::test]
+async fn an_agent_polls_only_while_its_engine_is_reachable() -> Result<()> {
+    let state = tempfile::tempdir()?;
+    let socket = state.path().join("engine.sock");
+    let config = CONFIG.replace("/tmp/test-engine.sock", &socket.display().to_string());
+    let pool = Pool::new(
+        Config::parse(&config)?,
+        state.path(),
+        PathBuf::from("dagger"),
+    )?;
+    let (client, polls) = counting_controller().await?;
+    let stop = CancellationToken::new();
+    let agent = serve(&client, &pool, state.path(), 1, stop.cancelled());
+    let drive = async {
+        // Absent socket: several backoff periods pass without a poll.
+        sleep(Duration::from_millis(400)).await;
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+        // A stale socket file refuses connections too.
+        drop(std::os::unix::net::UnixListener::bind(&socket)?);
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+        // The engine returns and polling resumes.
+        fs::remove_file(&socket)?;
+        let _engine = tokio::net::UnixListener::bind(&socket)?;
+        timeout(Duration::from_secs(5), async {
+            while polls.load(Ordering::SeqCst) == 0 {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        stop.cancel();
+        Ok::<_, anyhow::Error>(())
+    };
+    let (served, driven) = tokio::join!(agent, drive);
+    served?;
+    driven
 }

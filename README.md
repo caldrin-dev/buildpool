@@ -153,6 +153,11 @@ the job's queue deadline; if every slot stays held, the job fails with an
 error that names each held slot and the clone its holder recorded. An agent
 leases no work on a held slot, and treats a lock it cannot read as held. An
 older controller takes no such locks.
+A pull agent whose worker uses a local `unix://` engine probes that socket
+before each poll. While it refuses connections, the agent leases nothing, logs
+the outage once, retries every 5 seconds, and logs once when the engine is back.
+Jobs already running keep their leases. Tart and leased AWS workers have no
+engine to probe before a lease exists, so they poll as before.
 Remove darwin identities before rolling a controller back to a version
 without them, which rejects them.
 

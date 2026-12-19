@@ -22,6 +22,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 mod durable;
+mod engine_gate;
 mod logs;
 mod remote;
 mod spool;
@@ -177,6 +178,7 @@ pub async fn serve(
     let durable = spool::durable_root(state)?;
     spool::advertise_durable(&root)?;
     let stopping = CancellationToken::new();
+    let mut gate = engine_gate::EngineGate::new(worker);
     let mut cleanup = Instant::now();
     tokio::pin!(shutdown);
     loop {
@@ -187,6 +189,15 @@ pub async fn serve(
         }
         let next = async {
             if stopping.is_cancelled() {
+                return Ok(());
+            }
+            // Probe before reserving or polling, so a dead engine leases
+            // nothing. Jobs already running keep renewing in `assigned`.
+            if !gate.ready().await {
+                tokio::select! {
+                    () = sleep(engine_gate::BACKOFF) => {}
+                    () = stopping.cancelled() => {}
+                }
                 return Ok(());
             }
             if let Some(slot) = pool.reserve_local(worker, number)? {
