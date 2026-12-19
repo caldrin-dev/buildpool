@@ -98,6 +98,49 @@ pub struct Completion {
     pub timing: crate::Timing,
 }
 
+/// A local job's state with how the controller ended it. Served by
+/// `/v1/local/status?detail=true`; a controller older than this answers that
+/// request with the bare status string, which reads as no outcome.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LocalStatus {
+    pub status: String,
+    /// The outcome the controller recorded for the job's attempt, once it
+    /// is terminal. An outcome this client does not know reads as none.
+    #[serde(default, deserialize_with = "known_outcome")]
+    pub outcome: Option<crate::Outcome>,
+    /// The controller's error for a job that ended without a result.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+fn known_outcome<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<crate::Outcome>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+/// Both shapes of a `/v1/local/status?detail=true` reply.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StatusReply {
+    Detail(LocalStatus),
+    Bare(String),
+}
+
+impl From<StatusReply> for LocalStatus {
+    fn from(reply: StatusReply) -> Self {
+        match reply {
+            StatusReply::Detail(status) => status,
+            StatusReply::Bare(status) => Self {
+                status,
+                outcome: None,
+                error: None,
+            },
+        }
+    }
+}
+
 use anyhow::{Result, ensure};
 use reqwest::Url;
 
@@ -224,6 +267,13 @@ impl PullClient {
 
     pub async fn status(&self, ticket: &LocalTicket) -> Result<String> {
         self.post("/v1/local/status", ticket).await
+    }
+
+    /// The job's state with the controller's outcome and error, which an
+    /// older controller does not report.
+    pub async fn local_status(&self, ticket: &LocalTicket) -> Result<LocalStatus> {
+        let reply: StatusReply = self.post("/v1/local/status?detail=true", ticket).await?;
+        Ok(reply.into())
     }
 
     pub async fn cancel(&self, ticket: &LocalTicket) -> Result<bool> {

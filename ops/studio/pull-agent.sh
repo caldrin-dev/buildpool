@@ -3,7 +3,7 @@
 # copies this file to ~/.local/bin/buildpool-ohio; edit it here.
 #   buildpool-ohio [--agent linux|macos|aws] run [run options] -- COMMAND
 #   buildpool-ohio [--agent linux|macos|aws] logs [logs options] ID
-#   buildpool-ohio [--agent linux|macos|aws] watch [--timings] ID
+#   buildpool-ohio [--agent linux|macos|aws] watch [--timings|--json] ID
 #   buildpool-ohio [--agent linux|macos|aws] cancel ID
 #   buildpool-ohio [--agent linux|macos|aws] worker [SLOT]   (LaunchAgents)
 #   buildpool-ohio --agent linux engine PROFILE CONTAINER     (LaunchAgent, with PATH and COLIMA_HOME)

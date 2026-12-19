@@ -136,6 +136,28 @@ fn changed_snapshot_or_manifest_cannot_be_consumed() -> Result<()> {
 }
 
 #[test]
+fn a_receipt_for_a_submitter_that_removed_its_spool_is_not_an_error() -> Result<()> {
+    let tmp = fixture()?;
+    let root = tmp.path().canonicalize()?;
+    let spool = spool::root(&root)?;
+    let pending = spool::Pending::stage(
+        &spool,
+        submission(&root),
+        "linux/arm64".into(),
+        60_000,
+        false,
+    )?;
+    let dir = spool.join(&pending.ticket.handle);
+    super::receipt(&dir, Some(0))?;
+    assert!(spool::acknowledged(&dir));
+    // The foreground submitter returns and drops its spool.
+    drop(pending);
+    assert!(!dir.exists());
+    super::receipt(&dir, Some(0))?;
+    Ok(())
+}
+
+#[test]
 fn publication_requires_matching_success_and_never_clobbers() -> Result<()> {
     let tmp = fixture()?;
     let root = tmp.path().canonicalize()?;
@@ -374,7 +396,14 @@ impl Controller {
     }
 }
 
+/// A fake controller from before outcome details: every status request gets
+/// the bare string.
 pub(super) async fn controller(status: &'static str) -> Result<Controller> {
+    controller_replying(serde_json::json!(status)).await
+}
+
+/// A fake controller that answers every status request with `reply`.
+pub(super) async fn controller_replying(reply: serde_json::Value) -> Result<Controller> {
     use axum::{Json, Router, routing::post};
     use std::sync::{
         Arc,
@@ -403,7 +432,7 @@ pub(super) async fn controller(status: &'static str) -> Result<Controller> {
                 }
             }),
         )
-        .route("/v1/local/status", post(async move || Json(status)))
+        .route("/v1/local/status", post(async move || Json(reply)))
         .route("/v1/local/cancel", post(async || Json(true)));
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", socket.local_addr()?);

@@ -431,3 +431,41 @@ fn queue_deadline_excludes_controller_pause_and_applies_without_polls() {
     assert!(attempt.timing.connection_ms.is_none());
     assert!(attempt.worker.is_none());
 }
+
+#[test]
+fn the_local_status_says_how_the_controller_ended_the_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("db"), CONFIG).unwrap();
+    let status = |handle: &str| db.local_status(WORKER, &ticket(handle)).unwrap().unwrap();
+    db.submit_local(WORKER, &ticket("late"), None).unwrap();
+    // A job still waiting has no outcome yet.
+    assert_eq!(
+        status("late"),
+        LocalStatus {
+            status: "queued".into(),
+            outcome: None,
+            error: None,
+        }
+    );
+    db.expire_pull(|| now_ms() + 86_400_000).unwrap();
+    assert_eq!(
+        status("late"),
+        LocalStatus {
+            status: "failed".into(),
+            outcome: Some(Outcome::QueueDeadline),
+            error: Some("job exceeded its queue deadline".into()),
+        }
+    );
+    db.submit_local(WORKER, &ticket("ran"), None).unwrap();
+    let lease = db
+        .claim_pull(WORKER, &poll("a"), 1, now_ms)
+        .unwrap()
+        .unwrap();
+    let mut failed = completion(lease);
+    failed.exit_code = None;
+    assert!(db.complete_pull(WORKER, &failed, now_ms).unwrap());
+    let ran = status("ran");
+    assert_eq!(ran.status, "failed");
+    assert_eq!(ran.outcome, Some(Outcome::InfrastructureError));
+    assert!(db.local_status(WORKER, &ticket("gone")).unwrap().is_none());
+}

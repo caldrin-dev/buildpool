@@ -7,10 +7,10 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, Query, Request, State},
     http::{StatusCode, header::AUTHORIZATION},
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::post,
 };
 use serde::Deserialize;
@@ -292,18 +292,32 @@ async fn submit(
     }
 }
 
+#[derive(Deserialize)]
+struct StatusQuery {
+    #[serde(default)]
+    detail: bool,
+}
+
+/// The bare status string, or with `?detail=true` the
+/// [`LocalStatus`](crate::controller::pull::LocalStatus) object
+/// that also says how the controller ended the job. Clients that predate it
+/// never ask for the object.
 async fn status(
     State(app): State<App>,
     Extension(id): Principal,
+    Query(query): Query<StatusQuery>,
     Json(ticket): Json<LocalTicket>,
-) -> ApiResult<Json<String>> {
+) -> ApiResult<Response> {
     id.ticket(&ticket)?;
-    Ok(Json(
-        app.database
-            .local_job(&id.name, &ticket, false)?
-            .ok_or_else(not_found)?
-            .status,
-    ))
+    let status = app
+        .database
+        .local_status(&id.name, &ticket)?
+        .ok_or_else(not_found)?;
+    Ok(if query.detail {
+        Json(status).into_response()
+    } else {
+        Json(status.status).into_response()
+    })
 }
 
 async fn cancel(

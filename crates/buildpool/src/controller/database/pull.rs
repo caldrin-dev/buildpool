@@ -8,7 +8,7 @@ use crate::{
     Attempt, JobResult, Market, Outcome, Provider, Timing,
     controller::{
         JobView, StorageResult,
-        pull::{Completion, LEASE_MS, Lease, LocalTicket, Poll, Remote},
+        pull::{Completion, LEASE_MS, Lease, LocalStatus, LocalTicket, Poll, Remote},
     },
 };
 use anyhow::{Result, anyhow, ensure};
@@ -115,6 +115,43 @@ impl Database {
             self.notify().notify_waiters();
         }
         Ok(view)
+    }
+
+    /// The job's state and, once it is terminal, the outcome and error the
+    /// controller recorded for it.
+    pub(crate) fn local_status(
+        &self,
+        worker: &str,
+        ticket: &LocalTicket,
+    ) -> Result<Option<LocalStatus>> {
+        let Some(job) = self.local_job(worker, ticket, false)? else {
+            return Ok(None);
+        };
+        if !job.is_terminal() {
+            return Ok(Some(LocalStatus {
+                status: job.status,
+                outcome: None,
+                error: None,
+            }));
+        }
+        // The transaction that ended the job also recorded its one attempt.
+        let outcome = self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT outcome FROM attempts WHERE job_id=?1 ORDER BY number DESC LIMIT 1",
+                    [job.id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten())
+        })?;
+        Ok(Some(LocalStatus {
+            status: job.status,
+            outcome: outcome.and_then(|outcome| {
+                serde_json::from_value(serde_json::Value::String(outcome)).ok()
+            }),
+            error: job.error,
+        }))
     }
 
     // The lock and SQLite write transaction may both block. Evaluate the

@@ -410,7 +410,16 @@ async fn pull_listener_scopes_claims_and_receipts_to_authenticated_worker() {
     };
     assert!(!other.complete(&receipt).await.unwrap());
     assert!(worker.complete(&receipt).await.unwrap());
+    // Older clients get the bare string; newer ones ask for the outcome.
     assert_eq!(local.status(&ticket).await.unwrap(), "succeeded");
+    assert_eq!(
+        local.local_status(&ticket).await.unwrap(),
+        crate::controller::pull::LocalStatus {
+            status: "succeeded".into(),
+            outcome: Some(crate::Outcome::Passed),
+            error: None,
+        }
+    );
     app.shutdown.cancel();
     task.await.unwrap().unwrap();
     admin_task.abort();

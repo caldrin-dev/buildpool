@@ -12,7 +12,7 @@ use std::{
     fs::File,
     io::Read,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -25,12 +25,14 @@ mod durable;
 mod engine_gate;
 mod logs;
 mod remote;
+mod report;
 mod spool;
 #[cfg(test)]
 mod tests;
 
 pub use durable::{KeyConflict, PullJob, RETENTION, submit_durable};
 pub(crate) use logs::append_log;
+pub use report::{PullOutcome, PullReport, PullStatus};
 
 fn random_id() -> Result<String> {
     let mut bytes = [0_u8; 32];
@@ -136,13 +138,29 @@ pub async fn submit(
         pending = stage => pending??,
     };
     let ticket = &pending.ticket;
+    // Set once the controller reported a terminal state: nothing is left to cancel.
+    let ended = AtomicBool::new(false);
     let wait = async {
         let id = match client.submit(ticket).await {
             Ok(id) => id,
             Err(_) => client.submit(ticket).await?,
         };
         pending.bind(id)?;
-        durable::settle(client, ticket, pending.dir()).await
+        use durable::{JobInterrupted, Settled};
+        Ok(
+            match durable::settle(client, ticket, pending.dir()).await? {
+                Settled::Cancelled => None,
+                Settled::Finished(succeeded) => Some(succeeded),
+                Settled::Interrupted(reason) => {
+                    ended.store(true, Ordering::Relaxed);
+                    return Err(JobInterrupted(reason).into());
+                }
+                Settled::Unfinished(unfinished) => {
+                    ended.store(true, Ordering::Relaxed);
+                    return Err(unfinished.error);
+                }
+            },
+        )
     };
     let outcome = tokio::select! {
         biased;
@@ -158,7 +176,9 @@ pub async fn submit(
             .map(Some),
         Ok(None) => Ok(None),
         Err(error) => {
-            let _ = client.cancel(ticket).await;
+            if !ended.load(Ordering::Relaxed) {
+                let _ = client.cancel(ticket).await;
+            }
             Err(error)
         }
     }
@@ -371,8 +391,22 @@ async fn assigned(
         Ok(accepted) => accepted,
         Err(_) => client.complete(&completion).await?,
     };
-    if accepted && staged && spool::alive(&dir) {
-        spool::acknowledge(&dir, completion.exit_code)?;
+    if accepted && staged {
+        receipt(&dir, completion.exit_code)?;
     }
     Ok(())
+}
+
+/// Record the receipt for a submitter that is still waiting for it. A
+/// foreground submitter that saw the job end by itself has removed its spool;
+/// the job is terminal and nobody is left to read the receipt, so a spool that
+/// vanished is not this slot's failure.
+fn receipt(dir: &Path, exit: Option<u8>) -> Result<()> {
+    if !spool::alive(dir) {
+        return Ok(());
+    }
+    match spool::acknowledge(dir, exit) {
+        Err(error) if spool::alive(dir) => Err(error),
+        _ => Ok(()),
+    }
 }
