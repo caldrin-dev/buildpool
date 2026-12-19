@@ -160,7 +160,8 @@ class PullAgents(unittest.TestCase):
             (1, 2, "aws", lambda a: a != "aws", clear, {"linux": 1, "macos": 2}, {"aws"}),
             (1, 2, "aws", locked, clear, {"linux": 1, "aws": 1}, {"macos"}),
             (1, 2, "aws", lambda _: True, busy, {"linux": 1, "aws": 1}, {"macos"}),
-            (2, 3, "mac", lambda _: True, self.work / "retired.sqlite", {}, {"linux", "macos", "aws"}),
+            (3, 2, "aws", lambda _: True, clear, {"linux": 3, "macos": 2, "aws": 1}, set()),
+            (4, 3, "mac", lambda _: True, self.work / "retired.sqlite", {}, {"linux", "macos", "aws"}),
         ]
         for linux, macos, provider, items, database, runs, held in rows:
             with self.subTest(linux=linux, macos=macos, provider=provider, database=database.name):
@@ -234,7 +235,7 @@ class PullAgents(unittest.TestCase):
         self.configure("macos", MACOS.format(slots=1))
         self.assertEqual(self.install(), 0)
         cases = [
-            ("linux", lambda: self.configure("linux", LINUX.format(slots=2)), lambda _: True),
+            ("linux", lambda: self.configure("linux", LINUX.format(slots=4)), lambda _: True),
             ("macos", lambda: None, lambda service: service.endswith("ohio.worker")),
             ("macos", lambda: None, self.locked_keychain),
         ]
@@ -330,6 +331,78 @@ class PullAgents(unittest.TestCase):
         (self.root / "macos/state").mkdir()
         (self.root / "macos/state/studio-macos.2.unclean").touch()
         self.assertIn("quarantined", self.health()["pull_macos_2"])
+
+    def test_linux_agent_runs_three_slots_each_checked_for_health(self):
+        self.ready()
+        self.configure("linux", LINUX.format(slots=3))
+        self.assertEqual(self.install(), 0)
+        for slot in (1, 2, 3):
+            self.assertIn(f"dev.buildpool.pull-linux-{slot}", self.launchd.loaded)
+        self.assertEqual(self.health(), {})
+        self.configure("linux", LINUX.format(slots=2))
+        self.assertEqual(self.install(), 0)
+        self.assertNotIn("dev.buildpool.pull-linux-3", self.launchd.loaded)
+        self.configure("linux", LINUX.format(slots=4))
+        self.assertEqual(self.install(), 1)
+        self.assertIn("1 to 3 slots", self.out.getvalue())
+        self.configure("linux", LINUX.format(slots=3))
+        self.assertEqual(self.install(), 0)
+        self.launchd.loaded.discard("dev.buildpool.pull-linux-2")
+        probed = []
+        self.assertEqual(set(self.health(probed.append)), {"pull_linux_2"})
+        self.assertEqual(probed, [self.root / "engine.sock"] * 2)
+
+    def test_egress_signing_key_is_checked_but_never_read_or_printed(self):
+        key = self.work / "egress.pem"
+        key.write_text("PRIVATE-KEY-BYTES")
+        key.chmod(0o600)
+        link = self.work / "link.pem"
+        link.symlink_to(key)
+        loose = self.work / "loose.pem"
+        loose.write_text("x")
+        loose.chmod(0o644)
+        rows = [(f'[egress]\nsigning_key="{key}"\n', None), ("", None),
+                (f'[egress]\nsigning_key="{key}"\nproxy="http://10.0.2.2:3128"\n', None),
+                ('[egress]\nsigning_key="egress.pem"\n', "absolute"),
+                (f'[egress]\nsigning_key="{self.work}/none.pem"\n', "not readable"),
+                (f'[egress]\nsigning_key="{loose}"\n', "mode 0600"),
+                (f'[egress]\nsigning_key="{link}"\n', "mode 0600"),
+                (f'[egress]\nsigning_key="{self.work}"\n', "mode 0600"),
+                ("[egress]\nproxy='x'\n", "absolute"), ("[[egress]]\nsigning_key='/x'\n", "absolute")]
+        self.ready()
+        for extra, error in rows:
+            with self.subTest(extra=extra):
+                # TOML needs top-level keys before the first table: the egress table goes after the workers.
+                self.configure("linux", LINUX.format(slots=1) + extra)
+                held = self.plan(self.work / "retired.sqlite", lambda _: True)[2]
+                if error:
+                    self.assertIn(error, held["linux"])
+                    self.assertIn("pull_linux", self.health())
+                    self.assertNotIn("PRIVATE-KEY-BYTES", held["linux"])
+                else:
+                    self.assertEqual(held, {})
+                    self.assertEqual(pull_agents.egress_key("linux", self.root) is not None, bool(extra))
+        self.assertEqual(key.read_text(), "PRIVATE-KEY-BYTES")
+
+    def test_wrapper_validates_the_linux_colima_choice_before_touching_colima(self):
+        home = self.work / "home"
+        root = home / ".local/state/buildpool-ohio"
+        root.mkdir(parents=True)
+        (root / "controller-url").write_text("https://controller.example.ts.net")
+        stub = root / "buildpool"
+        stub.write_text("#!/bin/bash\n")
+        stub.chmod(0o755)
+        keychains = home / "Library/Keychains"
+        keychains.mkdir(parents=True)
+        for text, code, message in [("profile=../x\n", 2, "bad value"), ("container=a b\n", 2, "bad value"),
+                                    ("name=x\n", 2, "unknown line"),
+                                    ("# a comment\n\nprofile=zz-no-such-profile\ncontainer=dagger-engine", 1, "")]:
+            with self.subTest(text=text):
+                (root / "colima.conf").write_text(text)
+                result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", "worker", "2"], capture_output=True,
+                                        text=True, env={"HOME": str(home), "PATH": "/usr/bin:/bin"})
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(message, result.stderr)
 
     def test_wrapper_rejects_bad_arguments_before_reading_credentials(self):
         root = self.work / "home/.local/state/buildpool-ohio"

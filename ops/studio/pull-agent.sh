@@ -79,21 +79,42 @@ if [[ $profile != linux ]]; then
     exec "${cli[@]}" worker --slot "$slot"
 fi
 
-# A dedicated, offline-by-default ARM64 slot. Do not share an engine with another scheduler.
+# An offline-by-default ARM64 VM. Do not share its engine with another scheduler, except that
+# every slot of this agent shares one engine. The VM defaults to the bp-0jo Colima profile with
+# the dagger-test engine container. Optional lines in $home/colima.conf choose another:
+#   profile=buildpool
+#   container=dagger-engine
+profile=bp-0jo
+container=dagger-test
+if [[ -e $home/colima.conf ]]; then
+    while IFS= read -r line || test -n "$line"; do
+        case "$line" in
+            "" | "#"*) ;;
+            profile=* | container=*)
+                if [[ ! ${line#*=} =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+                    echo "pull-agent: bad value in $home/colima.conf: $line" >&2
+                    exit 2
+                fi
+                if [[ $line == profile=* ]]; then profile=${line#*=}; else container=${line#*=}; fi ;;
+            *) echo "pull-agent: unknown line in $home/colima.conf: $line" >&2; exit 2 ;;
+        esac
+    done < "$home/colima.conf"
+fi
 export PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
 export COLIMA_HOME=/Volumes/Containers/colima
-test -f "$COLIMA_HOME/bp-0jo/colima.yaml"
-if ! colima status -p bp-0jo >/dev/null 2>&1; then
-    colima start bp-0jo --activate=false
+test -f "$COLIMA_HOME/$profile/colima.yaml"
+if ! colima status -p "$profile" >/dev/null 2>&1; then
+    colima start "$profile" --activate=false
 fi
-vm=(/usr/bin/ssh -F "$COLIMA_HOME/_lima/colima-bp-0jo/ssh.config" -S none -o ControlMaster=no -o BatchMode=yes)
-"${vm[@]}" lima-colima-bp-0jo sudo /bin/bash -s -- dagger-test < "$root/guest-dns.sh"
-"${vm[@]}" lima-colima-bp-0jo /bin/bash -s < "$root/engine-check.sh"
+guest=lima-colima-$profile
+vm=(/usr/bin/ssh -F "$COLIMA_HOME/_lima/colima-$profile/ssh.config" -S none -o ControlMaster=no -o BatchMode=yes)
+"${vm[@]}" "$guest" sudo /bin/bash -s -- "$container" < "$root/guest-dns.sh"
+"${vm[@]}" "$guest" /bin/bash -s -- "$container" < "$root/engine-check.sh"
 socket="$root/worker-$$.sock"
 test ! -e "$socket"
 "${vm[@]}" -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=no \
     -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -N \
-    -L "$socket:/var/lib/buildpool-engine/engine.sock" lima-colima-bp-0jo &
+    -L "$socket:/var/lib/buildpool-engine/engine.sock" "$guest" &
 tunnel=$!
 agent=
 cleanup() {

@@ -14,8 +14,9 @@ if [[ ${1:-} == --check-mounts ]]; then
 fi
 systemctl is-active --quiet buildpool-firewall
 check_mounts < /proc/self/mountinfo
-test "$(docker inspect dagger-test --format "{{.Image}}")" = sha256:b4a1a7b7b663e0da98d7f4c675762d40d78d7e507a5756c4f1015a0e1dd6380a
-docker start dagger-test >/dev/null
+container=${1:?engine container name}
+test "$(docker inspect "$container" --format "{{.Image}}")" = sha256:b4a1a7b7b663e0da98d7f4c675762d40d78d7e507a5756c4f1015a0e1dd6380a
+docker start "$container" >/dev/null
 # A freshly booted engine creates its socket a few seconds after it starts.
 for _ in {1..30}; do
     test -S /var/lib/buildpool-engine/engine.sock && break

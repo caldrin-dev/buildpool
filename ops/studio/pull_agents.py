@@ -10,6 +10,7 @@ import plistlib
 import pwd
 import re
 import shutil
+import stat
 import sqlite3
 import subprocess
 import time
@@ -39,7 +40,7 @@ STOP_MARGIN = 15
 # Agent name: directory below ROOT, Keychain service prefix, required provider,
 # platform family of its one configured worker and its most slots.
 PROFILES = {
-    "linux": ("", "dev.buildpool.ohio", "mac", "linux/", 1),
+    "linux": ("", "dev.buildpool.ohio", "mac", "linux/", 3),
     "macos": ("macos", "dev.buildpool.ohio.macos", "mac", "darwin/", 2),
     "aws": ("aws", "dev.buildpool.ohio.aws", "aws", "linux/", 99),
 }
@@ -90,6 +91,26 @@ def worker(name, root=ROOT):
     return item
 
 
+def egress_key(name, root=ROOT):
+    """The path of the agent's `[egress] signing_key`, or None without an [egress] table.
+
+    Checks the path as the engine does, without opening the key: an absolute
+    path to a regular file, not a symlink, with mode 0600. The key is never read."""
+    egress = tomllib.loads((home(name, root) / "worker.toml").read_text()).get("egress")
+    if egress is None:
+        return None
+    key = egress.get("signing_key") if isinstance(egress, dict) else None
+    if not isinstance(key, str) or not os.path.isabs(key):
+        raise ValueError("[egress] signing_key must be an absolute path")
+    try:
+        info = os.lstat(key)
+    except OSError as exc:
+        raise ValueError(f"[egress] signing_key {key} is not readable: {exc.strerror}") from exc
+    if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+        raise ValueError(f"[egress] signing_key {key} must be a regular file with mode 0600")
+    return key
+
+
 def studio_macos(database):
     """Why the macOS agent must not run beside the Studio controller, or None.
 
@@ -122,6 +143,7 @@ def plan(database, root=ROOT, has_item=keychain_item):
             continue
         try:
             count = worker(name, root)["slots"]
+            egress_key(name, root)
             if not has_item(service + ".worker"):
                 raise RuntimeError(f"no Keychain item {service}.worker")
         except ERRORS as exc:
@@ -366,6 +388,7 @@ def checks(agents, engine_probe, database, root=ROOT, alive=running):
         problems[name] = []
         try:
             count = worker(name, root)["slots"]
+            egress_key(name, root)
         except (OSError, ValueError) as exc:
             problems[name].append(f"invalid worker.toml: {exc}")
             continue
