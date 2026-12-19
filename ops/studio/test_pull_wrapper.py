@@ -5,7 +5,6 @@ import shutil
 import socket
 import subprocess
 import tempfile
-import threading
 import time
 import unittest
 
@@ -126,37 +125,40 @@ class PullWrapper(unittest.TestCase):
         self.assertEqual(slot.returncode, 0, err)
         self.assertEqual(out.read_text().splitlines()[-3:], ["--slot", "1", "token=worker-secret"])
 
-    def test_slot_leaves_a_running_worker_alone_when_the_engine_stops_accepting(self):
+    @staticmethod
+    def wait_for(path):
+        deadline = time.monotonic() + 20
+        while not (path.exists() and path.read_text().endswith("\n")) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return path.read_text().split()
+
+    def test_slot_becomes_the_worker_and_leaves_it_alone_when_the_engine_stops_accepting(self):
         marks = self.work / "marks"
-        path, start = self.slot(f'trap \'echo term >>"{marks}"; exit 7\' TERM\necho up >>"{marks}"\n'
-                                'while [ ! -e "$(dirname "$0")/finish" ]; do sleep 0.1; done\necho done >>' f'"{marks}"\nexit 3\n')
+        path, start = self.slot(f'echo "up $$" >>"{marks}"\n'
+                                'while [ ! -e "$(dirname "$0")/finish" ]; do sleep 0.1; done\nexit 3\n')
         server = self.listen(path)
         slot = start()
-        deadline = time.monotonic() + 20
-        while not marks.exists() and time.monotonic() < deadline:
-            time.sleep(0.1)
+        # exec: the worker is the slot's own process, so nothing supervises it or can stop it on an engine blip.
+        self.assertEqual(self.wait_for(marks), ["up", str(slot.pid)])
         server.close()
-        time.sleep(1.5)
         self.assertIsNone(slot.poll(), "an engine blip does not stop a running worker")
         (path.parent / "finish").touch()
         _, err = slot.communicate(timeout=30)
         self.assertEqual(slot.returncode, 3, "the worker's exit code passes through")
-        self.assertEqual(marks.read_text().split(), ["up", "done"])
         self.assertNotIn("stopping the worker", err)
 
-    def test_slot_forwards_sigterm_to_the_worker(self):
+    def test_slot_hands_sigterm_to_the_worker_and_passes_its_exit_code_through(self):
         marks = self.work / "marks"
-        path, start = self.slot(f'trap \'echo term >>"{marks}"; exit 0\' TERM\necho up >>"{marks}"\n'
+        path, start = self.slot(f'trap \'echo term >>"{marks}"; exit 7\' TERM\necho "up $$" >>"{marks}"\n'
                                 'while :; do sleep 0.1; done\n')
         server = self.listen(path)
         self.addCleanup(server.close)
         slot = start()
-        deadline = time.monotonic() + 20
-        while not marks.exists() and time.monotonic() < deadline:
-            time.sleep(0.1)
+        self.assertEqual(self.wait_for(marks), ["up", str(slot.pid)], "the worker is the slot's own process")
         slot.terminate()
         slot.communicate(timeout=30)
-        self.assertEqual(marks.read_text().split(), ["up", "term"])
+        self.assertEqual(slot.returncode, 7, "the worker's exit code on TERM passes through")
+        self.assertEqual(marks.read_text().split(), ["up", str(slot.pid), "term"])
 
     def test_engine_check_pins_the_bootstrap_engine_image_and_needs_a_container(self):
         check = (HERE / "pull-engine-check.sh").read_text()

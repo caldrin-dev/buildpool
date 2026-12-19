@@ -116,9 +116,14 @@ covers a cold Colima start): they never start, check or restart the VM or the
 engine, so a slot that stops or restarts never touches the other slots' jobs.
 Once a slot's worker runs, the slot only passes signals and the exit code
 through. The worker (Buildpool 0.13.0 or later) leases new work only while the
-engine answers an HTTP/2 probe, and jobs already running keep their leases
-through an engine blip. A restart of the engine agent still cuts the jobs that
-run at the time, because the engine itself goes away. Install starts the engine
+engine answers an HTTP/2 probe, and the gate never stops a running job. The
+engine agent owns only the ssh forward: when it restarts (or the forward drops),
+every forwarded connection drops, although the engine container usually keeps
+running. Jobs running at that moment keep their lease but lose their Dagger
+session and end as a failed infrastructure error, not as cancelled, and are not
+retried locally. Install holds the Linux agent, with the reason, when its
+`worker.toml` `engine` is not `unix://<agent directory>/engine.sock`; it does not
+check the version of the agent binary, which must be 0.13.0 or later. Install starts the engine
 agent before the slots whenever the Linux agent is enrolled and runs, keeps it
 when the slot count changes, and removes it, after the slots, when
 `worker.toml` is removed. Health checks it once, as `pull_linux_engine`, and

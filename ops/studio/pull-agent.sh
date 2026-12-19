@@ -112,8 +112,9 @@ if [[ $profile == macos ]]; then
     export TART_HOME=/Volumes/Containers/buildpool-tart
     test -d "$TART_HOME"
 fi
-# True when the engine agent's forwarded socket accepts a connection: a stale file does not. Only the
-# start-up wait uses it: the worker gates its own leasing on engine health afterwards.
+# True when the engine agent's forwarded socket accepts a connection: a stale file does not. A connect-only
+# check: a forward whose guest end is dead still passes it. Only the start-up wait uses it; the worker's
+# HTTP/2 gate checks the engine itself afterwards.
 serving() { /usr/bin/nc -U -w 1 "$root/engine.sock" </dev/null >/dev/null 2>&1; }
 if [[ $profile == linux ]]; then
     # The engine agent (dev.buildpool.pull-linux-engine) owns this socket. A slot
