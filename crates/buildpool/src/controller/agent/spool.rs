@@ -410,8 +410,8 @@ pub(super) fn acknowledged(dir: &Path) -> bool {
     dir.join("accepted").is_file()
 }
 
-/// Whether the executor recorded how the job ended, with or without a
-/// command result.
+/// Whether the executor recorded how the job ended, either a command result
+/// or an error.
 pub(super) fn has_result(dir: &Path) -> bool {
     dir.join("result").is_file()
 }

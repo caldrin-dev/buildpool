@@ -11,9 +11,11 @@ import pwd
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import time
 import tomllib
+from urllib.parse import urlsplit
 
 # The cloud controller's pull origin. Change it here and reinstall.
 CONTROLLER = "https://buildpool-ci-observer.tail3640a.ts.net:8443"
@@ -39,12 +41,26 @@ STOP_MARGIN = 15
 # Agent name: directory below ROOT, Keychain service prefix, required provider,
 # platform family of its one configured worker and its most slots.
 PROFILES = {
-    "linux": ("", "dev.buildpool.ohio", "mac", "linux/", 1),
+    "linux": ("", "dev.buildpool.ohio", "mac", "linux/", 3),
     "macos": ("macos", "dev.buildpool.ohio.macos", "mac", "darwin/", 2),
     "aws": ("aws", "dev.buildpool.ohio.aws", "aws", "linux/", 99),
 }
-# The cleanup of a cancelled job and its tunnel needs more than launchd's default.
+# The cleanup of a cancelled job needs more than launchd's default.
 LAUNCHD = dict(ExitTimeOut=60, ThrottleInterval=20)
+# The Linux agent's slots share one engine. One LaunchAgent, not a slot, starts
+# its Colima profile and owns the forward to ROOT/engine.sock.
+ENGINE = "pull-linux-engine"
+COLIMA_HOME = Path("/Volumes/Containers/colima")
+# /usr/bin first, so that ssh is the system one; colima is in /opt/homebrew/bin.
+ENGINE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+# The Colima profile and engine container without colima.conf.
+COLIMA_DEFAULT = {"profile": "bp-0jo", "container": "dagger-test"}
+# A profile or container name, as the wrapper accepts it.
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+# The Studio controller's own Linux worker drives this profile's engine through
+# the LaunchAgent that runs run-worker.sh.
+STUDIO_PROFILE = "buildpool"
+STUDIO_WORKER = "dev.buildpool.worker"
 # Failures that leave an agent or slot as it is and fail the install.
 ERRORS = (RuntimeError, OSError, ValueError, subprocess.SubprocessError)
 
@@ -90,24 +106,148 @@ def worker(name, root=ROOT):
     return item
 
 
-def studio_macos(database):
-    """Why the macOS agent must not run beside the Studio controller, or None.
+def egress_key(name, root=ROOT):
+    """The path of the agent's `[egress] signing_key`, or None without an [egress] table.
 
-    The controller's macOS worker and the agent share the Tart home. A database
-    that cannot be read counts as still having the worker."""
+    Checks what the worker's config loader checks before it reads the key: only
+    the keys signing_key and proxy, an HTTP proxy URL without credentials or a
+    path, and an absolute path to a regular file, not a symlink, with mode 0600,
+    owned by and readable for this user. The key is never opened."""
+    egress = tomllib.loads((home(name, root) / "worker.toml").read_text()).get("egress")
+    if egress is None:
+        return None
+    if not isinstance(egress, dict):
+        raise ValueError("[egress] must be a table")
+    unknown = sorted(set(egress) - {"signing_key", "proxy"})
+    if unknown:
+        raise ValueError("[egress] has unknown keys " + ", ".join(unknown) + "; it takes signing_key and proxy")
+    if "proxy" in egress:
+        proxy(egress["proxy"])
+    key = egress.get("signing_key")
+    if not isinstance(key, str) or not os.path.isabs(key):
+        raise ValueError("[egress] signing_key must be an absolute path")
+    try:
+        info = os.lstat(key)
+    except OSError as exc:
+        raise ValueError(f"[egress] signing_key {key} cannot be checked: {exc.strerror}") from exc
+    if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+        raise ValueError(f"[egress] signing_key {key} must be a regular file with mode 0600")
+    if info.st_uid != os.getuid() or not os.access(key, os.R_OK):
+        raise ValueError(f"[egress] signing_key {key} must be owned by and readable for this user")
+    return key
+
+
+def proxy(value):
+    """Raise ValueError unless value is an HTTP proxy URL as the worker accepts it."""
+    try:
+        url = urlsplit(value) if isinstance(value, str) else None
+        valid = (url is not None and url.scheme == "http" and bool(url.hostname) and url.username is None
+                 and url.password is None and url.path in ("", "/") and not url.query and not url.fragment
+                 and "?" not in value and "#" not in value)
+        # Reading the port raises ValueError for one out of range or not a number.
+        valid = valid and (url.port is None or url.port > 0)
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError("[egress] proxy must be an HTTP host and optional port without credentials or a path")
+
+
+def studio_workers(database, wanted):
+    """Names of the Studio controller's workers for which wanted(worker) holds.
+
+    None without a database; ValueError when it cannot be read."""
     if not database.exists():
         return None
     try:
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
             (text,) = db.execute("SELECT toml FROM config").fetchone()
         workers = tomllib.loads(text).get("workers", [])
-        names = [w.get("name") for w in workers if isinstance(w, dict) and w.get("platform") == "darwin/arm64"]
+        return [w.get("name") for w in workers if isinstance(w, dict) and wanted(w)]
     except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
-        return f"cannot read the Studio controller configuration ({exc})"
+        raise ValueError(f"cannot read the Studio controller configuration ({exc})") from exc
+
+
+def studio_macos(database):
+    """Why the macOS agent must not run beside the Studio controller, or None.
+
+    The controller's macOS worker and the agent share the Tart home. A database
+    that cannot be read counts as still having the worker."""
+    try:
+        names = studio_workers(database, lambda w: w.get("platform") == "darwin/arm64")
+    except ValueError as exc:
+        return str(exc)
     if names:
         return ("the Studio controller still has macOS worker " + ", ".join(map(str, names))
                 + "; drain it and remove it from that configuration first")
     return None
+
+
+def studio_linux(database, profile):
+    """Why the Linux agent must not use the Colima profile, or None.
+
+    The Studio controller's own Linux worker drives the engine of STUDIO_PROFILE,
+    and its run-worker.sh restarts that engine for stale guest DNS. A database
+    that cannot be read counts as still having the worker."""
+    if profile != STUDIO_PROFILE:
+        return None
+    try:
+        names = studio_workers(database, lambda w: w.get("provider") == "mac"
+                               and str(w.get("platform", "")).startswith("linux/"))
+    except ValueError as exc:
+        return str(exc)
+    if names:
+        return (f"the Studio controller still has Linux worker {', '.join(map(str, names))} on Colima profile "
+                f"{profile}; drain it and remove it from that configuration first")
+    try:
+        running_worker = loaded(STUDIO_WORKER)
+    except ERRORS as exc:
+        return f"cannot tell whether {STUDIO_WORKER} is loaded ({exc})"
+    if running_worker:
+        return f"{STUDIO_WORKER} (run-worker.sh) still drives the {profile} engine; boot it out first"
+    return None
+
+
+def colima(root=ROOT):
+    """The Linux agent's Colima profile and engine container: COLIMA_DEFAULT,
+    changed by the lines of root/colima.conf; ValueError when that file is invalid
+    or the profile does not exist under COLIMA_HOME."""
+    choice = dict(COLIMA_DEFAULT)
+    path = root / "colima.conf"
+    if path.exists():
+        seen = set()
+        # Bytes, so that a CR is part of the value and refused rather than dropped.
+        for line in path.read_bytes().decode().split("\n"):
+            if not line or line.startswith("#"):
+                continue
+            key, sep, value = line.partition("=")
+            if not sep or key not in choice:
+                raise ValueError(f"unknown line in {path}: {line!r}")
+            if key in seen:
+                raise ValueError(f"duplicate {key} in {path}")
+            if not NAME.fullmatch(value):
+                raise ValueError(f"bad {key} in {path}: {value!r}")
+            seen.add(key)
+            choice[key] = value
+    profile = choice["profile"]
+    if profile == "default":
+        raise ValueError(f"{path}: Colima's default profile has another instance name; name the profile")
+    if not (COLIMA_HOME / profile / "colima.yaml").is_file():
+        raise ValueError(f"no Colima profile {profile} in {COLIMA_HOME}")
+    return profile, choice["container"]
+
+
+def engine_arguments(database, root=ROOT):
+    """ProgramArguments of the Linux agent's engine LaunchAgent; ValueError when
+    colima.conf is invalid or names the profile the Studio controller still uses."""
+    profile, container = colima(root)
+    reason = studio_linux(database, profile)
+    if reason:
+        raise ValueError(reason)
+    return [str(WRAPPER), "--agent", "linux", "engine", profile, container]
+
+
+def engine_extra():
+    return dict(EnvironmentVariables=dict(PATH=ENGINE_PATH, COLIMA_HOME=str(COLIMA_HOME)))
 
 
 def plan(database, root=ROOT, has_item=keychain_item):
@@ -122,6 +262,9 @@ def plan(database, root=ROOT, has_item=keychain_item):
             continue
         try:
             count = worker(name, root)["slots"]
+            egress_key(name, root)
+            if name == "linux":
+                engine_arguments(database, root)
             if not has_item(service + ".worker"):
                 raise RuntimeError(f"no Keychain item {service}.worker")
         except ERRORS as exc:
@@ -140,13 +283,20 @@ def arguments(name, slot):
 
 
 def owned(agents):
-    """Installed pull-agent tasks, by the ProgramArguments this module writes,
-    and why each other dev.buildpool.pull-* plist is not one."""
+    """Installed pull-agent slots, by the ProgramArguments this module writes,
+    and why each other dev.buildpool.pull-* plist, the engine agent's included,
+    is not one this module wrote. A valid engine agent is in neither."""
     found, bad = {}, {}
     for plist in sorted(agents.glob("dev.buildpool.pull-*.plist")):
         task = plist.stem.removeprefix("dev.buildpool.")
         try:
             args = plistlib.loads(plist.read_bytes()).get("ProgramArguments")
+            if task == ENGINE:
+                if not (isinstance(args, list) and len(args) == 6
+                        and args[:4] == [str(WRAPPER), "--agent", "linux", "engine"]
+                        and all(isinstance(a, str) and NAME.fullmatch(a) for a in args[4:])):
+                    raise ValueError("not the Linux engine agent written by services.py install")
+                continue
             if not (isinstance(args, list) and len(args) == 5 and args[:2] == [str(WRAPPER), "--agent"]
                     and args[2] in PROFILES and args[3] == "worker"
                     and re.fullmatch(r"[1-9][0-9]?", str(args[4])) and task == f"pull-{args[2]}-{args[4]}"):
@@ -274,8 +424,23 @@ def restore(agents, plist, kept):
     return f"{HAND_MADE} restored"
 
 
+def engine(agent, database, errors):
+    """Start the Linux agent's engine LaunchAgent, or restart it when its Colima
+    choice changed; why it is not running as wanted, or None.
+
+    Slot changes never touch it: it stops only when the Linux agent is no longer enrolled."""
+    if ENGINE in errors:
+        return errors.pop(ENGINE)
+    try:
+        agent(ENGINE, engine_arguments(database, ROOT), engine_extra())
+    except ERRORS as exc:
+        return f"the engine agent did not start: {exc}"
+    return None
+
+
 def install(agent, agents, database, source, has_item=keychain_item):
-    """Install the wrapper and one LaunchAgent per enrolled slot; 1 when anything was left as it is.
+    """Install the wrapper, one LaunchAgent per enrolled slot and the Linux agent's
+    engine LaunchAgent; 1 when anything was left as it is.
 
     agent(task, arguments, extra) writes and loads dev.buildpool.<task>."""
     if not (ROOT / "buildpool").exists():
@@ -286,22 +451,29 @@ def install(agent, agents, database, source, has_item=keychain_item):
     if WRAPPER.exists() and not backup.exists() and "services.py install" not in WRAPPER.read_text():
         backup.parent.mkdir(mode=0o700, exist_ok=True)
         shutil.copy2(WRAPPER, backup)
-    write(ROOT / "guest-dns.sh", (source / "guest-dns.sh").read_bytes(), 0o600)
-    write(ROOT / "engine-check.sh", (source / "pull-engine-check.sh").read_bytes(), 0o600)
+    # The wrapper goes first: a slot reads no script, and only the engine agent,
+    # which this install starts or restarts after the scripts are in place,
+    # reads guest-dns.sh and engine-check.sh. No older wrapper reads a newer script.
     write(ROOT / "controller-url", CONTROLLER.encode(), 0o600)
     write(WRAPPER, (source / "pull-agent.sh").read_bytes(), 0o700)
+    write(ROOT / "guest-dns.sh", (source / "guest-dns.sh").read_bytes(), 0o600)
+    write(ROOT / "engine-check.sh", (source / "pull-engine-check.sh").read_bytes(), 0o600)
     slots, skipped, held = plan(database, ROOT, has_item)
     installed, errors = owned(agents)
     retiring = False
     if "linux" in slots:
         try:
             blocked = hand_made(agents)
+            if not blocked:
+                # The engine agent starts before the slots, and before the hand-made agent is retired.
+                blocked = engine(agent, database, errors) or blocked
         except ERRORS as exc:
             blocked = str(exc)
         if blocked:
             held["linux"] = blocked
             del slots["linux"]
         retiring = blocked == ""
+    unenrolled = "linux" in skipped and (agents / f"dev.buildpool.{ENGINE}.plist").exists() and ENGINE not in errors
     # A slot whose plist install did not write stays as it is, and so does
     # the hand-made agent when that slot is pull-linux-1.
     wanted = {f"pull-{name}-{slot}": (name, slot) for name, count in slots.items() for slot in range(1, count + 1)
@@ -312,6 +484,12 @@ def install(agent, agents, database, source, has_item=keychain_item):
                 bootout(agents, "dev.buildpool." + task)
             except ERRORS as exc:
                 errors[task] = str(exc)
+    if unenrolled:
+        # The engine goes after the slots: a slot that is still draining leases against its socket.
+        try:
+            bootout(agents, f"dev.buildpool.{ENGINE}")
+        except ERRORS as exc:
+            errors[ENGINE] = str(exc)
     for task, (name, slot) in wanted.items():
         def start(task=task, name=name, slot=slot):
             agent(task, arguments(name, slot), LAUNCHD)
@@ -349,9 +527,25 @@ def check(name, slot, agents, root=ROOT, alive=running):
         raise RuntimeError(f"slot {slot} is quarantined after an uncertain cleanup")
 
 
+def check_engine(agents, engine_probe, database, root=ROOT, alive=running):
+    """The Linux agent's engine LaunchAgent runs the Colima choice of colima.conf and its engine answers."""
+    label = f"dev.buildpool.{ENGINE}"
+    if not (home("linux", root) / "worker.toml").exists():
+        raise RuntimeError(f"{label} is installed but the linux agent is not enrolled; run services.py install")
+    want = engine_arguments(database, root)
+    plist = agents / (label + ".plist")
+    if not plist.exists():
+        raise RuntimeError(f"{label} is not installed; run services.py install")
+    if plistlib.loads(plist.read_bytes()).get("ProgramArguments") != want:
+        raise RuntimeError(f"{label} does not run {want[4]}/{want[5]} from colima.conf; run services.py install")
+    alive(label)
+    engine_probe(root / "engine.sock")
+
+
 def checks(agents, engine_probe, database, root=ROOT, alive=running):
-    """A health check per enrolled or installed pull-agent slot and bad plist, and one per agent
-    for an invalid worker.toml or, for macOS, a Studio controller that can still run macOS jobs."""
+    """A health check per enrolled or installed pull-agent slot and bad plist, one per agent
+    for an invalid worker.toml or, for macOS, a Studio controller that can still run macOS jobs,
+    and one for the Linux agent's engine, which all of its slots share."""
     installed, bad = owned(agents)
     slots, found, problems = dict(installed), {}, {}
 
@@ -366,6 +560,7 @@ def checks(agents, engine_probe, database, root=ROOT, alive=running):
         problems[name] = []
         try:
             count = worker(name, root)["slots"]
+            egress_key(name, root)
         except (OSError, ValueError) as exc:
             problems[name].append(f"invalid worker.toml: {exc}")
             continue
@@ -378,9 +573,10 @@ def checks(agents, engine_probe, database, root=ROOT, alive=running):
     for task, (name, slot) in slots.items():
         def probe(name=name, slot=slot):
             check(name, slot, agents, root, alive)
-            if name == "linux":
-                engine_probe(root / "engine.sock")
         found[task.replace("-", "_")] = probe
+    if ENGINE not in bad and ((home("linux", root) / "worker.toml").exists()
+                              or (agents / f"dev.buildpool.{ENGINE}.plist").exists()):
+        found[ENGINE.replace("-", "_")] = lambda: check_engine(agents, engine_probe, database, root, alive)
     for task, reason in bad.items():
         found[task.replace("-", "_")] = failing(reason)
     return dict(sorted(found.items()))

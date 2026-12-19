@@ -10,7 +10,7 @@ The CLI is a client of the library. Placing a job takes a command, pinned enviro
 
 **[call]** A provider manages capacity. A worker advertises a stable identity, platform, execution capabilities, and a number of slots. An executor takes a job and a slot, runs it, and reports its result. For example, an AWS provider can launch an EC2 instance with one worker that advertises eight slots. A Mac provider can start a bounded Colima guest with one slot. The same executor can use a Dagger engine from either provider.
 
-Buildpool accepts a configured inventory of existing engines. The AWS adapter also supports start, readiness, drain, and idle stop for a configured instance, plus scaling in configured Auto Scaling groups. AWS operations use the Rust SDK. SSM and direct Tailscale MagicDNS are selectable transports, per instance or fleet. Each Spot fleet can read its notices from its own interruption queue, and a notice from any queue drains the worker it names. An unreadable queue holds back only the Spot fleets that rely on it, and their Spot demand does not move to On-Demand capacity before the fallback delay, so one controller can run CI and development pools side by side. The job path uses the same worker contract for either provider. [AWS SDK for Rust](https://docs.aws.amazon.com/sdk-for-rust/latest/dg/welcome.html) · [Rust Auto Scaling examples](https://docs.aws.amazon.com/sdk-for-rust/latest/dg/rust_auto-scaling_code_examples.html)
+Buildpool accepts a configured inventory of existing engines. The AWS adapter also supports start, readiness, drain, and idle stop for a configured instance, plus scaling in configured Auto Scaling groups. AWS operations use the Rust SDK. SSM and direct Tailscale MagicDNS are selectable transports, per instance or fleet. A Tailscale instance or fleet can set `pull_leases_only`: the controller scales it, stops it when idle and drains it on interruption as usual, but offers its slots only to pull leases and never places its own jobs there, for engines only a pull agent can reach. A platform whose only AWS entries carry the flag has no controller-run worker, so its controller jobs fail at once. Each Spot fleet can read its notices from its own interruption queue, and a notice from any queue drains the worker it names. An unreadable queue holds back only the Spot fleets that rely on it, and their Spot demand does not move to On-Demand capacity before the fallback delay, so one controller can run CI and development pools side by side. The job path uses the same worker contract for either provider. [AWS SDK for Rust](https://docs.aws.amazon.com/sdk-for-rust/latest/dg/welcome.html) · [Rust Auto Scaling examples](https://docs.aws.amazon.com/sdk-for-rust/latest/dg/rust_auto-scaling_code_examples.html)
 
 ### Native macOS execution
 
@@ -46,6 +46,14 @@ stop or fleet scale-in waits for all slots. Each slot has its own Dagger volume
 and stable source mirror identity. Private writable caches keep their existing
 source and worktree scope within an engine. The controller and submission API
 are shared by Foreman and CI.
+
+The Mac Studio's local Linux VM is the exception: its slots share one engine
+(slot profile `shared`), with no per-slot CPU set, memory ceiling, volume or
+network. This holds for the Studio controller's `studio` worker and for the
+Linux pull agent that replaces it, whose one to three slots use one engine
+owned by a dedicated LaunchAgent. It is accepted for this single-owner Mac,
+where all jobs come from the owner's own worktrees; private writable caches
+keep their worktree scope. See [Studio operations](ops/studio/README.md).
 
 **[call]** In controller mode, one HTTP process persists jobs and coordinates slot leases in SQLite. It can dispatch to remote workers from a single workspace host, including a Mac. It resumes queued jobs after restart and records jobs already in progress as interrupted. Keep the controller reachable independently of any worker pool that can scale to zero.
 

@@ -93,40 +93,62 @@ impl Inventory {
     }
 }
 
-/// How to reach the engines of `target`, from the entry that produced it.
-pub(crate) fn transport<'a>(config: &'a AwsConfig, target: &Target) -> Result<Transport<'a>> {
+/// The transport and `pull_leases_only` flag of the entry that produced
+/// `target`, if it is still configured.
+fn entry<'a>(config: &'a AwsConfig, target: &Target) -> Option<(Transport<'a>, bool)> {
     match &target.fleet {
         Some(membership) => config
             .fleets
             .iter()
             .find(|fleet| fleet.group == membership.group)
-            .map(|fleet| config.fleet_transport(fleet)),
+            .map(|fleet| (config.fleet_transport(fleet), fleet.pull_leases_only)),
         None => config
             .instances
             .iter()
             .find(|instance| instance.instance_id == target.id)
-            .map(|instance| config.instance_transport(instance)),
+            .map(|instance| {
+                (
+                    config.instance_transport(instance),
+                    instance.pull_leases_only,
+                )
+            }),
     }
-    .with_context(|| format!("{} is no longer in the AWS configuration", target.id))
 }
 
+/// How to reach the engines of `target`, from the entry that produced it.
+pub(crate) fn transport<'a>(config: &'a AwsConfig, target: &Target) -> Result<Transport<'a>> {
+    entry(config, target)
+        .map(|(transport, _)| transport)
+        .with_context(|| format!("{} is no longer in the AWS configuration", target.id))
+}
+
+/// Whether the controller may run `request` on `target`. A target whose entry
+/// left the configuration stays a candidate and fails at connection, where
+/// `transport` reports it.
+pub(crate) fn admits(config: &AwsConfig, request: &Request, target: &Target) -> bool {
+    entry(config, target)
+        .is_none_or(|(transport, pull_leases_only)| reachable(request, transport, pull_leases_only))
+}
+
+/// Whether some AWS entry could run `request`. An entry kept for pull leases
+/// only does not count for a controller-run job, so a platform with no other
+/// entry fails fast instead of waiting for capacity that never serves it.
 pub(crate) fn supports(config: &AwsConfig, request: &Request) -> bool {
     request.needs_aws()
-        && (config
-            .instances
-            .iter()
-            .any(|item| item.platform == request.platform)
-            || config.fleets.iter().any(|fleet| {
-                fleet.platform == request.platform
-                    && (fleet.market == Market::OnDemand || request.spot)
-            }))
+        && (config.instances.iter().any(|instance| {
+            instance.platform == request.platform && instance_reachable(config, instance, request)
+        }) || config.fleets.iter().any(|fleet| {
+            fleet.platform == request.platform
+                && (fleet.market == Market::OnDemand || request.spot)
+                && fleet_reachable(config, fleet, request)
+        }))
 }
 
 /// Check that a pull agent can drive every engine a remote lease for
 /// `platform` may name. The agent's config holds one MagicDNS suffix and one
 /// base port, so every Tailscale entry for the platform, among the markets the
-/// identity may use, must share both. Spot demand scales Spot fleets first, so
-/// with `spot` none of them may sit behind SSM, where no lease can reach it.
+/// identity may use, must share both. Entries behind SSM never serve a lease
+/// and `reachable` keeps pull demand off them, Spot fleets included.
 pub(crate) fn check_pull_endpoint(config: &AwsConfig, platform: &str, spot: bool) -> Result<()> {
     let instances = config
         .instances
@@ -134,7 +156,7 @@ pub(crate) fn check_pull_endpoint(config: &AwsConfig, platform: &str, spot: bool
         .filter(|instance| instance.platform == platform)
         .map(|instance| {
             let transport = config.instance_transport(instance);
-            (&instance.name, transport, instance.port, Market::OnDemand)
+            (&instance.name, transport, instance.port)
         });
     let fleets = config
         .fleets
@@ -142,19 +164,12 @@ pub(crate) fn check_pull_endpoint(config: &AwsConfig, platform: &str, spot: bool
         .filter(|fleet| fleet.platform == platform && (fleet.market == Market::OnDemand || spot))
         .map(|fleet| {
             let transport = config.fleet_transport(fleet);
-            (&fleet.name, transport, fleet.port, fleet.market)
+            (&fleet.name, transport, fleet.port)
         });
     let mut endpoint = None;
-    for (name, transport, port, market) in instances.chain(fleets) {
-        let suffix = match transport {
-            Transport::Tailscale(suffix) => suffix,
-            Transport::Ssm => {
-                ensure!(
-                    market != Market::Spot,
-                    "Spot fleet {name} for {platform} must use Tailscale to serve pull leases"
-                );
-                continue;
-            }
+    for (name, transport, port) in instances.chain(fleets) {
+        let Transport::Tailscale(suffix) = transport else {
+            continue;
         };
         match endpoint {
             None => endpoint = Some((suffix, port)),
@@ -172,11 +187,20 @@ pub(crate) fn check_pull_endpoint(config: &AwsConfig, platform: &str, spot: bool
     Ok(())
 }
 
-/// Whether `request` may count toward an entry on `transport`. A pull lease
-/// reaches its engine over Tailscale only, as `Pool::pull_offers` requires, so
-/// pull demand never scales or holds an entry behind SSM. Push reaches both.
-pub(crate) fn reachable(request: &Request, transport: Transport<'_>) -> bool {
-    !request.pull || matches!(transport, Transport::Tailscale(_))
+/// Whether `request` may count toward or run on an entry on `transport`. A
+/// pull lease reaches its engine over Tailscale only, as `Pool::pull_offers`
+/// requires, so pull demand never scales or holds an entry behind SSM. Push
+/// reaches both, except an entry kept for pull leases only.
+pub(crate) fn reachable(
+    request: &Request,
+    transport: Transport<'_>,
+    pull_leases_only: bool,
+) -> bool {
+    if request.pull {
+        matches!(transport, Transport::Tailscale(_))
+    } else {
+        !pull_leases_only
+    }
 }
 
 /// Whether `request` waits for Spot capacity before On-Demand. Demand
@@ -188,19 +212,35 @@ pub(crate) fn spot_first(config: &AwsConfig, request: &Request) -> bool {
         && config.fleets.iter().any(|fleet| {
             fleet.market == Market::Spot
                 && fleet.platform == request.platform
-                && reachable(request, config.fleet_transport(fleet))
+                && fleet_reachable(config, fleet, request)
         })
+}
+
+fn instance_reachable(config: &AwsConfig, instance: &AwsInstance, request: &Request) -> bool {
+    reachable(
+        request,
+        config.instance_transport(instance),
+        instance.pull_leases_only,
+    )
+}
+
+fn fleet_reachable(config: &AwsConfig, fleet: &AwsFleet, request: &Request) -> bool {
+    reachable(
+        request,
+        config.fleet_transport(fleet),
+        fleet.pull_leases_only,
+    )
 }
 
 /// Whether `request` keeps a fixed instance from idling out.
 fn instance_serves(config: &AwsConfig, instance: &AwsInstance, request: &Request) -> bool {
-    reachable(request, config.instance_transport(instance))
+    instance_reachable(config, instance, request)
         && allows_on_demand(request, spot_first(config, request), None)
 }
 
 /// Whether `request` keeps a member of `fleet` from idling out.
 fn fleet_serves(config: &AwsConfig, fleet: &AwsFleet, request: &Request) -> bool {
-    reachable(request, config.fleet_transport(fleet))
+    fleet_reachable(config, fleet, request)
         && if fleet.market == Market::Spot {
             request.spot
         } else {

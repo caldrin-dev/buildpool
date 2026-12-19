@@ -83,6 +83,9 @@ engine = "tcp://127.0.0.1:23491"
 # max_instances = 2
 # idle_seconds = 900
 # scale_after_seconds = 20
+# Lease this fleet only to AWS pull identities, as when this controller has no
+# route to its engines. Controller-run jobs never use it. Tailscale only.
+# pull_leases_only = true
 #
 # [[aws.fleets]]
 # name = "fallback-builders"

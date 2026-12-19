@@ -156,7 +156,7 @@ async fn a_config_replacement_keeps_aws_identities_servable() {
 }
 
 /// An agent holds one suffix and one base port, so every entry a lease may
-/// name must share both, and Spot demand must not scale a fleet behind SSM.
+/// name must share both. Entries behind SSM never serve a lease.
 #[tokio::test]
 async fn an_aws_identity_needs_one_tailscale_endpoint_per_platform() {
     let identities = |spot: bool| {
@@ -191,9 +191,11 @@ async fn an_aws_identity_needs_one_tailscale_endpoint_per_platform() {
     let spot_elsewhere = aws("market = 'spot'\ntailscale_dns_suffix = 'other.ts.net'");
     on_demand.check(Some(&spot_elsewhere)).unwrap();
     assert!(spot.check(Some(&spot_elsewhere)).is_err());
+    // A Spot fleet behind SSM serves controller jobs only: pull demand is
+    // neither Spot-first for it nor counted toward it, so it strands no one.
     let spot_ssm = aws("market = 'spot'\ntransport = 'ssm'");
     on_demand.check(Some(&spot_ssm)).unwrap();
-    assert!(spot.check(Some(&spot_ssm)).is_err());
+    spot.check(Some(&spot_ssm)).unwrap();
     spot.check(Some(&aws("market = 'spot'"))).unwrap();
 }
 

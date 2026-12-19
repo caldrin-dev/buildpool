@@ -1,5 +1,5 @@
 //! Assign queued AWS demand to fixed instances and fleets.
-use super::{AwsView, allows_on_demand, reachable, spot_first};
+use super::{AwsView, allows_on_demand, fleet_reachable, instance_reachable, spot_first};
 use crate::{Market, aws::InstanceState, config::AwsConfig, queue::Request};
 
 #[derive(Clone, Copy)]
@@ -69,7 +69,7 @@ pub(super) fn assign(
                 fleet.platform == request.platform
                     && fleet.market == Market::Spot
                     && request.spot
-                    && reachable(request, config.fleet_transport(fleet))
+                    && fleet_reachable(config, fleet, request)
             })
             .map(|(i, _)| i)
             .collect();
@@ -80,7 +80,7 @@ pub(super) fn assign(
             .filter(|(i, (fleet, _))| {
                 fleet.market == Market::OnDemand
                     && fleet.platform == request.platform
-                    && reachable(request, config.fleet_transport(fleet))
+                    && fleet_reachable(config, fleet, request)
                     && allows_on_demand(request, spot_first, fleet.fallback_after_seconds)
                     && capacities[*i].ceiling > 0
             })
@@ -104,7 +104,7 @@ pub(super) fn assign(
             .enumerate()
             .filter(|(i, (instance, _))| {
                 instance.platform == request.platform
-                    && reachable(request, config.instance_transport(instance))
+                    && instance_reachable(config, instance, request)
                     && !spot_first
                     && instances[*i].count < instance_capacity[*i]
             })

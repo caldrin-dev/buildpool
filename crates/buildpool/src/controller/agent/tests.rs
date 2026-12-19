@@ -132,6 +132,28 @@ fn changed_snapshot_or_manifest_cannot_be_consumed() -> Result<()> {
 }
 
 #[test]
+fn a_receipt_for_a_submitter_that_removed_its_spool_is_not_an_error() -> Result<()> {
+    let tmp = fixture()?;
+    let root = tmp.path().canonicalize()?;
+    let spool = spool::root(&root)?;
+    let pending = spool::Pending::stage(
+        &spool,
+        submission(&root),
+        "linux/arm64".into(),
+        60_000,
+        false,
+    )?;
+    let dir = spool.join(&pending.ticket.handle);
+    super::receipt(&dir, Some(0))?;
+    assert!(spool::acknowledged(&dir));
+    // The foreground submitter returns and drops its spool.
+    drop(pending);
+    assert!(!dir.exists());
+    super::receipt(&dir, Some(0))?;
+    Ok(())
+}
+
+#[test]
 fn publication_requires_matching_success_and_never_clobbers() -> Result<()> {
     let tmp = fixture()?;
     let root = tmp.path().canonicalize()?;
