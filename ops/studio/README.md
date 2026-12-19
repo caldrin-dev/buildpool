@@ -90,19 +90,87 @@ as `engine-check.sh`, to `~/.local/state/buildpool-ohio`.
 
 | Agent | Directory | Keychain items | Worker in `worker.toml` |
 | --- | --- | --- | --- |
-| `linux` | `~/.local/state/buildpool-ohio` | `dev.buildpool.ohio.worker`, `.submit` | `provider = "mac"`, `linux/arm64`, one slot, the `engine.sock` in that directory |
+| `linux` | `~/.local/state/buildpool-ohio` | `dev.buildpool.ohio.worker`, `.submit` | `provider = "mac"`, `linux/arm64`, one to three slots, the `engine.sock` in that directory |
 | `macos` | `…/buildpool-ohio/macos` | `dev.buildpool.ohio.macos.worker`, `.submit` | `provider = "mac"`, `darwin/arm64`, `tart://buildpool-golden-gate`, at most two slots |
 | `aws` | `…/buildpool-ohio/aws` | `dev.buildpool.ohio.aws.worker`, `.submit` | `provider = "aws"`, `tailscale://<suffix>:<port>` and `[leased_egress] public_key` |
 
 The agents share the binary `~/.local/state/buildpool-ohio/buildpool`.
 Install skips them all until it exists. An agent is enrolled when its
 `worker.toml` exists. Install runs one LaunchAgent per configured slot and
-says why it skips each agent that is not enrolled. The Linux agent starts the
-`bp-0jo` Colima profile, checks guest DNS and its pinned engine, and forwards
-the engine socket. The macOS agent uses the Tart home of the Studio
-controller. It does not start while the Studio controller's configuration
-still has a `darwin/arm64` worker or cannot be read. Drain that worker and
-remove it from the configuration first.
+says why it skips each agent that is not enrolled. The macOS agent uses the
+Tart home of the Studio controller. It does not start while the Studio
+controller's configuration still has a `darwin/arm64` worker or cannot be
+read. Drain that worker and remove it from the configuration first.
+
+The Linux agent's slots share one Dagger engine in one Colima VM, the same
+shared-engine model as the Studio controller's own `studio` worker (slot
+profile `shared`): concurrent jobs share the engine's CPU, memory, cache
+volume and `dagger` network, and only Buildpool's private per-worktree caches
+separate them. One more LaunchAgent, `dev.buildpool.pull-linux-engine`, owns
+that engine. It starts the Colima profile, checks guest DNS and the pinned
+engine, then holds the only forward of the guest's engine socket to
+`~/.local/state/buildpool-ohio/engine.sock`, and launchd restarts it when the
+forward drops, after removing the socket file the dead forward left behind.
+Slots only wait for that socket to accept a connection (up to 15 minutes, which
+covers a cold Colima start): they never start, check or restart the VM or the
+engine, so a slot that stops or restarts never touches the other slots' jobs.
+Each slot also watches the socket while its worker runs and, when it stops
+accepting, sends the worker SIGTERM (the drain and cancel path, within the
+60-second exit timeout); launchd then restarts the slot into the wait. A restart
+of the engine agent therefore cuts the jobs that run at the time, and a slot
+leases nothing while the engine is down, apart from the two-second poll gap. Install starts the engine
+agent before the slots whenever the Linux agent is enrolled and runs, keeps it
+when the slot count changes, and removes it, after the slots, when
+`worker.toml` is removed. Health checks it once, as `pull_linux_engine`, and
+probes the engine through its socket.
+
+By default the engine agent uses the Colima profile `bp-0jo` and its engine
+container `dagger-test`. To use another profile, write `colima.conf` in the
+agent directory, one `key=value` per line, and run install:
+
+    profile=buildpool
+    container=dagger-engine
+
+Each key may appear once. Names start with a letter or digit and may hold
+letters, digits, `_`, `.` and `-`. Blank lines and lines that start with `#`
+are ignored. Install and health refuse any other line, Colima's `default`
+profile and a profile without `colima.yaml` under
+`/Volumes/Containers/colima`. Install passes the checked names to the engine
+agent and restarts it for a new choice, which cuts its running jobs, so drain
+the agent first. Editing the file changes nothing until install runs. The
+engine container must run the pinned engine image and serve
+`/var/lib/buildpool-engine/engine.sock` in the guest. Only a profile
+provisioned by `linux.sh` does: a profile from `ops/worker/bootstrap.sh`
+serves its engine over TCP, so the engine check fails and the engine agent
+restarts until the profile is fixed. Install holds the Linux agent while
+`colima.conf` names `buildpool`, the profile of the Studio controller's own
+Linux worker, and that worker is still in the Studio controller's
+configuration, the configuration cannot be read, or `dev.buildpool.worker`
+(`run-worker.sh`) is loaded. Health reports the same. Set `slots` in
+`worker.toml` to 1 to 3 and run install: it starts or stops the slot
+LaunchAgents for the change.
+
+Install writes the wrapper before `guest-dns.sh` and `engine-check.sh`. Slots
+read neither script, and only the engine agent does, which install starts or
+restarts after both are in place, so no running wrapper reads scripts newer
+than itself. A slot whose LaunchAgent is unchanged keeps running its old
+wrapper; with the previous wrapper it kept its own tunnel, which still reaches
+the same engine, until its next restart.
+
+For jobs that allow build or run hosts, add the worker's egress signing key to
+`worker.toml`, after the `[[workers]]` table:
+
+    [egress]
+    signing_key = "/Users/<you>/Library/Application Support/Buildpool/egress.pem"
+
+`signing_key` is an absolute path to a regular file, not a symlink, with mode
+0600, owned by the agent's user. The table takes only `signing_key` and
+`proxy`, an HTTP URL with a host and optional port (default
+`http://10.87.0.1:3128`). The engine's local egress proxy must trust the matching public key, as it
+does in the Studio's `buildpool` profile (`linux.sh`); a profile bootstrapped
+with another key refuses the jobs. Install and health check only the path and
+its mode. The key is never read, copied to the agent directory or logged, and
+an invalid `[egress]` table holds the agent like any other `worker.toml` error.
 
 To enroll the macOS or AWS agent, the cloud controller's pull policy needs
 an identity for it with its own worker and submit credential hashes. The

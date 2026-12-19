@@ -47,6 +47,14 @@ and stable source mirror identity. Private writable caches keep their existing
 source and worktree scope within an engine. The controller and submission API
 are shared by Foreman and CI.
 
+The Mac Studio's local Linux VM is the exception: its slots share one engine
+(slot profile `shared`), with no per-slot CPU set, memory ceiling, volume or
+network. This holds for the Studio controller's `studio` worker and for the
+Linux pull agent that replaces it, whose one to three slots use one engine
+owned by a dedicated LaunchAgent. It is accepted for this single-owner Mac,
+where all jobs come from the owner's own worktrees; private writable caches
+keep their worktree scope. See [Studio operations](ops/studio/README.md).
+
 **[call]** In controller mode, one HTTP process persists jobs and coordinates slot leases in SQLite. It can dispatch to remote workers from a single workspace host, including a Mac. It resumes queued jobs after restart and records jobs already in progress as interrupted. Keep the controller reachable independently of any worker pool that can scale to zero.
 
 For a distributed worker protocol, have workers enforce local slot limits, renew leased jobs, and drain on shutdown. Give each lease an attempt ID so a lost worker's late completion cannot overwrite a newer attempt. On lost capacity, retry only when the caller declared the job retryable.
