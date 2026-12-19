@@ -1,9 +1,13 @@
-"""LaunchAgents for the pull agents that serve the cloud controller from this Mac."""
+"""LaunchAgents for the pull agents that serve the cloud controller from this Mac.
+
+Install never stops a running agent because of an error: it stops an agent's
+slots only when its worker.toml is gone or no longer configures them. Health
+fails whenever an enrolled agent (one with a worker.toml) is not running."""
 from contextlib import closing
-import getpass
 import os
 from pathlib import Path
 import plistlib
+import pwd
 import re
 import shutil
 import sqlite3
@@ -17,18 +21,26 @@ HOME = Path.home()
 ROOT = HOME / ".local/state/buildpool-ohio"
 WRAPPER = HOME / ".local/bin/buildpool-ohio"
 KEYCHAIN = HOME / "Library/Keychains/login.keychain-db"
-# The hand-made LaunchAgent that the Linux agent replaces.
+# The hand-made LaunchAgent that the Linux agent replaces, and the files of
+# that setup which the managed agents no longer use.
 HAND_MADE = "dev.buildpool.ohio"
+HAND_MADE_FILES = ("studio-guest-dns.sh", "studio-engine-check.sh", "worker.log")
+# The one-time backup of the hand-made setup, below ROOT.
+BACKUP = "pre-bp-0jo.13"
+# security(1) exits with errSecItemNotFound when the item does not exist.
+NOT_FOUND = 44
 
-# Agent name: directory below ROOT, Keychain service prefix, required provider
-# and platform family of its one configured worker.
+# Agent name: directory below ROOT, Keychain service prefix, required provider,
+# platform family of its one configured worker and its most slots.
 PROFILES = {
-    "linux": ("", "dev.buildpool.ohio", "mac", "linux/"),
-    "macos": ("macos", "dev.buildpool.ohio.macos", "mac", "darwin/"),
-    "aws": ("aws", "dev.buildpool.ohio.aws", "aws", "linux/"),
+    "linux": ("", "dev.buildpool.ohio", "mac", "linux/", 1),
+    "macos": ("macos", "dev.buildpool.ohio.macos", "mac", "darwin/", 2),
+    "aws": ("aws", "dev.buildpool.ohio.aws", "aws", "linux/", 99),
 }
 # The cleanup of a cancelled job and its tunnel needs more than launchd's default.
-LAUNCHD = dict(ExitTimeOut=60, ThrottleInterval=20, ProcessType="Background")
+LAUNCHD = dict(ExitTimeOut=60, ThrottleInterval=20)
+# Failures that leave an agent or slot as it is and fail the install.
+ERRORS = (RuntimeError, OSError, ValueError, subprocess.SubprocessError)
 
 
 def home(name, root=ROOT):
@@ -36,15 +48,26 @@ def home(name, root=ROOT):
 
 
 def keychain_item(service):
-    """Whether the login Keychain holds the item, without reading its secret."""
-    return subprocess.run(
-        ["/usr/bin/security", "find-generic-password", "-s", service, "-a", getpass.getuser(), str(KEYCHAIN)],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15).returncode == 0
+    """Whether the login Keychain holds the item, without reading its secret.
+
+    Only errSecItemNotFound means absent: a locked or unreachable Keychain raises."""
+    user = pwd.getpwuid(os.getuid()).pw_name
+    try:
+        code = subprocess.run(
+            ["/usr/bin/security", "find-generic-password", "-s", service, "-a", user, str(KEYCHAIN)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15).returncode
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Keychain lookup of {service} timed out") from exc
+    if code == NOT_FOUND:
+        return False
+    if code:
+        raise RuntimeError(f"Keychain lookup of {service} failed with exit {code}")
+    return True
 
 
 def worker(name, root=ROOT):
     """The agent's one worker, checked against its profile."""
-    _, _, provider, platform = PROFILES[name]
+    _, _, provider, platform, most = PROFILES[name]
     workers = tomllib.loads((home(name, root) / "worker.toml").read_text()).get("workers", [])
     if len(workers) != 1:
         raise ValueError("configure exactly one worker")
@@ -52,8 +75,8 @@ def worker(name, root=ROOT):
     slots = item.get("slots")
     if item.get("provider") != provider or not str(item.get("platform", "")).startswith(platform):
         raise ValueError(f"expected a {provider} worker for {platform}*")
-    if type(slots) is not int or not 1 <= slots <= (1 if name == "linux" else 99):
-        raise ValueError("invalid slot count" + (": the Linux agent has one engine socket" if name == "linux" else ""))
+    if type(slots) is not int or not 1 <= slots <= most:
+        raise ValueError(f"invalid slot count: the {name} agent runs 1 to {most} slots")
     if not isinstance(item.get("name"), str):
         raise ValueError("worker has no name")
     return item
@@ -80,26 +103,28 @@ def studio_macos(database):
 
 
 def plan(database, root=ROOT, has_item=keychain_item):
-    """The (agent, slot) pairs to run and why each other agent is left out."""
-    runs, skipped = [], {}
-    for name, (_, service, _, _) in PROFILES.items():
+    """Slots per agent to run, agents not enrolled, and enrolled agents held by an error.
+
+    An agent is enrolled when its worker.toml exists. A held agent keeps the
+    slots it has installed, as they are."""
+    slots, skipped, held = {}, {}, {}
+    for name, (_, service, *_) in PROFILES.items():
         if not (home(name, root) / "worker.toml").exists():
             skipped[name] = "not enrolled: no worker.toml"
             continue
-        if not has_item(service + ".worker"):
-            skipped[name] = f"not enrolled: no Keychain item {service}.worker"
-            continue
         try:
-            slots = worker(name, root)["slots"]
-        except (OSError, ValueError) as exc:
-            skipped[name] = f"invalid worker.toml: {exc}"
+            count = worker(name, root)["slots"]
+            if not has_item(service + ".worker"):
+                raise RuntimeError(f"no Keychain item {service}.worker")
+        except ERRORS as exc:
+            held[name] = str(exc)
             continue
         reason = studio_macos(database) if name == "macos" else None
         if reason:
-            skipped[name] = reason
+            held[name] = reason
             continue
-        runs.extend((name, slot) for slot in range(1, slots + 1))
-    return runs, skipped
+        slots[name] = count
+    return slots, skipped, held
 
 
 def arguments(name, slot):
@@ -107,56 +132,135 @@ def arguments(name, slot):
 
 
 def owned(agents):
-    """Installed pull-agent tasks, by the ProgramArguments this module writes."""
-    found = {}
-    for plist in agents.glob("dev.buildpool.pull-*.plist"):
-        args = plistlib.loads(plist.read_bytes()).get("ProgramArguments", [])
-        if len(args) == 5 and args[:2] == [str(WRAPPER), "--agent"] and args[2] in PROFILES:
-            found[plist.stem.removeprefix("dev.buildpool.")] = (args[2], int(args[4]))
-    return found
+    """Installed pull-agent tasks, by the ProgramArguments this module writes,
+    and why each other dev.buildpool.pull-* plist is not one."""
+    found, bad = {}, {}
+    for plist in sorted(agents.glob("dev.buildpool.pull-*.plist")):
+        task = plist.stem.removeprefix("dev.buildpool.")
+        try:
+            args = plistlib.loads(plist.read_bytes()).get("ProgramArguments")
+            if not (isinstance(args, list) and len(args) == 5 and args[:2] == [str(WRAPPER), "--agent"]
+                    and args[2] in PROFILES and args[3] == "worker"
+                    and re.fullmatch(r"[1-9][0-9]?", str(args[4])) and task == f"pull-{args[2]}-{args[4]}"):
+                raise ValueError("not a pull-agent slot written by services.py install")
+        except (plistlib.InvalidFileException, ValueError, OSError, AttributeError) as exc:
+            bad[task] = f"{plist.name}: {exc}"
+            continue
+        found[task] = (args[2], int(args[4]))
+    return found, bad
+
+
+def domain():
+    return f"gui/{os.getuid()}"
+
+
+def loaded(label):
+    return subprocess.run(["launchctl", "print", f"{domain()}/{label}"], capture_output=True,
+                          timeout=10).returncode == 0
 
 
 def bootout(agents, label):
-    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{label}"], capture_output=True)
+    """Stop label and remove its plist, or raise and keep the plist while it is still loaded."""
+    out = subprocess.run(["launchctl", "bootout", f"{domain()}/{label}"], capture_output=True, text=True,
+                         timeout=120)
+    if loaded(label):
+        raise RuntimeError(f"{label} is still loaded after launchctl bootout (exit {out.returncode}: "
+                           f"{(out.stderr or '').strip()}); kept its plist")
     (agents / (label + ".plist")).unlink(missing_ok=True)
 
 
-def place(source, destination, mode):
+def write(destination, data, mode):
+    """Replace destination by rename, never in place: a running bash reads its script lazily."""
     staged = destination.with_name(destination.name + ".new")
-    shutil.copyfile(source, staged)
+    staged.write_bytes(data)
     staged.chmod(mode)
     staged.replace(destination)
 
 
-def install(agent, agents, database, source):
-    """Install the wrapper and one LaunchAgent per enrolled slot.
+def retirable(agents):
+    """None without a hand-made Linux agent, else whether it runs the wrapper as install expects."""
+    plist = agents / (HAND_MADE + ".plist")
+    if not plist.exists():
+        return None
+    try:
+        return plistlib.loads(plist.read_bytes()).get("ProgramArguments") == [str(WRAPPER), "worker"]
+    except (plistlib.InvalidFileException, ValueError, OSError, AttributeError):
+        return False
+
+
+def retire(agents, start):
+    """Replace the hand-made Linux agent with the slot that start() loads.
+
+    Its plist is kept in the backup and loaded again if start() fails."""
+    plist = agents / (HAND_MADE + ".plist")
+    kept = ROOT / BACKUP / plist.name
+    kept.parent.mkdir(mode=0o700, exist_ok=True)
+    shutil.copy2(plist, kept)
+    bootout(agents, HAND_MADE)
+    try:
+        start()
+    except ERRORS as exc:
+        try:
+            bootout(agents, "dev.buildpool.pull-linux-1")
+        except ERRORS as stuck:
+            raise RuntimeError(f"starting pull-linux-1 failed ({exc}) and it stays loaded ({stuck}); "
+                               f"{HAND_MADE} not restored, its plist is in {kept.parent}") from exc
+        shutil.copy2(kept, plist)
+        back = subprocess.run(["launchctl", "bootstrap", domain(), str(plist)], capture_output=True, text=True,
+                              timeout=30)
+        restored = "restored" if back.returncode == 0 else f"restoring it failed too: {back.stderr.strip()}"
+        raise RuntimeError(f"starting pull-linux-1 failed ({exc}); {HAND_MADE} {restored}") from exc
+    for name in HAND_MADE_FILES:
+        if (ROOT / name).exists():
+            (ROOT / name).replace(ROOT / BACKUP / name)
+
+
+def install(agent, agents, database, source, has_item=keychain_item):
+    """Install the wrapper and one LaunchAgent per enrolled slot; 1 when anything was left as it is.
 
     agent(task, arguments, extra) writes and loads dev.buildpool.<task>."""
     if not (ROOT / "buildpool").exists():
         print("Pull agents: skipped, no agent binary in", ROOT)
-        return
+        return 0
     WRAPPER.parent.mkdir(parents=True, exist_ok=True)
-    backup = ROOT / "buildpool-ohio.pre-bp-0jo.13"
+    backup = ROOT / BACKUP / WRAPPER.name
     if WRAPPER.exists() and not backup.exists() and "services.py install" not in WRAPPER.read_text():
+        backup.parent.mkdir(mode=0o700, exist_ok=True)
         shutil.copy2(WRAPPER, backup)
-    # Rename, never rewrite in place: a running bash reads its script lazily.
-    place(source / "guest-dns.sh", ROOT / "guest-dns.sh", 0o600)
-    place(source / "pull-engine-check.sh", ROOT / "engine-check.sh", 0o600)
-    url = ROOT / "controller-url"
-    url.with_suffix(".new").write_text(CONTROLLER)
-    url.with_suffix(".new").replace(url)
-    place(source / "pull-agent.sh", WRAPPER, 0o700)
-    runs, skipped = plan(database)
+    write(ROOT / "guest-dns.sh", (source / "guest-dns.sh").read_bytes(), 0o600)
+    write(ROOT / "engine-check.sh", (source / "pull-engine-check.sh").read_bytes(), 0o600)
+    write(ROOT / "controller-url", CONTROLLER.encode(), 0o600)
+    write(WRAPPER, (source / "pull-agent.sh").read_bytes(), 0o700)
+    slots, skipped, held = plan(database, ROOT, has_item)
+    installed, errors = owned(agents)
+    retiring = "linux" in slots and retirable(agents) is not None
+    if retiring and not retirable(agents):
+        held["linux"] = (f"{HAND_MADE}.plist does not run {WRAPPER} worker; "
+                         "remove that LaunchAgent to enroll the Linux agent")
+        del slots["linux"]
+        retiring = False
+    wanted = {f"pull-{name}-{slot}": (name, slot) for name, count in slots.items() for slot in range(1, count + 1)}
+    for task, (name, _) in installed.items():
+        if task not in wanted and name not in held:
+            try:
+                bootout(agents, "dev.buildpool." + task)
+            except ERRORS as exc:
+                errors[task] = str(exc)
+    for task, (name, slot) in wanted.items():
+        def start(task=task, name=name, slot=slot):
+            agent(task, arguments(name, slot), LAUNCHD)
+        try:
+            if retiring and task == "pull-linux-1":
+                retire(agents, start)
+            else:
+                start()
+        except ERRORS as exc:
+            errors[task] = str(exc)
     for name, reason in skipped.items():
         print(f"Pull agent {name}: {reason}")
-    hand_made = agents / (HAND_MADE + ".plist")
-    if ("linux", 1) in runs and hand_made.exists() and plistlib.loads(hand_made.read_bytes()).get("ProgramArguments") == [str(WRAPPER), "worker"]:
-        bootout(agents, HAND_MADE)
-    wanted = {f"pull-{name}-{slot}": (name, slot) for name, slot in runs}
-    for task in owned(agents).keys() - wanted.keys():
-        bootout(agents, "dev.buildpool." + task)
-    for task, (name, slot) in wanted.items():
-        agent(task, arguments(name, slot), LAUNCHD)
+    for name, reason in {**held, **errors}.items():
+        print(f"Pull agent {name}: error, left as it is: {reason}")
+    return int(bool(held or errors))
 
 
 def running(label):
@@ -165,20 +269,45 @@ def running(label):
         raise RuntimeError(f"{label} is not running")
 
 
-def check(name, slot, label, root=ROOT, alive=running):
+def check(name, slot, agents, root=ROOT, alive=running):
+    label = f"dev.buildpool.pull-{name}-{slot}"
+    if not (home(name, root) / "worker.toml").exists():
+        raise RuntimeError(f"{label} is installed but the {name} agent is not enrolled; run services.py install")
+    item = worker(name, root)
+    if slot > item["slots"]:
+        raise RuntimeError(f"{label} is installed beyond the {item['slots']} configured slots")
+    if not (agents / (label + ".plist")).exists():
+        raise RuntimeError(f"{label} is not installed; run services.py install")
     alive(label)
-    marker = home(name, root) / "state" / f"{worker(name, root)['name']}.{slot}.unclean"
-    if marker.exists():
+    if (home(name, root) / "state" / f"{item['name']}.{slot}.unclean").exists():
         raise RuntimeError(f"slot {slot} is quarantined after an uncertain cleanup")
 
 
-def checks(agents, engine_probe):
-    """A health check for each installed pull-agent slot."""
-    found = {}
-    for task, (name, slot) in sorted(owned(agents).items()):
-        def probe(name=name, slot=slot, label="dev.buildpool." + task):
-            check(name, slot, label)
+def checks(agents, engine_probe, root=ROOT, alive=running):
+    """A health check per enrolled or installed pull-agent slot, bad plist and invalid worker.toml."""
+    installed, bad = owned(agents)
+    slots, found = dict(installed), {}
+
+    def failing(reason):
+        def fail():
+            raise RuntimeError(reason)
+        return fail
+
+    for name in PROFILES:
+        if not (home(name, root) / "worker.toml").exists():
+            continue
+        try:
+            count = worker(name, root)["slots"]
+        except (OSError, ValueError) as exc:
+            found["pull_" + name] = failing(f"invalid worker.toml: {exc}")
+            continue
+        slots.update({f"pull-{name}-{slot}": (name, slot) for slot in range(1, count + 1)})
+    for task, (name, slot) in slots.items():
+        def probe(name=name, slot=slot):
+            check(name, slot, agents, root, alive)
             if name == "linux":
-                engine_probe(ROOT / "engine.sock")
+                engine_probe(root / "engine.sock")
         found[task.replace("-", "_")] = probe
-    return found
+    for task, reason in bad.items():
+        found[task.replace("-", "_")] = failing(reason)
+    return dict(sorted(found.items()))

@@ -297,8 +297,8 @@ token_env = "BUILDPOOL_STUDIO_OBSERVER"
                 if any(BACKUPS.glob("controller-*.sqlite")):
                     break
                 time.sleep(1)
-    pull_agents.install(lambda task, arguments, extra: agent(task, arguments, extra=extra, restart=False),
-                        AGENTS, DB, Path(__file__).resolve().parent)
+    return pull_agents.install(lambda task, arguments, extra: agent(task, arguments, extra=extra, restart=False),
+                               AGENTS, DB, Path(__file__).resolve().parent)
 
 
 if __name__ == "__main__":
