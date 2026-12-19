@@ -1,6 +1,7 @@
 from pathlib import Path
 import plistlib
 import sqlite3
+import shutil
 import subprocess
 import tempfile
 import time
@@ -335,7 +336,9 @@ class PullAgents(unittest.TestCase):
         root.mkdir(parents=True)
         rows = [(["run", "--", "true"], False), (["--agent", "other", "run"], True),
                 (["run", "--server=x", "--", "true"], True), (["worker", "0"], True),
-                (["--agent", "aws", "worker", "1", "2"], True), (["status"], True)]
+                (["--agent", "aws", "worker", "1", "2"], True), (["status"], True),
+                (["logs", "--state-dir=x", "7"], True), (["watch", "--server", "x", "7"], True),
+                (["cancel", "--server=x", "7"], True), (["cancel", "--state-dir=x", "7"], True)]
         for argv, url in rows:
             with self.subTest(argv=argv):
                 if url:
@@ -343,6 +346,106 @@ class PullAgents(unittest.TestCase):
                 result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", *argv], capture_output=True,
                                         env={"HOME": str(self.work / "home"), "PATH": "/usr/bin:/bin"})
                 self.assertEqual(result.returncode, 2 if url else 1, result.stderr)
+
+    @staticmethod
+    def search_list():
+        out = subprocess.run(["/usr/bin/security", "list-keychains", "-d", "user"],
+                             capture_output=True, text=True, check=True).stdout
+        return [line.strip().strip('"') for line in out.splitlines() if line.strip()]
+
+    @classmethod
+    def forget_keychain(cls, keychain):
+        """Drop only this keychain from the current search list, never restoring a stale snapshot."""
+        own = {str(keychain), str(keychain.resolve())}
+        kept = [path for path in cls.search_list() if path not in own and str(Path(path).resolve()) not in own]
+        subprocess.run(["/usr/bin/security", "list-keychains", "-d", "user", "-s", *kept],
+                       capture_output=True, check=True)
+        return own
+
+    def cleanup_keychain(self, keychain):
+        own = self.forget_keychain(keychain)
+        subprocess.run(["/usr/bin/security", "delete-keychain", str(keychain)], capture_output=True)
+        self.assertFalse(own & set(self.search_list()))
+
+    def test_wrapper_runs_job_commands_with_the_fixed_agent_configuration(self):
+        home = self.work / "home"
+        root = home / ".local/state/buildpool-ohio"
+        keychains = home / "Library/Keychains"
+        keychains.mkdir(parents=True)
+        root.mkdir(parents=True)
+        (root / "controller-url").write_text("https://controller.example.ts.net")
+        stub = root / "buildpool"
+        stub.write_text('#!/bin/bash\nprintf "%s\\n" "$@" "token=$BUILDPOOL_SUBMIT_TOKEN" '
+                        '"server=${BUILDPOOL_SERVER-unset}" >"$STUB_OUT"\n')
+        stub.chmod(0o755)
+        keychain = keychains / "login.keychain-db"
+        self.addCleanup(self.cleanup_keychain, keychain)
+        user = subprocess.run(["/usr/bin/id", "-un"], capture_output=True, text=True, check=True).stdout.strip()
+        for command in (["create-keychain", "-p", "x", str(keychain)],
+                        ["add-generic-password", "-s", "dev.buildpool.ohio.macos.submit", "-a", user, "-w",
+                         "submit-secret", str(keychain)]):
+            subprocess.run(["/usr/bin/security", *command], check=True, capture_output=True)
+            if command[0] == "create-keychain":
+                # The wrapper passes the keychain path explicitly, so it never needs the search list.
+                self.forget_keychain(keychain)
+        out = self.work / "argv"
+        env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "STUB_OUT": str(out), "BUILDPOOL_SERVER": "https://other"}
+        fixed = ["--server", "https://controller.example.ts.net", "--config", str(root / "macos/worker.toml"),
+                 "--state-dir", str(root / "macos/state"), "--dagger",
+                 str(home / "Library/Application Support/Buildpool/bin/dagger")]
+        tail = ["token=submit-secret", "server=unset"]
+        rows = [(["logs", "--follow", "7"], ["logs", "--pull", "--follow", "7"]),
+                (["watch", "7"], ["jobs", "watch", "--pull", "7"]),
+                (["cancel", "7"], ["jobs", "cancel", "--pull", "7"]),
+                (["run", "--", "make", "--config=x"], ["run", "--pull", "--", "make", "--config=x"])]
+        for argv, expected in rows:
+            with self.subTest(argv=argv):
+                out.unlink(missing_ok=True)
+                result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", "--agent", "macos", *argv],
+                                        capture_output=True, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(out.read_text().splitlines(), [*fixed, *expected, *tail])
+        subprocess.run(["/usr/bin/security", "add-generic-password", "-s", "dev.buildpool.ohio.aws.submit", "-a", user,
+                        "-w", "aws-secret", str(keychain)], check=True, capture_output=True)
+        out.unlink(missing_ok=True)
+        result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", "--agent", "aws", "logs", "7"],
+                                capture_output=True, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(out.read_text().splitlines(), [*fixed[:3], str(root / "aws/worker.toml"), "--state-dir",
+                                                       str(root / "aws/state"), *fixed[6:], "logs", "--pull", "7",
+                                                       "token=aws-secret", "server=unset"])
+        # Usage and Keychain failures: no Keychain item exists under this HOME, so any read would fail.
+        bare = self.work / "bare"
+        (bare / ".local/state/buildpool-ohio").mkdir(parents=True)
+        (bare / ".local/state/buildpool-ohio/controller-url").write_text("https://controller.example.ts.net")
+        shutil.copy(stub, bare / ".local/state/buildpool-ohio/buildpool")
+        bare_env = dict(env, HOME=str(bare))
+        usage = [(["logs", "-h"], ["logs", "--pull", "-h"]), (["watch", "--help"], ["jobs", "watch", "--pull", "--help"]),
+                 (["logs"], ["logs", "--pull"]), (["cancel"], ["jobs", "cancel", "--pull"])]
+        for argv, expected in usage:
+            with self.subTest(argv=argv):
+                out.unlink(missing_ok=True)
+                result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", "--agent", "macos", *argv],
+                                        capture_output=True, env=bare_env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                lines = out.read_text().splitlines()
+                self.assertEqual(lines[-len(expected) - 2:], [*expected, "token=", "server=unset"])
+        for argv in (["logs", "7"], ["run", "--", "true"]):
+            with self.subTest(argv=argv):
+                out.unlink(missing_ok=True)
+                result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", "--agent", "macos", *argv],
+                                        capture_output=True, env=bare_env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(out.exists(), "a Keychain failure must not exec the CLI")
+        for command in ("logs", "watch", "cancel"):
+            for option in (["--server", "x"], ["--server=x"], ["--config=x"], ["--state-dir", "x"], ["--state-dir=x"],
+                           ["--dagger=x"], ["--", "--server"]):
+                with self.subTest(command=command, option=option):
+                    out.unlink(missing_ok=True)
+                    result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", "--agent", "macos", command,
+                                             *option, "7"], capture_output=True, env=env)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertFalse(out.exists())
 
     def test_bootout_waits_for_launchd_to_unload_the_job(self):
         self.ready()

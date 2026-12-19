@@ -2,6 +2,9 @@
 # Pull agents and submitter for the cloud controller. services.py install
 # copies this file to ~/.local/bin/buildpool-ohio; edit it here.
 #   buildpool-ohio [--agent linux|macos|aws] run [run options] -- COMMAND
+#   buildpool-ohio [--agent linux|macos|aws] logs [logs options] ID
+#   buildpool-ohio [--agent linux|macos|aws] watch [--timings] ID
+#   buildpool-ohio [--agent linux|macos|aws] cancel ID
 #   buildpool-ohio [--agent linux|macos|aws] worker [SLOT]   (LaunchAgents)
 # Each agent has its own config, state directory and Keychain items.
 set -euo pipefail
@@ -29,19 +32,35 @@ credential() {
 command=${1:-}
 shift || true
 case "$command" in
-run)
+run | logs | watch | cancel)
+    help=0
+    if [[ $command != run && $# -eq 0 ]]; then help=1; fi
     for option in "$@"; do
         case "$option" in
-            --) break ;;
+            --) if [[ $command == run ]]; then break; fi ;;
+            -h | --help) help=1 ;;
+            # The prefix match also refuses a future option that merely starts with one of these names: intended.
             --server* | --config* | --state-dir* | --dagger*) echo "Fixed Studio worker configuration" >&2; exit 2 ;;
         esac
     done
-    BUILDPOOL_SUBMIT_TOKEN=$(credential submit)
-    export BUILDPOOL_SUBMIT_TOKEN
-    exec "${cli[@]}" run --pull "$@"
+    # Usage output needs no credential, so it never reads the Keychain.
+    if [[ $help == 0 ]]; then
+        BUILDPOOL_SUBMIT_TOKEN=$(credential submit)
+        if test -z "$BUILDPOOL_SUBMIT_TOKEN"; then
+            echo "pull-agent: empty submit token in Keychain item $item.submit" >&2
+            exit 1
+        fi
+        export BUILDPOOL_SUBMIT_TOKEN
+    fi
+    case "$command" in
+        run) exec "${cli[@]}" run --pull "$@" ;;
+        logs) exec "${cli[@]}" logs --pull "$@" ;;
+        watch) exec "${cli[@]}" jobs watch --pull "$@" ;;
+        cancel) exec "${cli[@]}" jobs cancel --pull "$@" ;;
+    esac
     ;;
 worker) ;;
-*) echo "Expected run or worker" >&2; exit 2 ;;
+*) echo "Expected run, logs, watch, cancel or worker" >&2; exit 2 ;;
 esac
 
 slot=${1:-1}
