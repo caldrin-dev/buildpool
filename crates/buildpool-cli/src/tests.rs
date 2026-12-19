@@ -45,3 +45,47 @@ fn ci_logs_have_no_pull_spool() {
     assert!(Cli::try_parse_from(["buildpool", "ci", "logs", "--pull", "4"]).is_err());
     assert!(Cli::try_parse_from(["buildpool", "logs", "--pull", "4"]).is_ok());
 }
+
+#[test]
+fn the_studio_wrapper_job_commands_parse() {
+    let fixed = [
+        "buildpool",
+        "--server",
+        "https://controller.example.ts.net",
+        "--config",
+        "worker.toml",
+        "--state-dir",
+        "state",
+        "--dagger",
+        "dagger",
+    ];
+    let shapes: [&[&str]; 6] = [
+        &["logs", "--pull", "4"],
+        &["logs", "--pull", "--follow", "4"],
+        &[
+            "logs", "--pull", "-f", "--after", "2", "--json", "--failed", "4",
+        ],
+        &["jobs", "watch", "--pull", "4"],
+        &["jobs", "watch", "--pull", "--timings", "4"],
+        &["jobs", "cancel", "--pull", "4"],
+    ];
+    for shape in shapes {
+        let argv = fixed.iter().chain(shape);
+        if let Err(error) = Cli::try_parse_from(argv) {
+            panic!("{shape:?}: {error}");
+        }
+    }
+    for shape in [
+        &["logs", "--pull", "--help"][..],
+        &["jobs", "cancel", "--pull", "-h"],
+    ] {
+        let Err(error) = Cli::try_parse_from(fixed.iter().chain(shape)) else {
+            panic!("{shape:?} parsed");
+        };
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::DisplayHelp,
+            "{shape:?}"
+        );
+    }
+}
