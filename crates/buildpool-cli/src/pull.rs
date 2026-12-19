@@ -4,7 +4,7 @@ use buildpool::{
     Pool,
     controller::{
         Submission,
-        agent::{self, PullJob},
+        agent::{self, PullJob, PullOutcome, PullReport},
         pull::PullClient,
     },
 };
@@ -92,6 +92,32 @@ pub(super) async fn watch(client: &PullClient, state: &Path, id: i64, timings: b
     }
 }
 
+/// Attach like [`watch`], but print one JSON object for the job's end and
+/// leave its output to `logs --pull`. The exit code is the one `watch` gives.
+pub(super) async fn watch_json(client: &PullClient, state: &Path, id: i64) -> Result<u8> {
+    let job = PullJob::open(client, state, id)?;
+    let stop = shutdown()?;
+    let report = tokio::select! {
+        report = job.report(client) => report,
+        () = stop => return Ok(130),
+    };
+    // One line, so a caller may read it as a single JSON record.
+    println!("{}", serde_json::to_string(&report)?);
+    exit_code(&report)
+}
+
+fn exit_code(report: &PullReport) -> Result<u8> {
+    match (report.outcome, report.exit_code) {
+        (_, Some(code)) => Ok(code),
+        (PullOutcome::Cancelled, None) => Ok(130),
+        _ => bail!(
+            "job {}: {}",
+            report.id,
+            report.error.as_deref().unwrap_or("ended without a result")
+        ),
+    }
+}
+
 pub(super) async fn cancel(client: &PullClient, state: &Path, id: i64) -> Result<()> {
     let job = PullJob::open(client, state, id)?;
     let accepted = job.cancel(client).await?;
@@ -112,3 +138,6 @@ async fn finish(client: &PullClient, job: &PullJob, timings: bool) -> Result<u8>
         },
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -9,6 +9,7 @@ fn pull_commands_report_a_missing_job_with_exit_code_125() {
     std::fs::create_dir_all(&state).unwrap();
     for argv in [
         &["jobs", "watch", "--pull", "7"][..],
+        &["jobs", "watch", "--pull", "--json", "7"],
         &["jobs", "cancel", "--pull", "7"],
         &["logs", "--pull", "7"],
     ] {
@@ -21,6 +22,7 @@ fn pull_commands_report_a_missing_job_with_exit_code_125() {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(125), "{argv:?}");
+        assert!(output.stdout.is_empty(), "{argv:?}: no job, no JSON");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             stderr.contains("no detached pull job 7"),

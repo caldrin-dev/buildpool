@@ -188,7 +188,8 @@ submitter read when they start. Submit with
 `buildpool-ohio [--agent macos|aws] run [options] -- command`, which uses the
 Linux agent by default. A job submitted with `--detach` is followed with
 `buildpool-ohio [--agent …] logs [-f|--follow] [--after N] [--json] [--failed] ID`,
-`watch [--timings] ID` and `cancel ID`, which run `logs --pull`, `jobs watch --pull` and
+`watch [--timings|--json] ID` and `cancel ID` (`watch --json` prints the machine-readable
+outcome described in the top-level README under "Pull job outcome"), which run `logs --pull`, `jobs watch --pull` and
 `jobs cancel --pull` with the same fixed configuration, state directory and
 submit token as `run`. ID is the positive integer job ID. Use the same `--agent`
 that submitted the job: another agent's state directory does not have the job.

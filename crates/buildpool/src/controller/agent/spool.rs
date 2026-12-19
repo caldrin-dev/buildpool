@@ -1,6 +1,6 @@
 //! Private local authorization. The controller never supplies a path or command.
 use super::{LocalTicket, Submission, random_id};
-use crate::{ContainerSource, JobResult, queue::now_ms, source_files::filters};
+use crate::{ContainerSource, JobResult, Outcome, queue::now_ms, source_files::filters};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -410,6 +410,12 @@ pub(super) fn acknowledged(dir: &Path) -> bool {
     dir.join("accepted").is_file()
 }
 
+/// Whether the executor recorded how the job ended, either a command result
+/// or an error.
+pub(super) fn has_result(dir: &Path) -> bool {
+    dir.join("result").is_file()
+}
+
 /// The executor's error for a job that produced no command result.
 pub(super) fn failure(dir: &Path) -> Result<Option<String>> {
     if !dir.join("result").is_file() {
@@ -571,7 +577,20 @@ pub(super) fn consume(dir: &Path, ticket: &LocalTicket, id: i64) -> Result<Manif
     Ok(manifest)
 }
 
+/// How a job without a command result ended. The tag is written before the
+/// result, so a reader that sees the result also sees the tag.
+pub(super) fn failure_outcome(dir: &Path) -> Outcome {
+    bounded(&dir.join("outcome"), 64)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Outcome::InfrastructureError)
+}
+
 pub(super) fn result(dir: &Path, value: &Result<JobResult>) -> Result<()> {
+    if let Err(error) = value {
+        let outcome = crate::ended::outcome_of(error).unwrap_or(Outcome::InfrastructureError);
+        save(dir, "outcome", &serde_json::to_vec(&outcome)?)?;
+    }
     let result = value.as_ref().map_err(|error| format!("{error:#}"));
     let bytes = serde_json::to_vec(&result)?;
     ensure!(

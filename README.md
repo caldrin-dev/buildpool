@@ -221,6 +221,51 @@ that Mac. Detached and keyed jobs, with their key and local result, are kept for
 time budget plus 24 hours from submission, after which the key is forgotten. Logs stay in the submitter's state
 directory.
 
+### Pull job outcome
+
+`buildpool jobs watch --pull --json ID` waits like `watch --pull`, then prints
+one JSON object on one line instead of the command's output (read that with
+`logs --pull`):
+
+```json
+{"id":7,"status":"failed","exit_code":null,"outcome":"timeout","error":"job exceeded its execution deadline: deadline has elapsed","worker":null,"attempt":null}
+```
+
+| field | meaning |
+| --- | --- |
+| `id` | the job number |
+| `status` | the controller's final state: `succeeded`, `failed`, `cancelled`, `interrupted`, or `unknown` when it could not be read |
+| `exit_code` | the command's exit status; null when it produced none |
+| `outcome` | `succeeded` (exit 0), `failed` (nonzero exit), `timeout` (execution timeout), `queue_deadline` (no slot in time), `interrupted` (worker lost or fenced; safe to resubmit), `cancelled`, `infrastructure` (Buildpool could not run the job, or its end could not be established) |
+| `error` | the failure text, or null |
+| `worker`, `attempt` | the worker and attempt number of a command that ran; otherwise null |
+
+`status` and `outcome` can differ: a job whose command timed out is `failed`
+with outcome `timeout`. The controller never runs a pull job a second time
+(Spot retries are for controller-run jobs), so resubmit an `interrupted` job
+yourself. A pull job is `interrupted` when its worker's lease lapses, the
+controller restarts, the agent fences the attempt itself (a failed lease
+renewal, a clock jump or the agent stopping), or a leased Spot instance is
+reclaimed after its interruption notice reached the controller. A Spot engine
+that disappears before the notice is processed reports `infrastructure`.
+
+A command that ran but whose result this machine did not collect (the worker
+never recorded the completion, or publishing `--out` failed) reports
+`infrastructure` with a null `exit_code`; its output is still in
+`logs --pull`. With a controller older than this feature, a job the
+controller ended without running it, such as at its queue deadline, also
+reports `infrastructure`, after a 12-second wait for a completion receipt;
+so does an attempt the agent fenced itself after the command ran, where a
+current controller reports `interrupted`.
+Results recorded by an agent older than this feature report `infrastructure`
+for every execution failure.
+
+The exit code is unchanged: the command's own status when it ran, 130 when
+cancelled, 125 with the error on stderr otherwise. A job that cannot be found
+exits 125 and prints no JSON. Interrupting the watcher itself (SIGINT or
+SIGTERM) exits 130 without printing JSON and leaves the job running.
+`--json` needs `--pull` and cannot be combined with `--timings`.
+
 Paths in the request, including `--out`, are resolved when the job is
 submitted, so a job can be watched from any directory. A key matches a
 request with the same resolved paths, platform, command, environment and

@@ -37,6 +37,61 @@ fn allow() -> Network {
     }
 }
 
+#[tokio::test]
+async fn a_failed_execution_carries_how_its_attempt_ended() {
+    use crate::ended::outcome_of;
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(Config::parse(CONFIG).unwrap(), dir.path(), "dagger".into()).unwrap();
+    let options = || RunOptions {
+        wait_for_slot: Duration::ZERO,
+        ..RunOptions::default()
+    };
+    let ticket = Ticket::new(dir.path(), pool.request(&options())).unwrap();
+    let run = |cancel: CancellationToken| {
+        let job = job(dir.path(), Network::None {}, Network::None {});
+        let options = options();
+        let (pool, ticket) = (&pool, &ticket);
+        async move { pool.run_ticket(job, options, ticket, &cancel, None).await }
+    };
+    // No engine answers: the slot was never obtained in time.
+    let error = run(CancellationToken::new()).await.err().unwrap();
+    assert_eq!(
+        outcome_of(&error),
+        Some(Outcome::QueueDeadline),
+        "{error:#}"
+    );
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let error = run(cancelled).await.err().unwrap();
+    assert_eq!(outcome_of(&error), Some(Outcome::Cancelled), "{error:#}");
+}
+
+#[tokio::test]
+async fn an_unreachable_engine_on_a_reserved_slot_is_an_infrastructure_failure() {
+    use crate::ended::outcome_of;
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(Config::parse(CONFIG).unwrap(), dir.path(), "dagger".into()).unwrap();
+    let slot = pool.reserve_local(&pool.workers()[0], 1).unwrap().unwrap();
+    let options = RunOptions::default();
+    let ticket = Ticket::reserved(7, pool.request(&options), dir.path().join("logs"));
+    let job = job(dir.path(), Network::None {}, Network::None {});
+    let placement = Placement::Local {
+        slot,
+        worktree: dir.path().into(),
+    };
+    let error = pool
+        .execute_ticket(job, options, &ticket, &CancellationToken::new(), placement)
+        .await
+        .err()
+        .unwrap();
+    // The slot was held all along: this is a broken engine, not a queue wait.
+    assert_eq!(
+        outcome_of(&error),
+        Some(Outcome::InfrastructureError),
+        "{error:#}"
+    );
+}
+
 #[test]
 fn an_allow_job_is_refused_without_egress() {
     assert_eq!(

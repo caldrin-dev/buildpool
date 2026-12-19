@@ -216,6 +216,10 @@ enum Jobs {
         /// Attach to a detached pull job submitted from this machine.
         #[arg(long)]
         pull: bool,
+        /// Print one JSON object describing how the pull job ended, instead
+        /// of its output. Only for `--pull`.
+        #[arg(long, requires = "pull", conflicts_with = "timings")]
+        json: bool,
     },
     Cancel {
         id: i64,
@@ -419,15 +423,15 @@ async fn run(cli: Cli) -> Result<u8> {
                     id,
                     timings,
                     pull: true,
+                    json,
                 },
         } => {
-            pull::watch(
-                &pull::submitter(cli.server.as_deref())?,
-                &state,
-                id,
-                timings,
-            )
-            .await
+            let client = pull::submitter(cli.server.as_deref())?;
+            if json {
+                pull::watch_json(&client, &state, id).await
+            } else {
+                pull::watch(&client, &state, id, timings).await
+            }
         }
         Action::Jobs {
             action: Jobs::Cancel { id, pull: true },
