@@ -91,6 +91,18 @@ pub(super) async fn settle(
     ticket: &LocalTicket,
     dir: &Path,
 ) -> Result<Settled> {
+    settle_timed(client, ticket, dir)
+        .await
+        .map(|(settled, _)| settled)
+}
+
+/// [`settle`], also returning the timing the controller sent with the
+/// terminal status reply.
+pub(super) async fn settle_timed(
+    client: &PullClient,
+    ticket: &LocalTicket,
+    dir: &Path,
+) -> Result<(Settled, Option<PullTiming>)> {
     loop {
         let reply = match client.local_status(ticket).await {
             Ok(reply) => reply,
@@ -100,13 +112,13 @@ pub(super) async fn settle(
             status,
             outcome,
             error,
-            timing: _,
+            timing,
         } = reply;
         match status.as_str() {
             "queued" | "scheduling" | "running" | "cancelling" => {
                 sleep(Duration::from_millis(250)).await
             }
-            "cancelled" => return Ok(Settled::Cancelled),
+            "cancelled" => return Ok((Settled::Cancelled, timing)),
             "succeeded" | "failed" => {
                 // Only a command that ran leaves a receipt to wait for. An
                 // older controller does not say, so wait as before.
@@ -121,11 +133,12 @@ pub(super) async fn settle(
                         .or(error)
                         .unwrap_or_else(|| "the job ended without a result".into());
                     let error = anyhow!(error);
-                    return Ok(Settled::Unfinished(Unfinished {
+                    let unfinished = Unfinished {
                         status,
                         outcome,
                         error,
-                    }));
+                    };
+                    return Ok((Settled::Unfinished(unfinished), timing));
                 }
                 // The status transaction commits before the worker receives
                 // its response. A status alone never authorizes an export.
@@ -140,15 +153,16 @@ pub(super) async fn settle(
                         "the controller reports the job {status}, but the worker on this \
                          machine never recorded that completion, so its result is withheld"
                     );
-                    return Ok(Settled::Unfinished(Unfinished {
+                    let unfinished = Unfinished {
                         status,
                         outcome,
                         error,
-                    }));
+                    };
+                    return Ok((Settled::Unfinished(unfinished), timing));
                 }
-                return Ok(Settled::Finished(status == "succeeded"));
+                return Ok((Settled::Finished(status == "succeeded"), timing));
             }
-            "interrupted" => return Ok(Settled::Interrupted(error)),
+            "interrupted" => return Ok((Settled::Interrupted(error), timing)),
             _ => bail!("unknown job status"),
         }
     }
@@ -247,7 +261,7 @@ impl PullJob {
 
     /// Wait for the job, then publish its output once. `None` means cancelled.
     pub async fn wait(&self, client: &PullClient) -> Result<Option<JobResult>> {
-        match self.settle(client).await? {
+        match settle(client, &self.ticket, &self.dir).await? {
             Settled::Cancelled => Ok(None),
             Settled::Interrupted(reason) => Err(JobInterrupted(reason).into()),
             Settled::Finished(succeeded) => self.collect(succeeded).await.map(Some),
@@ -255,12 +269,11 @@ impl PullJob {
         }
     }
 
-    pub(super) async fn settle(&self, client: &PullClient) -> Result<Settled> {
-        settle(client, &self.ticket, &self.dir).await
-    }
-
-    pub(super) async fn timing(&self, client: &PullClient) -> Option<PullTiming> {
-        client.local_status(&self.ticket).await.ok()?.timing
+    pub(super) async fn settle_timed(
+        &self,
+        client: &PullClient,
+    ) -> Result<(Settled, Option<PullTiming>)> {
+        settle_timed(client, &self.ticket, &self.dir).await
     }
 
     pub(super) async fn collect(&self, succeeded: bool) -> Result<JobResult> {

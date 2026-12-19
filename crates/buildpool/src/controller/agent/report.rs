@@ -123,21 +123,8 @@ impl PullJob {
     /// Wait for the job and describe how it ended. Unlike [`PullJob::wait`]
     /// this never fails: whatever stops the wait is classified.
     pub async fn report(&self, client: &PullClient) -> PullReport {
-        let mut report = self.describe(client).await;
-        if report.status != PullStatus::Unknown {
-            // The job is terminal, so its timing no longer changes. A failed
-            // read leaves it null rather than failing the report.
-            report.timing = self
-                .timing(client)
-                .await
-                .filter(|timing| *timing != PullTiming::default());
-        }
-        report
-    }
-
-    async fn describe(&self, client: &PullClient) -> PullReport {
         let id = self.id();
-        let settled = match self.settle(client).await {
+        let (settled, timing) = match self.settle_timed(client).await {
             Ok(settled) => settled,
             Err(error) => {
                 let error = Some(format!("{error:#}"));
@@ -149,6 +136,14 @@ impl PullJob {
                 );
             }
         };
+        let mut report = self.describe(id, settled).await;
+        // The terminal reply carries the final timing; a reply with neither
+        // field set is reported as null.
+        report.timing = timing.filter(|timing| *timing != PullTiming::default());
+        report
+    }
+
+    async fn describe(&self, id: i64, settled: Settled) -> PullReport {
         match settled {
             Settled::Cancelled => {
                 PullReport::ended(id, PullStatus::Cancelled, PullOutcome::Cancelled, None)

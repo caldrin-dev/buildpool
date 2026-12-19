@@ -416,7 +416,9 @@ async fn pull_listener_scopes_claims_and_receipts_to_authenticated_worker() {
     assert_eq!(status.status, "succeeded");
     assert_eq!(status.outcome, Some(crate::Outcome::Passed));
     assert_eq!(status.error, None);
-    assert_eq!(status.timing.unwrap().source_sync_ms, None);
+    let timing = status.timing.unwrap();
+    assert!(timing.queue_ms.unwrap() < 60_000);
+    assert_eq!(timing.source_sync_ms, None);
     app.shutdown.cancel();
     task.await.unwrap().unwrap();
     admin_task.abort();

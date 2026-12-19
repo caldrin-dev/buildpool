@@ -472,6 +472,10 @@ fn the_local_status_says_how_the_controller_ended_the_job() {
     let ran = status("ran");
     assert_eq!(ran.status, "failed");
     assert_eq!(ran.outcome, Some(Outcome::InfrastructureError));
-    assert_eq!(ran.timing.unwrap().source_sync_ms, Some(1234));
+    let timing = ran.timing.unwrap();
+    assert_eq!(timing.source_sync_ms, Some(1234));
+    // Claimed and completed within moments of submission, plus the worker's
+    // own reported queue (zero in this fixture): far below a minute.
+    assert!(timing.queue_ms.unwrap() < 60_000);
     assert!(db.local_status(WORKER, &ticket("gone")).unwrap().is_none());
 }
