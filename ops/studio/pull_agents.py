@@ -18,7 +18,7 @@ import tomllib
 from urllib.parse import urlsplit
 
 # The cloud controller's pull origin. Change it here and reinstall.
-CONTROLLER = "https://buildpool-ci-observer.tail3640a.ts.net:8443"
+CONTROLLER = "https://buildpool.tail3640a.ts.net"
 
 HOME = Path.home()
 ROOT = HOME / ".local/state/buildpool-ohio"
