@@ -1,6 +1,7 @@
 use crate::aws::{Aws, InstanceState, Tunnel};
 use crate::dagger::{self, Session, SourceSettings};
 use crate::egress::{self, Egress};
+use crate::ended::ended;
 use crate::fleet::{self, Inventory, Target};
 use crate::queue::{Request, Ticket, milliseconds, now_ms};
 use crate::slots::{Slot, Slots};
@@ -530,8 +531,9 @@ impl Pool {
                     Outcome::InfrastructureError
                 };
                 report.timing.queue_ms = prior_queue_ms;
+                let outcome = report.outcome;
                 self.record(ticket, report, started, prior_queue_ms);
-                return Err(error);
+                return Err(ended(error, outcome));
             }
             let wait = options.wait_for_slot.saturating_sub(Duration::from_millis(
                 prior_queue_ms.saturating_sub(ticket.paused_queue_ms),
@@ -568,8 +570,9 @@ impl Pool {
                     } else {
                         Outcome::QueueDeadline
                     };
+                    let outcome = report.outcome;
                     self.record(ticket, report, started, prior_queue_ms);
-                    return Err(error);
+                    return Err(ended(error, outcome));
                 }
             };
             report.worker = Some(slot.worker.name.clone());
@@ -667,7 +670,7 @@ impl Pool {
             if cancel.is_cancelled() || execution.is_none() {
                 report.outcome = Outcome::Cancelled;
                 self.record(ticket, report, started, prior_queue_ms);
-                bail!("job cancelled");
+                return Err(ended(anyhow::anyhow!("job cancelled"), Outcome::Cancelled));
             }
             match execution.expect("no execution result is only possible on cancellation") {
                 Ok(Ok(mut result)) => {
@@ -698,7 +701,8 @@ impl Pool {
                 Err(error) => {
                     report.outcome = Outcome::Timeout;
                     self.record(ticket, report, started, prior_queue_ms);
-                    return Err(error).context("job exceeded its execution deadline");
+                    return Err(ended(error.into(), Outcome::Timeout))
+                        .context("job exceeded its execution deadline");
                 }
                 Ok(Err(error)) => {
                     let lost = if let Some(target) = &target
@@ -710,7 +714,7 @@ impl Pool {
                             _ = cancel.cancelled() => {
                                 report.outcome = Outcome::Cancelled;
                                 self.record(ticket, report, started, prior_queue_ms);
-                                bail!("job cancelled");
+                                return Err(ended(anyhow::anyhow!("job cancelled"), Outcome::Cancelled));
                             }
                             lost = self.confirm_worker_loss(target, &slot.worker.name) => lost,
                         }
@@ -720,6 +724,7 @@ impl Pool {
                     if lost {
                         report.outcome = Outcome::Interrupted;
                     }
+                    let outcome = report.outcome;
                     self.record(ticket, report, started, prior_queue_ms);
                     if lost {
                         // A stale inventory can still list a reclaimed instance.
@@ -728,7 +733,7 @@ impl Pool {
                             continue;
                         }
                     }
-                    return Err(error);
+                    return Err(ended(error, outcome));
                 }
             }
         }

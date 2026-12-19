@@ -47,6 +47,17 @@ fn ci_logs_have_no_pull_spool() {
 }
 
 #[test]
+fn watch_json_describes_pull_jobs_only() {
+    for shape in [
+        &["jobs", "watch", "--json", "4"][..],
+        &["jobs", "watch", "--pull", "--json", "--timings", "4"],
+    ] {
+        let argv = ["buildpool"].into_iter().chain(shape.iter().copied());
+        assert!(Cli::try_parse_from(argv).is_err(), "{shape:?}");
+    }
+}
+
+#[test]
 fn the_studio_wrapper_job_commands_parse() {
     let fixed = [
         "buildpool",
@@ -59,7 +70,8 @@ fn the_studio_wrapper_job_commands_parse() {
         "--dagger",
         "dagger",
     ];
-    let shapes: [&[&str]; 6] = [
+    let shapes: [&[&str]; 7] = [
+        &["jobs", "watch", "--pull", "--json", "4"],
         &["logs", "--pull", "4"],
         &["logs", "--pull", "--follow", "4"],
         &[

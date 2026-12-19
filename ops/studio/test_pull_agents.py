@@ -396,6 +396,7 @@ class PullAgents(unittest.TestCase):
         tail = ["token=submit-secret", "server=unset"]
         rows = [(["logs", "--follow", "7"], ["logs", "--pull", "--follow", "7"]),
                 (["watch", "7"], ["jobs", "watch", "--pull", "7"]),
+                (["watch", "--json", "7"], ["jobs", "watch", "--pull", "--json", "7"]),
                 (["cancel", "7"], ["jobs", "cancel", "--pull", "7"]),
                 (["run", "--", "make", "--config=x"], ["run", "--pull", "--", "make", "--config=x"])]
         for argv, expected in rows:

@@ -24,12 +24,14 @@ use tokio_util::sync::CancellationToken;
 mod durable;
 mod logs;
 mod remote;
+mod report;
 mod spool;
 #[cfg(test)]
 mod tests;
 
 pub use durable::{KeyConflict, PullJob, RETENTION, submit_durable};
 pub(crate) use logs::append_log;
+pub use report::{PullOutcome, PullReport};
 
 fn random_id() -> Result<String> {
     let mut bytes = [0_u8; 32];

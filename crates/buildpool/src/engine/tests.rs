@@ -37,6 +37,35 @@ fn allow() -> Network {
     }
 }
 
+#[tokio::test]
+async fn a_failed_execution_carries_how_its_attempt_ended() {
+    use crate::ended::outcome_of;
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(Config::parse(CONFIG).unwrap(), dir.path(), "dagger".into()).unwrap();
+    let options = || RunOptions {
+        wait_for_slot: Duration::ZERO,
+        ..RunOptions::default()
+    };
+    let ticket = Ticket::new(dir.path(), pool.request(&options())).unwrap();
+    let run = |cancel: CancellationToken| {
+        let job = job(dir.path(), Network::None {}, Network::None {});
+        let options = options();
+        let (pool, ticket) = (&pool, &ticket);
+        async move { pool.run_ticket(job, options, ticket, &cancel, None).await }
+    };
+    // No engine answers: the slot was never obtained in time.
+    let error = run(CancellationToken::new()).await.err().unwrap();
+    assert_eq!(
+        outcome_of(&error),
+        Some(Outcome::QueueDeadline),
+        "{error:#}"
+    );
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let error = run(cancelled).await.err().unwrap();
+    assert_eq!(outcome_of(&error), Some(Outcome::Cancelled), "{error:#}");
+}
+
 #[test]
 fn an_allow_job_is_refused_without_egress() {
     assert_eq!(

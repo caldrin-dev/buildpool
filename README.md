@@ -205,6 +205,32 @@ that Mac. Detached and keyed jobs, with their key and local result, are kept for
 time budget plus 24 hours from submission, after which the key is forgotten. Logs stay in the submitter's state
 directory.
 
+### Pull job outcome
+
+`buildpool jobs watch --pull --json ID` waits like `watch --pull`, then prints
+one JSON object instead of the command's output (read that with `logs --pull`):
+
+```json
+{"id": 7, "status": "failed", "exit_code": null, "outcome": "timeout",
+ "error": "job exceeded its execution deadline: deadline has elapsed",
+ "worker": null, "attempt": null}
+```
+
+| field | meaning |
+| --- | --- |
+| `id` | the job number |
+| `status` | `succeeded`, `failed`, `cancelled`, `interrupted`, or `unknown` when the controller's final state could not be read |
+| `exit_code` | the command's exit status; null when it produced none |
+| `outcome` | `succeeded` (exit 0), `failed` (nonzero exit), `timeout` (execution timeout), `queue_deadline` (no slot in time), `interrupted` (worker lost; safe to resubmit, the controller never retries a pull job), `cancelled`, `infrastructure` (Buildpool could not run the job, or its end could not be established) |
+| `error` | the failure text, or null |
+| `worker`, `attempt` | the worker and attempt number of a command that ran; otherwise null |
+
+The exit code is unchanged: the command's own status when it ran, 130 when
+cancelled, 125 with the error on stderr otherwise. A job that cannot be found
+exits 125 and prints no JSON. Results recorded by an agent older than this
+feature report `infrastructure` for every execution failure. `--json` needs
+`--pull` and cannot be combined with `--timings`.
+
 Paths in the request, including `--out`, are resolved when the job is
 submitted, so a job can be watched from any directory. A key matches a
 request with the same resolved paths, platform, command, environment and

@@ -43,6 +43,18 @@ impl fmt::Display for KeyConflict {
 
 impl std::error::Error for KeyConflict {}
 
+/// The controller ended the job as interrupted.
+#[derive(Debug)]
+pub(super) struct JobInterrupted;
+
+impl fmt::Display for JobInterrupted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("local job interrupted")
+    }
+}
+
+impl std::error::Error for JobInterrupted {}
+
 /// Wait until the controller reports a terminal state, and for a finished
 /// job until the executor's local receipt is present.
 pub(super) async fn settle(
@@ -77,7 +89,7 @@ pub(super) async fn settle(
                 })?;
                 return Ok(Some(status == "succeeded"));
             }
-            "interrupted" => bail!("local job interrupted"),
+            "interrupted" => return Err(JobInterrupted.into()),
             _ => bail!("unknown job status"),
         }
     }

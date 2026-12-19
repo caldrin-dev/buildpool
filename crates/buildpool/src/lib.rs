@@ -13,6 +13,8 @@ mod egress;
 #[cfg(feature = "egress-token")]
 pub mod egress_token;
 #[cfg(feature = "engine")]
+mod ended;
+#[cfg(feature = "engine")]
 mod engine;
 #[cfg(feature = "engine")]
 mod fleet;
