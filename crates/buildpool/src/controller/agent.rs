@@ -22,6 +22,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 mod durable;
+mod engine_gate;
 mod logs;
 mod remote;
 mod report;
@@ -183,6 +184,14 @@ pub async fn submit(
     }
 }
 
+/// Sleeps for `period`, or less once the agent is stopping.
+async fn pause(period: Duration, stopping: &CancellationToken) {
+    tokio::select! {
+        () = sleep(period) => {}
+        () = stopping.cancelled() => {}
+    }
+}
+
 /// Poll only while this physical slot is locked and available. One process
 /// owns one slot, allowing independent drain and restart.
 pub async fn serve(
@@ -197,6 +206,7 @@ pub async fn serve(
     let durable = spool::durable_root(state)?;
     spool::advertise_durable(&root)?;
     let stopping = CancellationToken::new();
+    let mut gate = engine_gate::EngineGate::new(worker);
     let mut cleanup = Instant::now();
     tokio::pin!(shutdown);
     loop {
@@ -207,6 +217,16 @@ pub async fn serve(
         }
         let next = async {
             if stopping.is_cancelled() {
+                return Ok(());
+            }
+            // Probe before reserving or polling, so a dead engine leases
+            // nothing. Jobs already running keep renewing in `assigned`.
+            let ready = tokio::select! {
+                ready = gate.ready() => ready,
+                () = stopping.cancelled() => return Ok(()),
+            };
+            if !ready {
+                pause(engine_gate::BACKOFF, &stopping).await;
                 return Ok(());
             }
             if let Some(slot) = pool.reserve_local(worker, number)? {
@@ -227,7 +247,7 @@ pub async fn serve(
                     return Ok::<_, anyhow::Error>(());
                 }
             }
-            sleep(Duration::from_secs(1)).await;
+            pause(Duration::from_secs(1), &stopping).await;
             Ok(())
         };
         tokio::pin!(next);
