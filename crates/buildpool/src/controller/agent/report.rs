@@ -4,7 +4,10 @@ use super::{
     durable::{JobInterrupted, Settled},
     spool,
 };
-use crate::{JobResult, Outcome, controller::pull::PullClient};
+use crate::{
+    JobResult, Outcome,
+    controller::pull::{PullClient, PullTiming},
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -82,6 +85,9 @@ pub struct PullReport {
     pub error: Option<String>,
     pub worker: Option<String>,
     pub attempt: Option<u16>,
+    /// The job's queue wait and source sync; null when the controller
+    /// recorded neither.
+    pub timing: Option<PullTiming>,
 }
 
 impl PullReport {
@@ -94,6 +100,7 @@ impl PullReport {
             error,
             worker: None,
             attempt: None,
+            timing: None,
         }
     }
 
@@ -116,6 +123,19 @@ impl PullJob {
     /// Wait for the job and describe how it ended. Unlike [`PullJob::wait`]
     /// this never fails: whatever stops the wait is classified.
     pub async fn report(&self, client: &PullClient) -> PullReport {
+        let mut report = self.describe(client).await;
+        if report.status != PullStatus::Unknown {
+            // The job is terminal, so its timing no longer changes. A failed
+            // read leaves it null rather than failing the report.
+            report.timing = self
+                .timing(client)
+                .await
+                .filter(|timing| *timing != PullTiming::default());
+        }
+        report
+    }
+
+    async fn describe(&self, client: &PullClient) -> PullReport {
         let id = self.id();
         let settled = match self.settle(client).await {
             Ok(settled) => settled,

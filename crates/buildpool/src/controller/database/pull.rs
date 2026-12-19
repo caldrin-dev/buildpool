@@ -8,7 +8,7 @@ use crate::{
     Attempt, JobResult, Market, Outcome, Provider, Timing,
     controller::{
         JobView, StorageResult,
-        pull::{Completion, LEASE_MS, Lease, LocalStatus, LocalTicket, Poll, Remote},
+        pull::{Completion, LEASE_MS, Lease, LocalStatus, LocalTicket, Poll, PullTiming, Remote},
     },
 };
 use anyhow::{Result, anyhow, ensure};
@@ -132,25 +132,39 @@ impl Database {
                 status: job.status,
                 outcome: None,
                 error: None,
+                timing: None,
             }));
         }
         // The transaction that ended the job also recorded its one attempt.
-        let outcome = self.read(|conn| {
+        let (outcome, queue_ms, source_sync_ms) = self.read(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT outcome FROM attempts WHERE job_id=?1 ORDER BY number DESC LIMIT 1",
+                    "SELECT outcome,queue_ms,source_sync_ms FROM attempts
+                     WHERE job_id=?1 ORDER BY number DESC LIMIT 1",
                     [job.id],
-                    |row| row.get::<_, Option<String>>(0),
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                        ))
+                    },
                 )
                 .optional()?
-                .flatten())
+                .unwrap_or_default())
         })?;
+        let known = |ms: Option<i64>| ms.and_then(|ms| u64::try_from(ms).ok());
+        let timing = PullTiming {
+            queue_ms: known(queue_ms),
+            source_sync_ms: known(source_sync_ms),
+        };
         Ok(Some(LocalStatus {
             status: job.status,
             outcome: outcome.and_then(|outcome| {
                 serde_json::from_value(serde_json::Value::String(outcome)).ok()
             }),
             error: job.error,
+            timing: Some(timing),
         }))
     }
 

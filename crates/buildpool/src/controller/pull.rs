@@ -111,6 +111,20 @@ pub struct LocalStatus {
     /// The controller's error for a job that ended without a result.
     #[serde(default)]
     pub error: Option<String>,
+    /// What the controller recorded of the job's wait and source sync, once
+    /// it is terminal. Absent from a controller older than this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<PullTiming>,
+}
+
+/// How long a pull job waited and synced its source. Unobserved is null.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PullTiming {
+    /// Submission until the attempt started (the job's whole wait when it
+    /// never started).
+    pub queue_ms: Option<u64>,
+    /// Time spent syncing the job's source before its command started.
+    pub source_sync_ms: Option<u64>,
 }
 
 fn known_outcome<'de, D: serde::Deserializer<'de>>(
@@ -136,6 +150,7 @@ impl From<StatusReply> for LocalStatus {
                 status,
                 outcome: None,
                 error: None,
+                timing: None,
             },
         }
     }

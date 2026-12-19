@@ -228,7 +228,7 @@ one JSON object on one line instead of the command's output (read that with
 `logs --pull`):
 
 ```json
-{"id":7,"status":"failed","exit_code":null,"outcome":"timeout","error":"job exceeded its execution deadline: deadline has elapsed","worker":null,"attempt":null}
+{"id":7,"status":"failed","exit_code":null,"outcome":"timeout","error":"job exceeded its execution deadline: deadline has elapsed","worker":null,"attempt":null,"timing":{"queue_ms":181204,"source_sync_ms":null}}
 ```
 
 | field | meaning |
@@ -239,6 +239,7 @@ one JSON object on one line instead of the command's output (read that with
 | `outcome` | `succeeded` (exit 0), `failed` (nonzero exit), `timeout` (execution timeout), `queue_deadline` (no slot in time), `interrupted` (worker lost or fenced; safe to resubmit), `cancelled`, `infrastructure` (Buildpool could not run the job, or its end could not be established) |
 | `error` | the failure text, or null |
 | `worker`, `attempt` | the worker and attempt number of a command that ran; otherwise null |
+| `timing` | `{"queue_ms", "source_sync_ms"}` as the controller recorded them, or null when it recorded neither (also from a controller older than this field). `queue_ms` is the wait from submission until the attempt started (a job that never started reports its whole wait); `source_sync_ms` is the time spent syncing the job's source before the command started. Either is null when not observed. Subtract `queue_ms` from wall time to get run time |
 
 `status` and `outcome` can differ: a job whose command timed out is `failed`
 with outcome `timeout`. The controller never runs a pull job a second time

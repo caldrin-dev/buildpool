@@ -4,7 +4,11 @@
 use super::{LocalTicket, PullClient, Submission, logs, random_id, spool};
 use crate::{
     JobResult, Outcome, Pool,
-    controller::{LogPage, protocol::valid_submission_key, pull::LocalStatus},
+    controller::{
+        LogPage,
+        protocol::valid_submission_key,
+        pull::{LocalStatus, PullTiming},
+    },
     queue::now_ms,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -96,6 +100,7 @@ pub(super) async fn settle(
             status,
             outcome,
             error,
+            timing: _,
         } = reply;
         match status.as_str() {
             "queued" | "scheduling" | "running" | "cancelling" => {
@@ -252,6 +257,10 @@ impl PullJob {
 
     pub(super) async fn settle(&self, client: &PullClient) -> Result<Settled> {
         settle(client, &self.ticket, &self.dir).await
+    }
+
+    pub(super) async fn timing(&self, client: &PullClient) -> Option<PullTiming> {
+        client.local_status(&self.ticket).await.ok()?.timing
     }
 
     pub(super) async fn collect(&self, succeeded: bool) -> Result<JobResult> {
