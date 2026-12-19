@@ -242,7 +242,9 @@ fn pull_leases_only_needs_a_tailscale_entry() {
 }
 
 /// The controller keeps config TOML as applied, and aws-inventory.json embeds
-/// the parsed form: both carry the flag back unchanged.
+/// the parsed form: both carry the flag back unchanged. The controller database
+/// exists only with the `engine` feature.
+#[cfg(feature = "engine")]
 #[test]
 fn pull_leases_only_round_trips_through_config_history_and_the_inventory() {
     let suffix = "tailscale_dns_suffix = 'example.ts.net'";
