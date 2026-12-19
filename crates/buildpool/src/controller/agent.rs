@@ -31,7 +31,7 @@ mod tests;
 
 pub use durable::{KeyConflict, PullJob, RETENTION, submit_durable};
 pub(crate) use logs::append_log;
-pub use report::{PullOutcome, PullReport};
+pub use report::{PullOutcome, PullReport, PullStatus};
 
 fn random_id() -> Result<String> {
     let mut bytes = [0_u8; 32];
@@ -143,7 +143,15 @@ pub async fn submit(
             Err(_) => client.submit(ticket).await?,
         };
         pending.bind(id)?;
-        durable::settle(client, ticket, pending.dir()).await
+        use durable::{JobInterrupted, Settled};
+        Ok(
+            match durable::settle(client, ticket, pending.dir()).await? {
+                Settled::Cancelled => None,
+                Settled::Finished(succeeded) => Some(succeeded),
+                Settled::Interrupted(reason) => return Err(JobInterrupted(reason).into()),
+                Settled::Unfinished(unfinished) => return Err(unfinished.error),
+            },
+        )
     };
     let outcome = tokio::select! {
         biased;

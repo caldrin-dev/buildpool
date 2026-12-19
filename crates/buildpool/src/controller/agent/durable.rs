@@ -3,11 +3,11 @@
 //! read logs from or cancel the job by number. Ohio still sees only the ticket.
 use super::{LocalTicket, PullClient, Submission, logs, random_id, spool};
 use crate::{
-    JobResult, Pool,
-    controller::{LogPage, protocol::valid_submission_key},
+    JobResult, Outcome, Pool,
+    controller::{LogPage, protocol::valid_submission_key, pull::LocalStatus},
     queue::now_ms,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -43,53 +43,107 @@ impl fmt::Display for KeyConflict {
 
 impl std::error::Error for KeyConflict {}
 
-/// The controller ended the job as interrupted.
+/// The controller ended the job as interrupted, with its reason when it
+/// reported one.
 #[derive(Debug)]
-pub(super) struct JobInterrupted;
+pub(super) struct JobInterrupted(pub(super) Option<String>);
 
 impl fmt::Display for JobInterrupted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("local job interrupted")
+        f.write_str("local job interrupted")?;
+        match &self.0 {
+            Some(reason) => write!(f, ": {reason}"),
+            None => Ok(()),
+        }
     }
 }
 
 impl std::error::Error for JobInterrupted {}
 
-/// Wait until the controller reports a terminal state, and for a finished
-/// job until the executor's local receipt is present.
+/// How a job reached its terminal state, as this machine can tell.
+pub(super) enum Settled {
+    Cancelled,
+    /// The controller ended the job as interrupted.
+    Interrupted(Option<String>),
+    /// A worker here recorded the command's result: `true` if it passed.
+    Finished(bool),
+    /// The job ended with no command result this machine may collect.
+    Unfinished(Unfinished),
+}
+
+/// A job that ended without a collectable result.
+pub(super) struct Unfinished {
+    /// `succeeded` or `failed`, as the controller reported it.
+    pub(super) status: String,
+    /// The controller's outcome; none from a controller that predates it.
+    pub(super) outcome: Option<Outcome>,
+    pub(super) error: anyhow::Error,
+}
+
+/// Wait until the controller reports a terminal state, and for a job whose
+/// command ran until the executor's local receipt is present.
 pub(super) async fn settle(
     client: &PullClient,
     ticket: &LocalTicket,
     dir: &Path,
-) -> Result<Option<bool>> {
+) -> Result<Settled> {
     loop {
-        let status = match client.status(ticket).await {
-            Ok(status) => status,
-            Err(_) => client.status(ticket).await?,
+        let reply = match client.local_status(ticket).await {
+            Ok(reply) => reply,
+            Err(_) => client.local_status(ticket).await?,
         };
+        let LocalStatus {
+            status,
+            outcome,
+            error,
+        } = reply;
         match status.as_str() {
             "queued" | "scheduling" | "running" | "cancelling" => {
                 sleep(Duration::from_millis(250)).await
             }
-            "cancelled" => return Ok(None),
+            "cancelled" => return Ok(Settled::Cancelled),
             "succeeded" | "failed" => {
+                // Only a command that ran leaves a receipt to wait for. An
+                // older controller does not say, so wait as before.
+                if outcome.is_some_and(|outcome| {
+                    !matches!(outcome, Outcome::Passed | Outcome::ExitNonzero)
+                }) {
+                    // The worker writes its result before it reports the
+                    // completion, so an executor's error is already here.
+                    let error = spool::failure(dir)
+                        .ok()
+                        .flatten()
+                        .or(error)
+                        .unwrap_or_else(|| "the job ended without a result".into());
+                    let error = anyhow!(error);
+                    return Ok(Settled::Unfinished(Unfinished {
+                        status,
+                        outcome,
+                        error,
+                    }));
+                }
                 // The status transaction commits before the worker receives
                 // its response. A status alone never authorizes an export.
-                tokio::time::timeout(RECEIPT_WAIT, async {
+                let receipt = tokio::time::timeout(RECEIPT_WAIT, async {
                     while !spool::acknowledged(dir) {
                         sleep(Duration::from_millis(25)).await;
                     }
                 })
-                .await
-                .with_context(|| {
-                    format!(
+                .await;
+                if receipt.is_err() {
+                    let error = anyhow!(
                         "the controller reports the job {status}, but the worker on this \
                          machine never recorded that completion, so its result is withheld"
-                    )
-                })?;
-                return Ok(Some(status == "succeeded"));
+                    );
+                    return Ok(Settled::Unfinished(Unfinished {
+                        status,
+                        outcome,
+                        error,
+                    }));
+                }
+                return Ok(Settled::Finished(status == "succeeded"));
             }
-            "interrupted" => return Err(JobInterrupted.into()),
+            "interrupted" => return Ok(Settled::Interrupted(error)),
             _ => bail!("unknown job status"),
         }
     }
@@ -188,13 +242,21 @@ impl PullJob {
 
     /// Wait for the job, then publish its output once. `None` means cancelled.
     pub async fn wait(&self, client: &PullClient) -> Result<Option<JobResult>> {
-        let Some(succeeded) = settle(client, &self.ticket, &self.dir).await? else {
-            return Ok(None);
-        };
+        match self.settle(client).await? {
+            Settled::Cancelled => Ok(None),
+            Settled::Interrupted(reason) => Err(JobInterrupted(reason).into()),
+            Settled::Finished(succeeded) => self.collect(succeeded).await.map(Some),
+            Settled::Unfinished(unfinished) => Err(unfinished.error),
+        }
+    }
+
+    pub(super) async fn settle(&self, client: &PullClient) -> Result<Settled> {
+        settle(client, &self.ticket, &self.dir).await
+    }
+
+    pub(super) async fn collect(&self, succeeded: bool) -> Result<JobResult> {
         let dir = self.dir.clone();
-        spawn_blocking(move || spool::collect_durable(&dir, succeeded))
-            .await?
-            .map(Some)
+        spawn_blocking(move || spool::collect_durable(&dir, succeeded)).await?
     }
 }
 

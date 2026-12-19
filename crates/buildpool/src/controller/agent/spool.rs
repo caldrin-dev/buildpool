@@ -410,6 +410,12 @@ pub(super) fn acknowledged(dir: &Path) -> bool {
     dir.join("accepted").is_file()
 }
 
+/// Whether the executor recorded how the job ended, with or without a
+/// command result.
+pub(super) fn has_result(dir: &Path) -> bool {
+    dir.join("result").is_file()
+}
+
 /// The executor's error for a job that produced no command result.
 pub(super) fn failure(dir: &Path) -> Result<Option<String>> {
     if !dir.join("result").is_file() {

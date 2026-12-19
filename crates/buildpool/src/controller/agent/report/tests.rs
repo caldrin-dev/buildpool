@@ -1,10 +1,10 @@
 use super::*;
-use crate::controller::agent::{submit_durable, tests::controller};
+use crate::controller::agent::{submit_durable, tests::controller_replying};
 use anyhow::Result;
 use std::{fs, path::Path};
 
-fn command(dir: &Path, exit_code: u8) -> Result<()> {
-    let result = JobResult {
+fn ran(exit_code: u8) -> JobResult {
+    JobResult {
         worker: "pull:studio".into(),
         slot: 1,
         exit_code,
@@ -13,8 +13,11 @@ fn command(dir: &Path, exit_code: u8) -> Result<()> {
         attempts: 2,
         wall_ms: 5,
         timing: crate::Timing::default(),
-    };
-    spool::result(dir, &Ok(result))?;
+    }
+}
+
+fn command(dir: &Path, exit_code: u8) -> Result<()> {
+    spool::result(dir, &Ok(ran(exit_code)))?;
     spool::acknowledge(dir, Some(exit_code))
 }
 
@@ -23,8 +26,24 @@ fn failed(dir: &Path, error: anyhow::Error) -> Result<()> {
     spool::acknowledge(dir, None)
 }
 
+/// A controller from before outcome details answers with the bare status.
+fn legacy(status: &str) -> serde_json::Value {
+    serde_json::json!(status)
+}
+
+fn detail(status: &str, outcome: &str) -> serde_json::Value {
+    serde_json::json!({"status": status, "outcome": outcome, "error": "local execution failed"})
+}
+
 async fn end(status: &'static str, record: impl FnOnce(&Path) -> Result<()>) -> Result<PullReport> {
-    let c = controller(status).await?;
+    end_with(legacy(status), record).await
+}
+
+async fn end_with(
+    reply: serde_json::Value,
+    record: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PullReport> {
+    let c = controller_replying(reply).await?;
     let client = c.client('f')?;
     let job = submit_durable(&client, &c.pool, &c.root, c.submission(), None, true).await?;
     record(&job.dir)?;
@@ -64,26 +83,124 @@ async fn a_nonzero_exit_is_a_failed_command() -> Result<()> {
 #[tokio::test]
 async fn execution_failures_keep_the_outcome_the_attempt_recorded() -> Result<()> {
     let cases = [
-        (Outcome::Timeout, "timeout", "failed"),
-        (Outcome::QueueDeadline, "queue_deadline", "failed"),
-        (Outcome::Interrupted, "interrupted", "interrupted"),
-        (Outcome::Cancelled, "cancelled", "cancelled"),
-        (Outcome::InfrastructureError, "infrastructure", "failed"),
+        (Outcome::Timeout, "timeout", "it ended"),
+        (Outcome::QueueDeadline, "queue_deadline", "it ended"),
+        (Outcome::Interrupted, "interrupted", "it ended"),
+        // The controller did not cancel the job, or it would report it
+        // cancelled: the worker fenced its own attempt, which is restartable.
+        (
+            Outcome::Cancelled,
+            "interrupted",
+            "the worker fenced the attempt: it ended",
+        ),
+        (Outcome::InfrastructureError, "infrastructure", "it ended"),
     ];
-    for (tag, outcome, status) in cases {
-        let report = end("failed", |dir| {
-            failed(dir, crate::ended::ended(anyhow::anyhow!("it ended"), tag))
-        })
-        .await?;
-        assert_eq!(
-            serde_json::to_value(&report)?,
-            serde_json::json!({
-                "id": 21, "status": status, "exit_code": null, "outcome": outcome,
-                "error": "it ended", "worker": null, "attempt": null,
-            }),
-            "{outcome}"
-        );
+    for (tag, outcome, error) in cases {
+        for reply in [legacy("failed"), detail("failed", "infrastructure-error")] {
+            let report = end_with(reply, |dir| {
+                failed(dir, crate::ended::ended(anyhow::anyhow!("it ended"), tag))
+            })
+            .await?;
+            // The status is the controller's state, whatever the outcome.
+            assert_eq!(
+                serde_json::to_value(&report)?,
+                serde_json::json!({
+                    "id": 21, "status": "failed", "exit_code": null, "outcome": outcome,
+                    "error": error, "worker": null, "attempt": null,
+                }),
+                "{outcome}"
+            );
+        }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_self_fenced_attempt_without_a_receipt_is_interrupted() -> Result<()> {
+    // The agent fenced the attempt (failed renewal, clock jump, shutdown), so
+    // it reported no exit status and never acknowledged the completion.
+    let fenced = |dir: &Path| {
+        spool::result(
+            dir,
+            &Err(crate::ended::ended(
+                anyhow::anyhow!("job cancelled"),
+                Outcome::Cancelled,
+            )),
+        )
+    };
+    let report = end_with(detail("failed", "infrastructure-error"), fenced).await?;
+    assert_eq!(report.status, PullStatus::Failed);
+    assert_eq!(report.outcome, PullOutcome::Interrupted);
+    // The same attempt fenced after its command exited still withholds it.
+    let report = end_with(detail("failed", "infrastructure-error"), |dir| {
+        spool::result(dir, &Ok(ran(0)))
+    })
+    .await?;
+    assert_eq!(report.outcome, PullOutcome::Interrupted);
+    assert_eq!(report.exit_code, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_controller_side_end_reports_its_own_outcome_at_once() -> Result<()> {
+    // No worker ran the job, so there is no local result or receipt.
+    let started = std::time::Instant::now();
+    let report = end_with(
+        serde_json::json!({
+            "status": "failed", "outcome": "queue-deadline",
+            "error": "job exceeded its queue deadline",
+        }),
+        |_| Ok(()),
+    )
+    .await?;
+    assert_eq!(
+        serde_json::to_value(&report)?,
+        serde_json::json!({
+            "id": 21, "status": "failed", "exit_code": null, "outcome": "queue_deadline",
+            "error": "job exceeded its queue deadline", "worker": null, "attempt": null,
+        })
+    );
+    let report = end_with(
+        serde_json::json!({
+            "status": "failed", "outcome": "infrastructure-error",
+            "error": "could not sign egress",
+        }),
+        |_| Ok(()),
+    )
+    .await?;
+    assert_eq!(report.outcome, PullOutcome::Infrastructure);
+    assert_eq!(report.error.as_deref(), Some("could not sign egress"));
+    // Neither waited for a completion receipt that cannot come.
+    assert!(started.elapsed() < std::time::Duration::from_secs(6));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_older_controller_without_an_outcome_reads_as_infrastructure() -> Result<()> {
+    let report = end("failed", |_| Ok(())).await?;
+    assert_eq!(report.status, PullStatus::Failed);
+    assert_eq!(report.outcome, PullOutcome::Infrastructure);
+    // An outcome this client does not know also reads as none.
+    let report = end_with(
+        serde_json::json!({"status": "failed", "outcome": "struck-by-lightning"}),
+        |_| Ok(()),
+    )
+    .await?;
+    assert_eq!(report.outcome, PullOutcome::Infrastructure);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_command_that_ran_but_was_not_collected_is_infrastructure() -> Result<()> {
+    // The controller accepted the exit status, but this machine never
+    // recorded the receipt, so the result is withheld.
+    let report = end_with(detail("succeeded", "passed"), |dir| {
+        spool::result(dir, &Ok(ran(0)))
+    })
+    .await?;
+    assert_eq!(report.status, PullStatus::Succeeded);
+    assert_eq!(report.outcome, PullOutcome::Infrastructure);
+    assert_eq!(report.exit_code, None);
     Ok(())
 }
 
@@ -122,8 +239,18 @@ async fn a_cancelled_job_has_no_exit_code() -> Result<()> {
 async fn an_interrupted_controller_state_is_restartable() -> Result<()> {
     let report = end("interrupted", |_| Ok(())).await?;
     assert_eq!(report.outcome, PullOutcome::Interrupted);
-    assert_eq!(report.status, "interrupted");
+    assert_eq!(report.status, PullStatus::Interrupted);
     assert_eq!(report.error.as_deref(), Some("local job interrupted"));
+    // A controller that reports its reason passes it on.
+    let report = end_with(
+        serde_json::json!({"status": "interrupted", "error": "worker lease expired"}),
+        |_| Ok(()),
+    )
+    .await?;
+    assert_eq!(
+        report.error.as_deref(),
+        Some("local job interrupted: worker lease expired")
+    );
     Ok(())
 }
 
@@ -131,7 +258,7 @@ async fn an_interrupted_controller_state_is_restartable() -> Result<()> {
 async fn an_unreadable_end_is_infrastructure_with_an_unknown_status() -> Result<()> {
     let report = end("surprising", |_| Ok(())).await?;
     assert_eq!(report.outcome, PullOutcome::Infrastructure);
-    assert_eq!(report.status, "unknown");
+    assert_eq!(report.status, PullStatus::Unknown);
     assert_eq!(report.exit_code, None);
     assert_eq!(report.error.as_deref(), Some("unknown job status"));
     Ok(())

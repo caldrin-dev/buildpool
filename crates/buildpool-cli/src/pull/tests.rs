@@ -3,7 +3,7 @@ use super::*;
 fn report(outcome: PullOutcome, exit_code: Option<u8>, error: Option<&str>) -> PullReport {
     PullReport {
         id: 7,
-        status: "x".into(),
+        status: buildpool::controller::agent::PullStatus::Failed,
         exit_code,
         outcome,
         error: error.map(Into::into),

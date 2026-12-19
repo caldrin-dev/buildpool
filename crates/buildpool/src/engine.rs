@@ -538,7 +538,11 @@ impl Pool {
             let wait = options.wait_for_slot.saturating_sub(Duration::from_millis(
                 prior_queue_ms.saturating_sub(ticket.paused_queue_ms),
             ));
-            let connection = if wait.is_zero() && !options.wait_for_slot.is_zero() {
+            let expired = wait.is_zero() && !options.wait_for_slot.is_zero();
+            // A reserved slot is already held: failing to reach its engine is
+            // a broken worker, not a wait for capacity.
+            let held = reserved.is_some() && !expired;
+            let connection = if expired {
                 Err(anyhow::anyhow!("job exceeded its queue deadline"))
             } else {
                 tokio::select! {
@@ -567,6 +571,8 @@ impl Pool {
                 Err(error) => {
                     report.outcome = if cancel.is_cancelled() {
                         Outcome::Cancelled
+                    } else if held {
+                        Outcome::InfrastructureError
                     } else {
                         Outcome::QueueDeadline
                     };

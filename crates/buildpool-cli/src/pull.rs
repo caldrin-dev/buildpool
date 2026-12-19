@@ -101,7 +101,8 @@ pub(super) async fn watch_json(client: &PullClient, state: &Path, id: i64) -> Re
         report = job.report(client) => report,
         () = stop => return Ok(130),
     };
-    print_json(&report)?;
+    // One line, so a caller may read it as a single JSON record.
+    println!("{}", serde_json::to_string(&report)?);
     exit_code(&report)
 }
 
