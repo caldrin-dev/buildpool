@@ -130,16 +130,18 @@ pub(crate) fn admits(config: &AwsConfig, request: &Request, target: &Target) -> 
         .is_none_or(|(transport, pull_leases_only)| reachable(request, transport, pull_leases_only))
 }
 
+/// Whether some AWS entry could run `request`. An entry kept for pull leases
+/// only does not count for a controller-run job, so a platform with no other
+/// entry fails fast instead of waiting for capacity that never serves it.
 pub(crate) fn supports(config: &AwsConfig, request: &Request) -> bool {
     request.needs_aws()
-        && (config
-            .instances
-            .iter()
-            .any(|item| item.platform == request.platform)
-            || config.fleets.iter().any(|fleet| {
-                fleet.platform == request.platform
-                    && (fleet.market == Market::OnDemand || request.spot)
-            }))
+        && (config.instances.iter().any(|instance| {
+            instance.platform == request.platform && instance_reachable(config, instance, request)
+        }) || config.fleets.iter().any(|fleet| {
+            fleet.platform == request.platform
+                && (fleet.market == Market::OnDemand || request.spot)
+                && fleet_reachable(config, fleet, request)
+        }))
 }
 
 /// Check that a pull agent can drive every engine a remote lease for

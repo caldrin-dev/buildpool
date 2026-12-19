@@ -582,3 +582,36 @@ fn starts_one_worker_from_zero_and_accounts_for_pending_slots() {
     assert_eq!(starting.scale_target(9, 25, 20), 2);
     assert_eq!(starting.scale_target(1000, 25, 20), 4);
 }
+
+/// A controller-run job fails fast when every AWS entry for its platform
+/// serves pull leases only; a pull lease and an unflagged entry still count.
+#[test]
+fn a_platform_with_only_pull_leases_only_entries_is_unsupported_for_controller_jobs() {
+    let flag = |entry: &str| format!("{entry}pull_leases_only = true\n");
+    let tailscale_head = AWS_HEAD.replace("transport = 'ssm'\n", "");
+    let parse = |head: &str, fleets: &[&str]| {
+        crate::Config::parse(&format!("{head}{}", fleets.concat()))
+            .unwrap()
+            .aws
+            .unwrap()
+    };
+    let flagged_head = flag(&tailscale_head);
+    let only_flagged = parse(
+        &flagged_head,
+        &[&flag(TAILSCALE_SPOT), &flag(TAILSCALE_ON_DEMAND)],
+    );
+    for spot in [false, true] {
+        assert!(!supports(&only_flagged, &aws_request(spot, false, 0)));
+        assert!(supports(&only_flagged, &aws_request(spot, true, 0)));
+    }
+    // One unflagged fleet, an SSM instance or an unflagged instance is enough.
+    let unflagged_fleet = parse(&flagged_head, &[&flag(TAILSCALE_SPOT), TAILSCALE_ON_DEMAND]);
+    assert!(supports(&unflagged_fleet, &aws_request(false, false, 0)));
+    let ssm_instance = parse(AWS_HEAD, &[&flag(TAILSCALE_ON_DEMAND)]);
+    assert!(supports(&ssm_instance, &aws_request(false, false, 0)));
+    let unflagged_instance = parse(&tailscale_head, &[&flag(TAILSCALE_ON_DEMAND)]);
+    assert!(supports(&unflagged_instance, &aws_request(false, false, 0)));
+    // A flagged Spot fleet alone gives an On-Demand request nothing either.
+    let spot_only = parse(&flagged_head, &[&flag(TAILSCALE_SPOT)]);
+    assert!(!supports(&spot_only, &aws_request(false, false, 0)));
+}

@@ -199,6 +199,60 @@ fn a_controller_job_never_lands_on_a_pull_leases_only_entry() {
     assert_eq!(unflagged.admitted(candidates, &push).len(), 3);
 }
 
+/// The scheduler itself, not just the `admitted` filter, keeps a controller
+/// job off a pull-leases-only entry: admission tries the SSM instance and
+/// never attempts a connection to the flagged fleets.
+#[tokio::test]
+async fn acquire_never_connects_a_controller_job_to_a_pull_leases_only_entry() {
+    let config = CONFIG
+        .replace(
+            "max_instances = 2\n",
+            "max_instances = 2\npull_leases_only = true\n",
+        )
+        .replace(
+            "transport = 'tailscale'\n",
+            "transport = 'tailscale'\npull_leases_only = true\n",
+        );
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_with(&config, dir.path(), now_ms());
+    let job = crate::Job {
+        source: dir.path().into(),
+        container: crate::ContainerSource::Image("alpine".into()),
+        argv: vec!["true".into()],
+        env: Default::default(),
+        exclude: vec![],
+        caches: Default::default(),
+        output: None,
+        fresh: false,
+        network: crate::Networks {
+            run: crate::Network::None {},
+            build: crate::Network::None {},
+        },
+    };
+    let push = Request {
+        pull: false,
+        ..request("linux/amd64", 600)
+    };
+    let ticket = crate::queue::Ticket::new(dir.path(), push).unwrap();
+    let error = pool
+        .acquire(
+            &job,
+            &ticket,
+            1,
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(60),
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
+    let error = format!("{error:#}");
+    assert!(error.contains("ec2-i-00000000000000001"), "{error}");
+    for flagged in ["ec2-i-0000000000000000s", "ec2-i-0000000000000000d"] {
+        assert!(!error.contains(flagged), "{error}");
+    }
+}
+
 #[test]
 fn a_stale_inventory_or_another_platform_gets_no_offer() {
     let dir = tempfile::tempdir().unwrap();
