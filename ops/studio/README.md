@@ -118,7 +118,12 @@ The controller's pull origin is set once, by `CONTROLLER` in
 `~/.local/state/buildpool-ohio/controller-url`, which the agents and the
 submitter read when they start. Submit with
 `buildpool-ohio [--agent macos|aws] run [options] -- command`, which uses the
-Linux agent by default. A slot whose LaunchAgent is unchanged keeps running
+Linux agent by default. A job submitted with `--detach` is followed with
+`buildpool-ohio [--agent …] logs [--follow] ID`, `watch ID` and `cancel ID`, which
+run `logs --pull`, `jobs watch --pull` and `jobs cancel --pull` with the same
+fixed configuration, state directory and submit token as `run`, so use the same
+`--agent` that submitted the job. Like `run`, they refuse `--server`, `--config`,
+`--state-dir` and `--dagger`. A slot whose LaunchAgent is unchanged keeps running
 across installs, so a new wrapper or origin reaches it at its next restart.
 
 Install stops a slot only when its agent's `worker.toml` is removed or no

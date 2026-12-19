@@ -335,7 +335,8 @@ class PullAgents(unittest.TestCase):
         root.mkdir(parents=True)
         rows = [(["run", "--", "true"], False), (["--agent", "other", "run"], True),
                 (["run", "--server=x", "--", "true"], True), (["worker", "0"], True),
-                (["--agent", "aws", "worker", "1", "2"], True), (["status"], True)]
+                (["--agent", "aws", "worker", "1", "2"], True), (["status"], True),
+                (["logs", "--state-dir=x", "id"], True), (["watch", "--server", "x", "id"], True)]
         for argv, url in rows:
             with self.subTest(argv=argv):
                 if url:
@@ -343,6 +344,49 @@ class PullAgents(unittest.TestCase):
                 result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", *argv], capture_output=True,
                                         env={"HOME": str(self.work / "home"), "PATH": "/usr/bin:/bin"})
                 self.assertEqual(result.returncode, 2 if url else 1, result.stderr)
+
+    def test_wrapper_runs_job_commands_with_the_fixed_agent_configuration(self):
+        home = self.work / "home"
+        root = home / ".local/state/buildpool-ohio"
+        keychains = home / "Library/Keychains"
+        keychains.mkdir(parents=True)
+        root.mkdir(parents=True)
+        (root / "controller-url").write_text("https://controller.example.ts.net")
+        stub = root / "buildpool"
+        stub.write_text('#!/bin/bash\nprintf "%s\\n" "$@" "token=$BUILDPOOL_SUBMIT_TOKEN" '
+                        '"server=${BUILDPOOL_SERVER-unset}" >"$STUB_OUT"\n')
+        stub.chmod(0o755)
+        keychain = keychains / "login.keychain-db"
+        user = subprocess.run(["/usr/bin/id", "-un"], capture_output=True, text=True, check=True).stdout.strip()
+        for command in (["create-keychain", "-p", "x", str(keychain)],
+                        ["add-generic-password", "-s", "dev.buildpool.ohio.macos.submit", "-a", user, "-w",
+                         "submit-secret", str(keychain)]):
+            subprocess.run(["/usr/bin/security", *command], check=True, capture_output=True)
+        out = self.work / "argv"
+        env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "STUB_OUT": str(out), "BUILDPOOL_SERVER": "https://other"}
+        fixed = ["--server", "https://controller.example.ts.net", "--config", str(root / "macos/worker.toml"),
+                 "--state-dir", str(root / "macos/state"), "--dagger",
+                 str(home / "Library/Application Support/Buildpool/bin/dagger")]
+        tail = ["token=submit-secret", "server=unset"]
+        rows = [(["logs", "--follow", "job-1"], ["logs", "--pull", "--follow", "job-1"]),
+                (["watch", "job-1"], ["jobs", "watch", "--pull", "job-1"]),
+                (["cancel", "job-1"], ["jobs", "cancel", "--pull", "job-1"]),
+                (["run", "--", "make", "--config=x"], ["run", "--pull", "--", "make", "--config=x"])]
+        for argv, expected in rows:
+            with self.subTest(argv=argv):
+                out.unlink(missing_ok=True)
+                result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", "--agent", "macos", *argv],
+                                        capture_output=True, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(out.read_text().splitlines(), [*fixed, *expected, *tail])
+        for command in ("logs", "watch", "cancel"):
+            for option in (["--server", "x"], ["--config=x"], ["--state-dir", "x"], ["--dagger=x"], ["--", "--server"]):
+                with self.subTest(command=command, option=option):
+                    out.unlink(missing_ok=True)
+                    result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", "--agent", "macos", command,
+                                             *option, "job-1"], capture_output=True, env=env)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertFalse(out.exists())
 
     def test_bootout_waits_for_launchd_to_unload_the_job(self):
         self.ready()
