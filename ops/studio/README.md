@@ -110,12 +110,17 @@ separate them. One more LaunchAgent, `dev.buildpool.pull-linux-engine`, owns
 that engine. It starts the Colima profile, checks guest DNS and the pinned
 engine, then holds the only forward of the guest's engine socket to
 `~/.local/state/buildpool-ohio/engine.sock`, and launchd restarts it when the
-forward drops. Slots only wait for that socket: they never start, check or
-restart the VM or the engine, so a slot that stops or restarts never touches
-the other slots' jobs. A restart of the engine agent cuts the jobs that run at
-the time, and jobs that start while it is down fail. Install starts the engine
+forward drops, after removing the socket file the dead forward left behind.
+Slots only wait for that socket to accept a connection (up to 15 minutes, which
+covers a cold Colima start): they never start, check or restart the VM or the
+engine, so a slot that stops or restarts never touches the other slots' jobs.
+Each slot also watches the socket while its worker runs and, when it stops
+accepting, sends the worker SIGTERM (the drain and cancel path, within the
+60-second exit timeout); launchd then restarts the slot into the wait. A restart
+of the engine agent therefore cuts the jobs that run at the time, and a slot
+leases nothing while the engine is down, apart from the two-second poll gap. Install starts the engine
 agent before the slots whenever the Linux agent is enrolled and runs, keeps it
-when the slot count changes, and removes it with the agent's last slot when
+when the slot count changes, and removes it, after the slots, when
 `worker.toml` is removed. Health checks it once, as `pull_linux_engine`, and
 probes the engine through its socket.
 

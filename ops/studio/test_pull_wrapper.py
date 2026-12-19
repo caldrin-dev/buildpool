@@ -2,8 +2,11 @@
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -30,21 +33,29 @@ class PullWrapper(unittest.TestCase):
         stubs.mkdir()
         log = self.work / "calls"
         # colima reports the profile stopped; ssh records its argv and the script it got on stdin.
-        for tool, body in (("colima", 'test "$1" != status'), ("ssh", 'sed "s/^/  stdin: /" >>"$CALLS"')):
+        # colima notes whether the stale socket from an earlier run is still there; ssh -N creates the file a
+        # forward leaves behind.
+        sock = root / "engine.sock"
+        sock.touch()
+        ssh = 'test "$1" = -F && case " $* " in *" -N "*) touch "$SOCK" ;; esac\nsed "s/^/  stdin: /" >>"$CALLS"'
+        colima = 'test -e "$SOCK" && echo "  stale socket still there" >>"$CALLS"\ntest "$1" != status'
+        for tool, body in (("colima", colima), ("ssh", ssh)):
             (stubs / tool).write_text(f'#!/bin/bash\nprintf "{tool} %s\\n" "$*" >>"$CALLS"\n{body}\n')
             (stubs / tool).chmod(0o755)
         env = {"HOME": str(home), "PATH": f"{stubs}:/usr/bin:/bin", "COLIMA_HOME": str(self.colima_home),
-               "CALLS": str(log)}
+               "CALLS": str(log), "SOCK": str(sock)}
 
         def run(*argv):
             log.unlink(missing_ok=True)
+            sock.touch()
             return subprocess.run(["/bin/bash", HERE / "pull-agent.sh", *argv], capture_output=True, text=True,
                                   env=env, stdin=subprocess.DEVNULL)
 
         result = run("--agent", "linux", "engine", "other", "dagger-engine")
         self.assertEqual(result.returncode, 0, result.stderr)
-        ssh = ["ssh -F", f"{self.colima_home}/_lima/colima-other/ssh.config -S none -o ControlMaster=no -o BatchMode=yes"]
+        ssh = ["ssh -F", f"{self.colima_home}/_lima/colima-other/ssh.config -S none -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=15"]
         prefix = " ".join(ssh)
+        self.assertFalse(sock.exists(), "the engine agent leaves no stale socket behind")
         self.assertEqual(log.read_text().splitlines(), [
             "colima status -p other", "colima start other --activate=false",
             f"{prefix} lima-colima-other sudo /bin/bash -s -- dagger-engine", "  stdin: guest-dns.sh",
@@ -59,6 +70,78 @@ class PullWrapper(unittest.TestCase):
                 result = run(*argv)
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertFalse(log.exists(), "refused before touching Colima")
+
+    def slot(self, script, wait="2", poll="0.2"):
+        """A Linux slot with a Keychain worker token, an agent binary stub and no engine socket yet."""
+        # A short path: a Unix socket path is limited to about 100 bytes.
+        short = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(short.cleanup)
+        home = Path(short.name) / "h"
+        root = home / ".local/state/buildpool-ohio"
+        keychains = home / "Library/Keychains"
+        keychains.mkdir(parents=True)
+        root.mkdir(parents=True)
+        (root / "controller-url").write_text("https://controller.example.ts.net")
+        agent = root / "buildpool"
+        agent.write_text("#!/bin/bash\n" + script)
+        agent.chmod(0o755)
+        keychain = keychains / "login.keychain-db"
+        self.addCleanup(self.cleanup_keychain, keychain)
+        user = subprocess.run(["/usr/bin/id", "-un"], capture_output=True, text=True, check=True).stdout.strip()
+        subprocess.run(["/usr/bin/security", "create-keychain", "-p", "x", str(keychain)], check=True, capture_output=True)
+        self.forget_keychain(keychain)
+        subprocess.run(["/usr/bin/security", "add-generic-password", "-s", "dev.buildpool.ohio.worker", "-a", user,
+                        "-w", "worker-secret", str(keychain)], check=True, capture_output=True)
+        env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "PULL_ENGINE_WAIT": wait, "PULL_ENGINE_POLL": poll}
+        return root / "engine.sock", lambda: subprocess.Popen(["/bin/bash", HERE / "pull-agent.sh", "worker", "1"],
+                                                              env=env, stderr=subprocess.PIPE, text=True)
+
+    @staticmethod
+    def listen(path):
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(str(path))
+        server.listen()
+        return server
+
+    def test_slot_does_not_take_a_stale_socket_for_a_live_engine(self):
+        ran = self.work / "ran"
+        path, start = self.slot(f'touch "{ran}"\n')
+        self.listen(path).close()
+        self.assertTrue(path.exists())
+        slot = start()
+        _, err = slot.communicate(timeout=30)
+        self.assertEqual(slot.returncode, 1, err)
+        self.assertIn("no engine at", err)
+        self.assertFalse(ran.exists(), "no worker may lease without a connectable engine")
+
+    def test_slot_waits_for_a_connectable_socket_then_runs_the_worker(self):
+        out = self.work / "argv"
+        path, start = self.slot(f'printf "%s\\n" "$@" "token=$BUILDPOOL_WORKER_TOKEN" >"{out}"\n', wait="20")
+        slot = start()
+        time.sleep(1)
+        self.assertIsNone(slot.poll(), "a slow engine start is waited for, not a crash")
+        server = self.listen(path)
+        self.addCleanup(server.close)
+        _, err = slot.communicate(timeout=30)
+        self.assertEqual(slot.returncode, 0, err)
+        self.assertEqual(out.read_text().splitlines()[-3:], ["--slot", "1", "token=worker-secret"])
+
+    def test_slot_stops_its_worker_with_sigterm_when_the_engine_stops_accepting(self):
+        marks = self.work / "marks"
+        path, start = self.slot(f'trap \'echo term >>"{marks}"; exit 0\' TERM\necho up >>"{marks}"\n'
+                                'while :; do sleep 0.1; done\n')
+        server = self.listen(path)
+        slot = start()
+        deadline = time.monotonic() + 20
+        while not marks.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        time.sleep(0.5)
+        self.assertIsNone(slot.poll(), "a worker with a live engine keeps running")
+        threading.Thread(target=server.close).start()
+        _, err = slot.communicate(timeout=30)
+        self.assertEqual(slot.returncode, 1, err)
+        self.assertEqual(marks.read_text().split(), ["up", "term"])
+        self.assertIn("stopped accepting", err)
 
     def test_engine_check_pins_the_bootstrap_engine_image_and_needs_a_container(self):
         check = (HERE / "pull-engine-check.sh").read_text()

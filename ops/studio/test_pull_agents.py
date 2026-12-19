@@ -497,6 +497,18 @@ class PullAgents(unittest.TestCase):
         self.assertEqual(self.install(), 1, "de-enrolled, but install did not write that plist")
         self.assertEqual(self.launchd.loaded, {ENGINE})
 
+    def test_de_enrolling_stops_the_slots_before_the_engine_they_lease_against(self):
+        self.ready()
+        self.configure("linux", LINUX.format(slots=2))
+        self.assertEqual(self.install(), 0, self.out.getvalue())
+        self.assertEqual(self.launchd.loaded, {"dev.buildpool.pull-linux-1", "dev.buildpool.pull-linux-2", ENGINE})
+        (self.root / "worker.toml").unlink()
+        self.launchd.calls.clear()
+        self.install()
+        booted = [c[-1].rsplit("/", 1)[-1] for c in self.launchd.calls if c[1] == "bootout"]
+        self.assertEqual(sorted(booted[:2]), ["dev.buildpool.pull-linux-1", "dev.buildpool.pull-linux-2"])
+        self.assertEqual(booted[2:], [ENGINE])
+
     def test_bootout_waits_for_launchd_to_unload_the_job(self):
         self.ready()
         self.configure("linux", LINUX.format(slots=1))

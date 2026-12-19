@@ -473,11 +473,7 @@ def install(agent, agents, database, source, has_item=keychain_item):
             held["linux"] = blocked
             del slots["linux"]
         retiring = blocked == ""
-    elif "linux" in skipped and (agents / f"dev.buildpool.{ENGINE}.plist").exists() and ENGINE not in errors:
-        try:
-            bootout(agents, f"dev.buildpool.{ENGINE}")
-        except ERRORS as exc:
-            errors[ENGINE] = str(exc)
+    unenrolled = "linux" in skipped and (agents / f"dev.buildpool.{ENGINE}.plist").exists() and ENGINE not in errors
     # A slot whose plist install did not write stays as it is, and so does
     # the hand-made agent when that slot is pull-linux-1.
     wanted = {f"pull-{name}-{slot}": (name, slot) for name, count in slots.items() for slot in range(1, count + 1)
@@ -488,6 +484,12 @@ def install(agent, agents, database, source, has_item=keychain_item):
                 bootout(agents, "dev.buildpool." + task)
             except ERRORS as exc:
                 errors[task] = str(exc)
+    if unenrolled:
+        # The engine goes after the slots: a slot that is still draining leases against its socket.
+        try:
+            bootout(agents, f"dev.buildpool.{ENGINE}")
+        except ERRORS as exc:
+            errors[ENGINE] = str(exc)
     for task, (name, slot) in wanted.items():
         def start(task=task, name=name, slot=slot):
             agent(task, arguments(name, slot), LAUNCHD)

@@ -72,6 +72,11 @@ engine)
         exit 2
     fi
     colima_profile=$1 container=$2
+    # A forwarded socket file outlives its ssh, and a slot must never take that file for a live
+    # engine: remove it before the VM starts, and again when this agent exits.
+    socket=$root/engine.sock
+    trap 'rm -f "$socket"' EXIT
+    rm -f "$socket"
     : "${COLIMA_HOME:?}"
     if ! test -f "$COLIMA_HOME/$colima_profile/colima.yaml"; then
         echo "pull-agent: no Colima profile $colima_profile in $COLIMA_HOME" >&2
@@ -81,12 +86,19 @@ engine)
         colima start "$colima_profile" --activate=false
     fi
     guest=lima-colima-$colima_profile
-    vm=(ssh -F "$COLIMA_HOME/_lima/colima-$colima_profile/ssh.config" -S none -o ControlMaster=no -o BatchMode=yes)
+    vm=(ssh -F "$COLIMA_HOME/_lima/colima-$colima_profile/ssh.config" -S none -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=15)
     "${vm[@]}" "$guest" sudo /bin/bash -s -- "$container" < "$root/guest-dns.sh"
     "${vm[@]}" "$guest" /bin/bash -s -- "$container" < "$root/engine-check.sh"
-    exec "${vm[@]}" -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes \
+    "${vm[@]}" -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes \
         -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -N \
-        -L "$root/engine.sock:/var/lib/buildpool-engine/engine.sock" "$guest"
+        -L "$socket:/var/lib/buildpool-engine/engine.sock" "$guest" &
+    tunnel=$!
+    trap 'kill "$tunnel" 2>/dev/null || true' TERM INT
+    status=0
+    wait "$tunnel" || status=$?
+    # A trapped signal ends a wait early: wait for ssh itself.
+    while kill -0 "$tunnel" 2>/dev/null; do wait "$tunnel" || status=$?; done
+    exit "$status"
     ;;
 *) echo "Expected run, logs, watch, cancel or worker" >&2; exit 2 ;;
 esac
@@ -100,19 +112,45 @@ if [[ $profile == macos ]]; then
     export TART_HOME=/Volumes/Containers/buildpool-tart
     test -d "$TART_HOME"
 fi
+# True when the engine agent's forwarded socket accepts a connection: a stale file does not.
+serving() { /usr/bin/nc -U -w 1 "$root/engine.sock" </dev/null >/dev/null 2>&1; }
 if [[ $profile == linux ]]; then
     # The engine agent (dev.buildpool.pull-linux-engine) owns this socket. A slot
-    # only waits for it, and never starts or restarts the VM or the engine.
-    for _ in {1..60}; do
-        test ! -S "$root/engine.sock" || break
+    # only waits for it, and never starts or restarts the VM or the engine. The wait
+    # covers a cold Colima start and the engine check, so a slow start is not a crash loop.
+    for ((waited = 0; waited < ${PULL_ENGINE_WAIT:-900}; waited++)); do
+        ! serving || break
         sleep 1
     done
-    if ! test -S "$root/engine.sock"; then
-        echo "pull-agent: no engine socket at $root/engine.sock; is dev.buildpool.pull-linux-engine running?" >&2
+    if ! serving; then
+        echo "pull-agent: no engine at $root/engine.sock; is dev.buildpool.pull-linux-engine running?" >&2
         exit 1
     fi
 fi
 BUILDPOOL_WORKER_TOKEN=$(credential worker)
 test -n "$BUILDPOOL_WORKER_TOKEN"
 export BUILDPOOL_WORKER_TOKEN
-exec "${cli[@]}" worker --slot "$slot"
+if [[ $profile != linux ]]; then
+    exec "${cli[@]}" worker --slot "$slot"
+fi
+# A worker must not lease while its engine is gone, so the slot stops it, with the signal that
+# drains and cancels, when the socket stops accepting. launchd then restarts the slot into the wait.
+"${cli[@]}" worker --slot "$slot" &
+worker=$!
+trap 'kill -TERM "$worker" 2>/dev/null || true' TERM INT
+lost=0
+while kill -0 "$worker" 2>/dev/null; do
+    if ! serving; then
+        echo "pull-agent: engine socket stopped accepting; stopping the worker" >&2
+        lost=1
+        kill -TERM "$worker" 2>/dev/null || true
+        break
+    fi
+    sleep "${PULL_ENGINE_POLL:-2}" &
+    wait $! || true
+done
+status=0
+wait "$worker" || status=$?
+while kill -0 "$worker" 2>/dev/null; do wait "$worker" || status=$?; done
+if [[ $lost == 1 ]]; then exit 1; fi
+exit "$status"
