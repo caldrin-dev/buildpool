@@ -348,14 +348,24 @@ class PullAgents(unittest.TestCase):
                 self.assertEqual(result.returncode, 2 if url else 1, result.stderr)
 
     @staticmethod
-    def restore_keychains(listing, before, keychain):
-        """Leave the user's keychain search list exactly as the test found it."""
-        paths = [line.strip().strip('"') for line in before.splitlines()]
-        subprocess.run(["/usr/bin/security", "list-keychains", "-d", "user", "-s", *paths],
+    def search_list():
+        out = subprocess.run(["/usr/bin/security", "list-keychains", "-d", "user"],
+                             capture_output=True, text=True, check=True).stdout
+        return [line.strip().strip('"') for line in out.splitlines() if line.strip()]
+
+    @classmethod
+    def forget_keychain(cls, keychain):
+        """Drop only this keychain from the current search list, never restoring a stale snapshot."""
+        own = {str(keychain), str(keychain.resolve())}
+        kept = [path for path in cls.search_list() if path not in own and str(Path(path).resolve()) not in own]
+        subprocess.run(["/usr/bin/security", "list-keychains", "-d", "user", "-s", *kept],
                        capture_output=True, check=True)
+        return own
+
+    def cleanup_keychain(self, keychain):
+        own = self.forget_keychain(keychain)
         subprocess.run(["/usr/bin/security", "delete-keychain", str(keychain)], capture_output=True)
-        after = subprocess.run(listing, capture_output=True, text=True, check=True).stdout
-        assert after == before, after
+        self.assertFalse(own & set(self.search_list()))
 
     def test_wrapper_runs_job_commands_with_the_fixed_agent_configuration(self):
         home = self.work / "home"
@@ -369,14 +379,15 @@ class PullAgents(unittest.TestCase):
                         '"server=${BUILDPOOL_SERVER-unset}" >"$STUB_OUT"\n')
         stub.chmod(0o755)
         keychain = keychains / "login.keychain-db"
-        listing = ["/usr/bin/security", "list-keychains", "-d", "user"]
-        before = subprocess.run(listing, capture_output=True, text=True, check=True).stdout
-        self.addCleanup(self.restore_keychains, listing, before, keychain)
+        self.addCleanup(self.cleanup_keychain, keychain)
         user = subprocess.run(["/usr/bin/id", "-un"], capture_output=True, text=True, check=True).stdout.strip()
         for command in (["create-keychain", "-p", "x", str(keychain)],
                         ["add-generic-password", "-s", "dev.buildpool.ohio.macos.submit", "-a", user, "-w",
                          "submit-secret", str(keychain)]):
             subprocess.run(["/usr/bin/security", *command], check=True, capture_output=True)
+            if command[0] == "create-keychain":
+                # The wrapper passes the keychain path explicitly, so it never needs the search list.
+                self.forget_keychain(keychain)
         out = self.work / "argv"
         env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "STUB_OUT": str(out), "BUILDPOOL_SERVER": "https://other"}
         fixed = ["--server", "https://controller.example.ts.net", "--config", str(root / "macos/worker.toml"),

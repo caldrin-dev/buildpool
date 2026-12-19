@@ -46,7 +46,10 @@ run | logs | watch | cancel)
     # Usage output needs no credential, so it never reads the Keychain.
     if [[ $help == 0 ]]; then
         BUILDPOOL_SUBMIT_TOKEN=$(credential submit)
-        test -n "$BUILDPOOL_SUBMIT_TOKEN"
+        if test -z "$BUILDPOOL_SUBMIT_TOKEN"; then
+            echo "pull-agent: empty submit token in Keychain item $item.submit" >&2
+            exit 1
+        fi
         export BUILDPOOL_SUBMIT_TOKEN
     fi
     case "$command" in
