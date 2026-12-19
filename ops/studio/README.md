@@ -127,12 +127,16 @@ invalid `worker.toml`, a missing worker Keychain item, a Keychain that cannot
 be queried, or a Studio controller that still has its macOS worker, install
 leaves that agent's slots as they are, prints the error and exits non-zero.
 It does the same for a slot that launchd does not stop or start, and for a
-`dev.buildpool.pull-*` plist it did not write.
+`dev.buildpool.pull-*` plist it did not write. After `launchctl bootout`,
+install waits until launchd reports the job unloaded, up to the job's
+`ExitTimeOut` (launchd's default is 20 seconds) plus 15 seconds, before it
+removes a plist or starts a replacement.
 
 Install retires the earlier hand-made `dev.buildpool.ohio` LaunchAgent when
 it runs `~/.local/bin/buildpool-ohio worker`, which cancels a job it is
 running. It refuses to start the Linux agent beside a `dev.buildpool.ohio`
-that runs anything else. It confirms launchd has unloaded the hand-made job
+that runs anything else or is loaded without its plist: boot out and remove
+that LaunchAgent first. It confirms launchd has unloaded the hand-made job
 before it starts `pull-linux-1`, and loads the hand-made job again if
 `pull-linux-1` does not start. It keeps the hand-made plist, the previous
 wrapper and the files only that setup used (`studio-guest-dns.sh`,
@@ -145,6 +149,9 @@ running, or is quarantined by an `.unclean` marker, and for the Linux agent
 when the engine does not answer through the forwarded socket. An invalid
 `worker.toml` fails `pull_<agent>`, and an installed slot of an agent that is
 no longer enrolled or a plist that install did not write fails its own check.
+While the macOS agent is enrolled or has a slot installed, `pull_macos` also
+fails when the Studio controller's configuration still has a `darwin/arm64`
+worker or cannot be read.
 
 ## Guest DNS
 

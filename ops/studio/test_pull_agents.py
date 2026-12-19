@@ -3,8 +3,9 @@ import plistlib
 import sqlite3
 import subprocess
 import tempfile
+import time
 import unittest
-from contextlib import closing, redirect_stdout
+from contextlib import ExitStack, closing, redirect_stdout
 import io
 from unittest.mock import patch
 
@@ -18,10 +19,17 @@ AWS = '[[workers]]\nname="studio-aws"\nprovider="{provider}"\nplatform="linux/am
 
 
 class Launchd:
-    """launchctl for the tests: the loaded labels, and labels that fail to boot out or bootstrap."""
+    """launchctl for the tests, with the exit codes of macOS 15 and later.
+
+    bootout of a loaded label exits 36 (EINPROGRESS) and the job unloads after
+    `delay` more print calls, or never for a label in `stuck`; bootout or print
+    of a label that is not loaded exits 113 (ESRCH); print of a label in
+    `broken` exits 5; bootstrap of a loaded label or one in `refuse` exits 5,
+    and one in `hang` times out. The clock advances only by sleep()."""
 
     def __init__(self):
-        self.loaded, self.stuck, self.refuse, self.calls = set(), set(), set(), []
+        self.loaded, self.stuck, self.refuse, self.broken, self.hang = set(), set(), set(), set(), set()
+        self.pending, self.delay, self.now, self.calls = {}, 2, 0.0, []
 
     def __call__(self, argv, check=False, text=False, **_):
         argv = [str(a) for a in argv]
@@ -30,14 +38,23 @@ class Launchd:
         label = Path(target).stem if verb == "bootstrap" else target.rsplit("/", 1)[-1]
         code = 0
         if verb == "bootstrap":
-            code = 5 if label in self.refuse else 0
+            if label in self.hang:
+                raise subprocess.TimeoutExpired(argv, 30)
+            code = 5 if label in self.refuse or label in self.loaded else 0
             if not code:
                 self.loaded.add(label)
         elif verb == "bootout":
-            code = 113 if label not in self.loaded else 5 if label in self.stuck else 0
-            if not code:
-                self.loaded.discard(label)
+            code = 113 if label not in self.loaded else 36
+            if code == 36 and label not in self.stuck:
+                self.pending[label] = self.delay
+        elif verb == "print" and label in self.broken:
+            code = 5
         elif verb in ("print", "list"):
+            if label in self.pending and verb == "print":
+                self.pending[label] -= 1
+                if self.pending[label] < 0:
+                    del self.pending[label]
+                    self.loaded.discard(label)
             code = 0 if label in self.loaded else 113
         if check and code:
             raise subprocess.CalledProcessError(code, argv)
@@ -47,6 +64,20 @@ class Launchd:
     def running(self, label):
         if label not in self.loaded:
             raise RuntimeError(f"{label} is not running")
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def patched(self):
+        """subprocess.run and the clock replaced by this launchd."""
+        stack = ExitStack()
+        stack.enter_context(patch.object(subprocess, "run", self))
+        stack.enter_context(patch.object(time, "monotonic", self.monotonic))
+        stack.enter_context(patch.object(time, "sleep", self.sleep))
+        return stack
 
 
 class PullAgents(unittest.TestCase):
@@ -75,18 +106,22 @@ class PullAgents(unittest.TestCase):
         self.slot("dev.buildpool.ohio", args or [str(self.wrapper), "worker"])
 
     def install(self, items=lambda _: True, database=None):
+        """install's exit code; what it printed is in self.out."""
+        self.out = io.StringIO()
         with patch.object(pull_agents, "ROOT", self.root), patch.object(pull_agents, "WRAPPER", self.wrapper), \
                 patch.object(services, "AGENTS", self.agents), patch.object(services, "LOG", self.work / "logs"), \
-                patch.object(subprocess, "run", self.launchd), redirect_stdout(io.StringIO()):
+                self.launchd.patched(), redirect_stdout(self.out):
             return pull_agents.install(
                 lambda task, args, extra: services.agent(task, args, extra=extra, restart=False),
                 self.agents, database or self.work / "retired.sqlite", HERE, items)
 
-    def health(self, probe=lambda _: None):
+    def health(self, probe=lambda _: None, database=None):
         """The failing pull-agent checks and their errors."""
         errors = {}
+        database = database or self.work / "retired.sqlite"
         with patch.object(pull_agents, "WRAPPER", self.wrapper):
-            for name, check in pull_agents.checks(self.agents, probe, self.root, self.launchd.running).items():
+            for name, check in pull_agents.checks(self.agents, probe, database, self.root,
+                                                  self.launchd.running).items():
                 try:
                     check()
                 except Exception as exc:
@@ -158,6 +193,7 @@ class PullAgents(unittest.TestCase):
         broken = self.work / "broken.sqlite"
         broken.write_text("not a database")
         self.assertIsNotNone(pull_agents.studio_macos(broken))
+        self.assertIn("cannot read", pull_agents.studio_macos(self.studio("workers = 5\n")))
 
     def test_install_replaces_the_hand_made_agent_and_keeps_unchanged_slots_running(self):
         self.configure("linux", LINUX.format(slots=1))
@@ -268,6 +304,9 @@ class PullAgents(unittest.TestCase):
         self.assertEqual(self.install(database=broken), 1)
         self.assertEqual(self.launchd.loaded, {"dev.buildpool.pull-macos-1", "dev.buildpool.pull-macos-2"})
         self.assertEqual(self.health(), {})
+        errors = self.health(database=broken)
+        self.assertEqual(set(errors), {"pull_macos"})
+        self.assertIn("cannot read the Studio controller configuration", errors["pull_macos"])
         (self.root / "macos/worker.toml").unlink()
         self.assertEqual(self.install(database=broken), 0, "de-enrolled: its slots go")
         self.assertEqual(self.launchd.loaded, set())
@@ -304,3 +343,153 @@ class PullAgents(unittest.TestCase):
                 result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", *argv], capture_output=True,
                                         env={"HOME": str(self.work / "home"), "PATH": "/usr/bin:/bin"})
                 self.assertEqual(result.returncode, 2 if url else 1, result.stderr)
+
+    def test_bootout_waits_for_launchd_to_unload_the_job(self):
+        self.ready()
+        self.configure("linux", LINUX.format(slots=1))
+        self.hand_made()
+        self.launchd.delay = 30
+        self.assertEqual(self.install(), 0, self.out.getvalue())
+        self.assertEqual(self.launchd.loaded, {"dev.buildpool.pull-linux-1"})
+        self.assertGreaterEqual(self.launchd.now, 30)
+        self.assertIn(["launchctl", "bootout", f"gui/{pull_agents.os.getuid()}/dev.buildpool.ohio"],
+                      self.launchd.calls)
+        (self.root / "worker.toml").unlink()
+        self.assertEqual(self.install(), 0, "de-enrolled: its slot goes")
+        self.assertEqual((self.launchd.loaded, list(self.agents.iterdir())), (set(), []))
+
+    def test_bootout_gives_up_after_the_exit_timeout_and_keeps_the_plist(self):
+        label = "dev.buildpool.pull-linux-1"
+        for spec, waited in [(dict(ExitTimeOut=60), 75), ({}, 35), (dict(ExitTimeOut="x"), 35)]:
+            with self.subTest(spec=spec):
+                self.launchd.now = 0
+                (self.agents / (label + ".plist")).write_bytes(plistlib.dumps(dict(Label=label, **spec)))
+                self.launchd.loaded.add(label)
+                self.launchd.stuck.add(label)
+                with self.launchd.patched(), self.assertRaisesRegex(RuntimeError, "still loaded.*kept its plist"):
+                    pull_agents.bootout(self.agents, label)
+                self.assertEqual(self.launchd.now, waited)
+                self.assertTrue((self.agents / (label + ".plist")).exists())
+
+    def test_launchctl_print_is_unloaded_only_on_113(self):
+        self.launchd.loaded.add("dev.buildpool.a")
+        self.launchd.broken.add("dev.buildpool.b")
+        with self.launchd.patched():
+            self.assertTrue(pull_agents.loaded("dev.buildpool.a"))
+            self.assertFalse(pull_agents.loaded("dev.buildpool.c"))
+            with self.assertRaisesRegex(RuntimeError, "exit 5"):
+                pull_agents.loaded("dev.buildpool.b")
+
+    def test_hand_made_agent_loaded_without_its_plist_holds_the_linux_agent(self):
+        self.ready()
+        self.configure("linux", LINUX.format(slots=1))
+        self.launchd.loaded.add("dev.buildpool.ohio")
+        self.assertEqual(self.install(), 1)
+        self.assertIn("loaded without its plist", self.out.getvalue())
+        self.assertEqual(self.launchd.loaded, {"dev.buildpool.ohio"})
+        self.launchd.loaded.clear()
+        self.launchd.broken.add("dev.buildpool.ohio")
+        self.assertEqual(self.install(), 1, "launchctl cannot tell: hold")
+        self.assertIn("launchctl print dev.buildpool.ohio failed", self.out.getvalue())
+        self.assertEqual(self.launchd.loaded, set())
+
+    def test_macos_slot_fails_health_while_the_studio_controller_can_run_macos_jobs(self):
+        self.configure("macos", MACOS.format(slots=1))
+        self.slot("dev.buildpool.pull-macos-1", [str(self.wrapper), "--agent", "macos", "worker", "1"])
+        busy = self.studio('[[workers]]\nname="studio-macos"\nplatform="darwin/arm64"\n')
+        errors = self.health(database=busy)
+        self.assertEqual(set(errors), {"pull_macos"})
+        self.assertIn("studio-macos", errors["pull_macos"])
+        (self.root / "macos/worker.toml").unlink()
+        self.assertIn("pull_macos", self.health(database=busy), "installed but no longer enrolled")
+        self.configure("macos", "workers = 5\n")
+        self.assertEqual(self.health(database=busy)["pull_macos"],
+                         "invalid worker.toml: configure exactly one [[workers]] table; "
+                         + pull_agents.studio_macos(busy))
+        self.configure("linux", LINUX.format(slots=1))
+        self.slot("dev.buildpool.pull-linux-1", [str(self.wrapper), "--agent", "linux", "worker", "1"])
+        (self.root / "macos/worker.toml").unlink()
+        (self.agents / "dev.buildpool.pull-macos-1.plist").unlink()
+        self.assertEqual(self.health(database=busy), {}, "no macOS agent: the Studio worker is fine")
+
+    def test_worker_toml_of_the_wrong_shape_fails_install_and_health_without_crashing(self):
+        self.ready()
+        self.configure("linux", LINUX.format(slots=1))
+        self.assertEqual(self.install(), 0)
+        for text in ('workers = ["x"]\n', '[workers]\nname = "x"\n', "workers = 5\n"):
+            with self.subTest(text=text):
+                self.configure("linux", text)
+                with self.assertRaises(ValueError):
+                    pull_agents.worker("linux", self.root)
+                self.assertEqual(self.install(), 1)
+                self.assertEqual(self.launchd.loaded, {"dev.buildpool.pull-linux-1"})
+                errors = self.health()
+                self.assertIn("invalid worker.toml", errors["pull_linux"])
+                self.assertIn("pull_linux_1", errors)
+
+    def test_health_reports_pull_agents_it_cannot_list(self):
+        status = self.work / "operations"
+        status.mkdir()
+        with patch.object(services, "ROOT", status), patch.object(services, "DB", self.work / "none.sqlite"), \
+                patch.object(services, "live", lambda: None), patch.object(services, "engine", lambda: None), \
+                patch.object(services, "recent", lambda: None), \
+                patch.object(pull_agents, "checks", side_effect=TypeError("boom")), \
+                patch.object(subprocess, "run"), redirect_stdout(io.StringIO()):
+            self.assertEqual(services.health(), 1)
+        errors = services.json.loads((status / "health.json").read_text())["errors"]
+        self.assertEqual(errors, {"pull_agents": "cannot list the pull agents: boom"})
+
+    def test_a_changed_slot_restarts_once_launchd_has_unloaded_it(self):
+        self.ready()
+        self.configure("linux", LINUX.format(slots=1))
+        self.assertEqual(self.install(), 0)
+        with patch.object(pull_agents, "LAUNCHD", dict(pull_agents.LAUNCHD, ThrottleInterval=30)):
+            self.assertEqual(self.install(), 0, self.out.getvalue())
+        self.assertEqual(self.launchd.loaded, {"dev.buildpool.pull-linux-1"})
+        spec = plistlib.loads((self.agents / "dev.buildpool.pull-linux-1.plist").read_bytes())
+        self.assertEqual(spec["ThrottleInterval"], 30)
+
+    def test_retire_never_touches_a_pull_linux_plist_it_did_not_write(self):
+        self.ready()
+        self.configure("linux", LINUX.format(slots=1))
+        self.hand_made()
+        self.slot("dev.buildpool.pull-linux-1", ["/usr/bin/other", "worker"])
+        self.assertEqual(self.install(), 1)
+        self.assertEqual(self.launchd.loaded, {"dev.buildpool.ohio", "dev.buildpool.pull-linux-1"})
+        self.assertFalse([c for c in self.launchd.calls if c[1] in ("bootout", "bootstrap")])
+        spec = plistlib.loads((self.agents / "dev.buildpool.pull-linux-1.plist").read_bytes())
+        self.assertEqual(spec["ProgramArguments"], ["/usr/bin/other", "worker"])
+        self.configure("macos", MACOS.format(slots=1))
+        self.slot("dev.buildpool.pull-macos-1", [str(self.wrapper), "--agent", "macos", "worker", "x"])
+        self.launchd.calls.clear()
+        self.assertEqual(self.install(), 1, "a wanted slot with a plist install did not write")
+        self.assertFalse([c for c in self.launchd.calls if c[1] in ("bootout", "bootstrap")])
+        self.assertIn("dev.buildpool.pull-macos-1", self.launchd.loaded)
+
+    def test_retire_reports_what_went_wrong_and_where_the_hand_made_agent_is(self):
+        self.ready()
+        self.configure("linux", LINUX.format(slots=1))
+        self.hand_made()
+        self.launchd.refuse.add("dev.buildpool.pull-linux-1")
+        self.launchd.hang.add("dev.buildpool.ohio")
+        self.assertEqual(self.install(), 1)
+        self.assertIn("restoring dev.buildpool.ohio failed too", self.out.getvalue())
+        self.assertTrue((self.agents / "dev.buildpool.ohio.plist").exists())
+        self.launchd.refuse.clear()
+        self.launchd.hang.clear()
+        self.launchd.loaded.add("dev.buildpool.ohio")
+        (self.root / "worker.log").write_text("log")
+        (self.backup / "worker.log").mkdir()
+        self.assertEqual(self.install(), 1)
+        self.assertIn("pull-linux-1 started, but moving worker.log", self.out.getvalue())
+        self.assertEqual(self.launchd.loaded, {"dev.buildpool.pull-linux-1"})
+        self.launchd.loaded = {"dev.buildpool.ohio"}
+        (self.agents / "dev.buildpool.pull-linux-1.plist").unlink()
+        self.hand_made()
+        (self.root / "worker.log").unlink()
+        (self.backup / "dev.buildpool.ohio.plist").unlink()
+        self.backup.chmod(0o500)
+        self.addCleanup(self.backup.chmod, 0o700)
+        self.assertEqual(self.install(), 1)
+        self.assertIn("cannot back up dev.buildpool.ohio.plist", self.out.getvalue())
+        self.assertEqual(self.launchd.loaded, {"dev.buildpool.ohio"})

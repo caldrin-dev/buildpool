@@ -200,7 +200,13 @@ def health():
             ["/opt/homebrew/bin/tart", "get", "buildpool-golden-gate"], check=True, timeout=15,
             env=dict(os.environ, TART_HOME="/Volumes/Containers/buildpool-tart"),
             stdout=subprocess.DEVNULL)
-    checks.update(pull_agents.checks(AGENTS, dagger_query))
+    # Pull-agent state fails a check, never the health run.
+    try:
+        checks.update(pull_agents.checks(AGENTS, dagger_query, DB))
+    except Exception as exc:
+        def pull_agents_failed(reason=f"cannot list the pull agents: {exc}"):
+            raise RuntimeError(reason)
+        checks["pull_agents"] = pull_agents_failed
     for name, check in checks.items():
         try:
             check()
@@ -256,7 +262,8 @@ def agent(task, arguments, interval=None, environ=None, extra=None, restart=True
         if not restart and old == spec and subprocess.run(
                 ["launchctl", "print", domain + "/" + label], capture_output=True).returncode == 0:
             return
-        subprocess.run(["launchctl", "bootout", domain + "/" + label], capture_output=True)
+        # Wait for launchd to unload the old job: bootstrapping over it fails.
+        pull_agents.stop(label, plist)
     plist.write_bytes(plistlib.dumps(spec))
     subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
 

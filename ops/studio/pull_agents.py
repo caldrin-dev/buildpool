@@ -12,6 +12,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import time
 import tomllib
 
 # The cloud controller's pull origin. Change it here and reinstall.
@@ -29,6 +30,11 @@ HAND_MADE_FILES = ("studio-guest-dns.sh", "studio-engine-check.sh", "worker.log"
 BACKUP = "pre-bp-0jo.13"
 # security(1) exits with errSecItemNotFound when the item does not exist.
 NOT_FOUND = 44
+# launchctl print exits with ESRCH (113) for a label that is not loaded.
+NOT_LOADED = 113
+# launchd's default ExitTimeOut, and the extra wait for a job to unload after it.
+EXIT_TIMEOUT = 20
+STOP_MARGIN = 15
 
 # Agent name: directory below ROOT, Keychain service prefix, required provider,
 # platform family of its one configured worker and its most slots.
@@ -66,12 +72,14 @@ def keychain_item(service):
 
 
 def worker(name, root=ROOT):
-    """The agent's one worker, checked against its profile."""
+    """The agent's one worker, checked against its profile; ValueError or OSError otherwise."""
     _, _, provider, platform, most = PROFILES[name]
     workers = tomllib.loads((home(name, root) / "worker.toml").read_text()).get("workers", [])
-    if len(workers) != 1:
-        raise ValueError("configure exactly one worker")
+    if not isinstance(workers, list) or len(workers) != 1:
+        raise ValueError("configure exactly one [[workers]] table")
     item = workers[0]
+    if not isinstance(item, dict):
+        raise ValueError("the worker must be a table")
     slots = item.get("slots")
     if item.get("provider") != provider or not str(item.get("platform", "")).startswith(platform):
         raise ValueError(f"expected a {provider} worker for {platform}*")
@@ -93,9 +101,9 @@ def studio_macos(database):
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
             (text,) = db.execute("SELECT toml FROM config").fetchone()
         workers = tomllib.loads(text).get("workers", [])
+        names = [w.get("name") for w in workers if isinstance(w, dict) and w.get("platform") == "darwin/arm64"]
     except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
         return f"cannot read the Studio controller configuration ({exc})"
-    names = [w.get("name") for w in workers if isinstance(w, dict) and w.get("platform") == "darwin/arm64"]
     if names:
         return ("the Studio controller still has macOS worker " + ", ".join(map(str, names))
                 + "; drain it and remove it from that configuration first")
@@ -155,18 +163,46 @@ def domain():
 
 
 def loaded(label):
-    return subprocess.run(["launchctl", "print", f"{domain()}/{label}"], capture_output=True,
-                          timeout=10).returncode == 0
+    """Whether launchd has label loaded; raise when launchctl cannot tell."""
+    out = subprocess.run(["launchctl", "print", f"{domain()}/{label}"], capture_output=True, timeout=10)
+    if out.returncode in (0, NOT_LOADED):
+        return out.returncode == 0
+    raise RuntimeError(f"launchctl print {label} failed with exit {out.returncode}")
+
+
+def exit_timeout(plist):
+    """The seconds launchd gives the job in plist to exit before it kills it."""
+    try:
+        value = plistlib.loads(plist.read_bytes()).get("ExitTimeOut")
+    except (plistlib.InvalidFileException, ValueError, OSError, AttributeError):
+        value = None
+    return value if type(value) is int and value > 0 else EXIT_TIMEOUT
+
+
+def stop(label, plist):
+    """Boot label out and wait until launchd has unloaded it, or raise while it is still loaded.
+
+    launchctl bootout can return EINPROGRESS (36) while the job is still
+    exiting, so this waits for its exit timeout and some margin."""
+    wait = exit_timeout(plist) + STOP_MARGIN
+    out = subprocess.run(["launchctl", "bootout", f"{domain()}/{label}"], capture_output=True, text=True,
+                         timeout=wait)
+    deadline = time.monotonic() + wait
+    while loaded(label):
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"{label} is still loaded {wait}s after launchctl bootout (exit "
+                               f"{out.returncode}: {(out.stderr or '').strip()})")
+        time.sleep(1)
 
 
 def bootout(agents, label):
     """Stop label and remove its plist, or raise and keep the plist while it is still loaded."""
-    out = subprocess.run(["launchctl", "bootout", f"{domain()}/{label}"], capture_output=True, text=True,
-                         timeout=120)
-    if loaded(label):
-        raise RuntimeError(f"{label} is still loaded after launchctl bootout (exit {out.returncode}: "
-                           f"{(out.stderr or '').strip()}); kept its plist")
-    (agents / (label + ".plist")).unlink(missing_ok=True)
+    plist = agents / (label + ".plist")
+    try:
+        stop(label, plist)
+    except ERRORS as exc:
+        raise RuntimeError(f"{exc}; kept its plist") from exc
+    plist.unlink(missing_ok=True)
 
 
 def write(destination, data, mode):
@@ -177,15 +213,21 @@ def write(destination, data, mode):
     staged.replace(destination)
 
 
-def retirable(agents):
-    """None without a hand-made Linux agent, else whether it runs the wrapper as install expects."""
+def hand_made(agents):
+    """None without a hand-made Linux agent, "" when install can replace it, else why it cannot.
+
+    Raises when launchctl cannot tell whether one without a plist is loaded."""
     plist = agents / (HAND_MADE + ".plist")
     if not plist.exists():
-        return None
+        return f"{HAND_MADE} is loaded without its plist; boot it out first" if loaded(HAND_MADE) else None
     try:
-        return plistlib.loads(plist.read_bytes()).get("ProgramArguments") == [str(WRAPPER), "worker"]
+        args = plistlib.loads(plist.read_bytes()).get("ProgramArguments")
     except (plistlib.InvalidFileException, ValueError, OSError, AttributeError):
-        return False
+        args = None
+    if args == [str(WRAPPER), "worker"]:
+        return ""
+    return (f"{HAND_MADE}.plist does not run {WRAPPER} worker; "
+            "boot out and remove that LaunchAgent to enroll the Linux agent")
 
 
 def retire(agents, start):
@@ -194,25 +236,42 @@ def retire(agents, start):
     Its plist is kept in the backup and loaded again if start() fails."""
     plist = agents / (HAND_MADE + ".plist")
     kept = ROOT / BACKUP / plist.name
-    kept.parent.mkdir(mode=0o700, exist_ok=True)
-    shutil.copy2(plist, kept)
+    try:
+        kept.parent.mkdir(mode=0o700, exist_ok=True)
+        shutil.copy2(plist, kept)
+    except OSError as exc:
+        raise RuntimeError(f"cannot back up {plist.name} ({exc}); {HAND_MADE} left running") from exc
     bootout(agents, HAND_MADE)
     try:
         start()
     except ERRORS as exc:
+        raise RuntimeError(f"starting pull-linux-1 failed ({exc}); {restore(agents, plist, kept)}") from exc
+    for name in HAND_MADE_FILES:
         try:
-            bootout(agents, "dev.buildpool.pull-linux-1")
-        except ERRORS as stuck:
-            raise RuntimeError(f"starting pull-linux-1 failed ({exc}) and it stays loaded ({stuck}); "
-                               f"{HAND_MADE} not restored, its plist is in {kept.parent}") from exc
+            if (ROOT / name).exists():
+                (ROOT / name).replace(ROOT / BACKUP / name)
+        except OSError as exc:
+            raise RuntimeError(f"pull-linux-1 started, but moving {name} to {kept.parent} failed: {exc}") from exc
+
+
+def restore(agents, plist, kept):
+    """Load the hand-made agent again from its backup after pull-linux-1 failed to start; say how it went.
+
+    install never starts over a pull-linux-1 plist it did not write, so the one
+    left here is the one start() wrote."""
+    try:
+        bootout(agents, "dev.buildpool.pull-linux-1")
+    except ERRORS as stuck:
+        return f"it stays loaded ({stuck}); {HAND_MADE} not restored, its plist is in {kept.parent}"
+    try:
         shutil.copy2(kept, plist)
         back = subprocess.run(["launchctl", "bootstrap", domain(), str(plist)], capture_output=True, text=True,
                               timeout=30)
-        restored = "restored" if back.returncode == 0 else f"restoring it failed too: {back.stderr.strip()}"
-        raise RuntimeError(f"starting pull-linux-1 failed ({exc}); {HAND_MADE} {restored}") from exc
-    for name in HAND_MADE_FILES:
-        if (ROOT / name).exists():
-            (ROOT / name).replace(ROOT / BACKUP / name)
+    except ERRORS as exc:
+        return f"restoring {HAND_MADE} failed too: {exc}"
+    if back.returncode:
+        return f"restoring {HAND_MADE} failed too: exit {back.returncode}: {back.stderr.strip()}"
+    return f"{HAND_MADE} restored"
 
 
 def install(agent, agents, database, source, has_item=keychain_item):
@@ -233,13 +292,20 @@ def install(agent, agents, database, source, has_item=keychain_item):
     write(WRAPPER, (source / "pull-agent.sh").read_bytes(), 0o700)
     slots, skipped, held = plan(database, ROOT, has_item)
     installed, errors = owned(agents)
-    retiring = "linux" in slots and retirable(agents) is not None
-    if retiring and not retirable(agents):
-        held["linux"] = (f"{HAND_MADE}.plist does not run {WRAPPER} worker; "
-                         "remove that LaunchAgent to enroll the Linux agent")
-        del slots["linux"]
-        retiring = False
-    wanted = {f"pull-{name}-{slot}": (name, slot) for name, count in slots.items() for slot in range(1, count + 1)}
+    retiring = False
+    if "linux" in slots:
+        try:
+            blocked = hand_made(agents)
+        except ERRORS as exc:
+            blocked = str(exc)
+        if blocked:
+            held["linux"] = blocked
+            del slots["linux"]
+        retiring = blocked == ""
+    # A slot whose plist install did not write stays as it is, and so does
+    # the hand-made agent when that slot is pull-linux-1.
+    wanted = {f"pull-{name}-{slot}": (name, slot) for name, count in slots.items() for slot in range(1, count + 1)
+              if f"pull-{name}-{slot}" not in errors}
     for task, (name, _) in installed.items():
         if task not in wanted and name not in held:
             try:
@@ -283,10 +349,11 @@ def check(name, slot, agents, root=ROOT, alive=running):
         raise RuntimeError(f"slot {slot} is quarantined after an uncertain cleanup")
 
 
-def checks(agents, engine_probe, root=ROOT, alive=running):
-    """A health check per enrolled or installed pull-agent slot, bad plist and invalid worker.toml."""
+def checks(agents, engine_probe, database, root=ROOT, alive=running):
+    """A health check per enrolled or installed pull-agent slot and bad plist, and one per agent
+    for an invalid worker.toml or, for macOS, a Studio controller that can still run macOS jobs."""
     installed, bad = owned(agents)
-    slots, found = dict(installed), {}
+    slots, found, problems = dict(installed), {}, {}
 
     def failing(reason):
         def fail():
@@ -296,12 +363,18 @@ def checks(agents, engine_probe, root=ROOT, alive=running):
     for name in PROFILES:
         if not (home(name, root) / "worker.toml").exists():
             continue
+        problems[name] = []
         try:
             count = worker(name, root)["slots"]
         except (OSError, ValueError) as exc:
-            found["pull_" + name] = failing(f"invalid worker.toml: {exc}")
+            problems[name].append(f"invalid worker.toml: {exc}")
             continue
         slots.update({f"pull-{name}-{slot}": (name, slot) for slot in range(1, count + 1)})
+    if "macos" in problems or any(name == "macos" for name, _ in slots.values()):
+        problems.setdefault("macos", []).append(studio_macos(database))
+    for name, reasons in problems.items():
+        if any(reasons):
+            found["pull_" + name] = failing("; ".join(filter(None, reasons)))
     for task, (name, slot) in slots.items():
         def probe(name=name, slot=slot):
             check(name, slot, agents, root, alive)
