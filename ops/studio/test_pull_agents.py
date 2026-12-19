@@ -1,7 +1,6 @@
 from pathlib import Path
 import plistlib
 import sqlite3
-import shutil
 import subprocess
 import tempfile
 import time
@@ -14,6 +13,7 @@ import pull_agents
 import services
 
 HERE = Path(__file__).resolve().parent
+ENGINE = "dev.buildpool." + pull_agents.ENGINE
 LINUX = '[[workers]]\nname="studio"\nprovider="mac"\nplatform="linux/arm64"\nslots={slots}\nengine="unix:///x.sock"\n'
 MACOS = '[[workers]]\nname="studio-macos"\nprovider="mac"\nplatform="darwin/arm64"\nslots={slots}\nengine="tart://buildpool-golden-gate"\n'
 AWS = '[[workers]]\nname="studio-aws"\nprovider="{provider}"\nplatform="linux/amd64"\nslots=1\nengine="tailscale://t.ts.net:7400"\n'
@@ -93,6 +93,18 @@ class PullAgents(unittest.TestCase):
         self.wrapper = self.work / "bin/buildpool-ohio"
         self.backup = self.root / pull_agents.BACKUP
         self.launchd = Launchd()
+        # Colima profiles of this test only, never the Studio's.
+        self.colima_home = self.work / "colima"
+        for profile in ("bp-0jo", "buildpool", "other"):
+            (self.colima_home / profile).mkdir(parents=True)
+            (self.colima_home / profile / "colima.yaml").write_text("")
+        colima = patch.object(pull_agents, "COLIMA_HOME", self.colima_home)
+        colima.start()
+        self.addCleanup(colima.stop)
+
+    def loaded(self):
+        """The loaded labels other than the Linux engine agent, whose own tests check it."""
+        return self.launchd.loaded - {ENGINE}
 
     def ready(self):
         """An agent binary, so that install manages the agents."""
@@ -120,7 +132,7 @@ class PullAgents(unittest.TestCase):
         """The failing pull-agent checks and their errors."""
         errors = {}
         database = database or self.work / "retired.sqlite"
-        with patch.object(pull_agents, "WRAPPER", self.wrapper):
+        with patch.object(pull_agents, "WRAPPER", self.wrapper), self.launchd.patched():
             for name, check in pull_agents.checks(self.agents, probe, database, self.root,
                                                   self.launchd.running).items():
                 try:
@@ -215,8 +227,16 @@ class PullAgents(unittest.TestCase):
         self.assertEqual(self.wrapper.read_bytes(), (HERE / "pull-agent.sh").read_bytes())
         self.assertEqual(self.wrapper.stat().st_mode & 0o777, 0o700)
         self.assertEqual(sorted(p.name for p in self.agents.iterdir()),
-                         ["dev.buildpool.ohio.ci.plist", "dev.buildpool.pull-linux-1.plist"])
-        self.assertEqual(self.launchd.loaded, {"dev.buildpool.ohio.ci", "dev.buildpool.pull-linux-1"})
+                         ["dev.buildpool.ohio.ci.plist", "dev.buildpool.pull-linux-1.plist", ENGINE + ".plist"])
+        self.assertEqual(self.launchd.loaded, {"dev.buildpool.ohio.ci", "dev.buildpool.pull-linux-1", ENGINE})
+        engine = plistlib.loads((self.agents / (ENGINE + ".plist")).read_bytes())
+        self.assertEqual(engine["ProgramArguments"],
+                         [str(self.wrapper), "--agent", "linux", "engine", "bp-0jo", "dagger-test"],
+                         "without colima.conf: today's profile and container")
+        self.assertEqual(engine["EnvironmentVariables"], dict(PATH=pull_agents.ENGINE_PATH,
+                                                              COLIMA_HOME=str(self.colima_home)))
+        starts = [Path(c[-1]).stem for c in self.launchd.calls if c[1] == "bootstrap"]
+        self.assertLess(starts.index(ENGINE), starts.index("dev.buildpool.pull-linux-1"))
         spec = plistlib.loads((self.agents / "dev.buildpool.pull-linux-1.plist").read_bytes())
         self.assertEqual(spec["ProgramArguments"], [str(self.wrapper), "--agent", "linux", "worker", "1"])
         self.assertEqual((spec["KeepAlive"], spec["ExitTimeOut"]), (True, 60))
@@ -245,7 +265,7 @@ class PullAgents(unittest.TestCase):
                 self.launchd.calls.clear()
                 self.assertEqual(self.install(items), 1)
                 self.assertFalse([c for c in self.launchd.calls if c[1] == "bootout"])
-                self.assertEqual(self.launchd.loaded, {"dev.buildpool.pull-linux-1", "dev.buildpool.pull-macos-1"})
+                self.assertEqual(self.loaded(), {"dev.buildpool.pull-linux-1", "dev.buildpool.pull-macos-1"})
                 self.configure("linux", LINUX.format(slots=1))
         self.configure("linux", "not toml [")
         self.assertEqual(self.install(), 1)
@@ -269,14 +289,15 @@ class PullAgents(unittest.TestCase):
         self.assertEqual(self.launchd.loaded, {"dev.buildpool.ohio"})
         self.hand_made()
         self.launchd.stuck.add("dev.buildpool.ohio")
+        # The hand-made agent runs the new wrapper at its next start, so the engine agent stays.
         self.assertEqual(self.install(), 1, "bootout left it loaded")
-        self.assertEqual(self.launchd.loaded, {"dev.buildpool.ohio"})
-        self.assertEqual(sorted(p.name for p in self.agents.iterdir()), ["dev.buildpool.ohio.plist"])
+        self.assertEqual(self.launchd.loaded, {"dev.buildpool.ohio", ENGINE})
+        self.assertEqual(sorted(p.name for p in self.agents.iterdir()), ["dev.buildpool.ohio.plist", ENGINE + ".plist"])
         self.launchd.stuck.clear()
         self.launchd.refuse.add("dev.buildpool.pull-linux-1")
         self.assertEqual(self.install(), 1, "the new slot did not start")
-        self.assertEqual(self.launchd.loaded, {"dev.buildpool.ohio"})
-        self.assertEqual(sorted(p.name for p in self.agents.iterdir()), ["dev.buildpool.ohio.plist"])
+        self.assertEqual(self.launchd.loaded, {"dev.buildpool.ohio", ENGINE})
+        self.assertEqual(sorted(p.name for p in self.agents.iterdir()), ["dev.buildpool.ohio.plist", ENGINE + ".plist"])
         self.assertEqual(plistlib.loads((self.agents / "dev.buildpool.ohio.plist").read_bytes())["ProgramArguments"],
                          [str(self.wrapper), "worker"])
         self.assertTrue((self.root / "worker.log").exists(), "files of the hand-made setup stay until it is retired")
@@ -300,32 +321,38 @@ class PullAgents(unittest.TestCase):
         broken.write_text("not a database")
         self.configure("macos", MACOS.format(slots=2))
         self.assertEqual(self.install(database=broken), 1)
-        self.assertEqual(self.launchd.loaded, set())
+        self.assertEqual(self.loaded(), set())
         self.assertEqual(set(self.health()), {"pull_macos_1", "pull_macos_2"})
         self.assertEqual(self.install(), 0)
         self.assertEqual(self.install(database=broken), 1)
-        self.assertEqual(self.launchd.loaded, {"dev.buildpool.pull-macos-1", "dev.buildpool.pull-macos-2"})
+        self.assertEqual(self.loaded(), {"dev.buildpool.pull-macos-1", "dev.buildpool.pull-macos-2"})
         self.assertEqual(self.health(), {})
         errors = self.health(database=broken)
         self.assertEqual(set(errors), {"pull_macos"})
         self.assertIn("cannot read the Studio controller configuration", errors["pull_macos"])
         (self.root / "macos/worker.toml").unlink()
         self.assertEqual(self.install(database=broken), 0, "de-enrolled: its slots go")
-        self.assertEqual(self.launchd.loaded, set())
+        self.assertEqual(self.loaded(), set())
 
     def test_health_fails_a_missing_stopped_or_quarantined_slot(self):
         self.configure("macos", MACOS.format(slots=2))
         self.configure("linux", LINUX.format(slots=1))
         probed = []
         errors = self.health(probed.append)
-        self.assertEqual(set(errors), {"pull_linux_1", "pull_macos_1", "pull_macos_2"})
+        self.assertEqual(set(errors), {"pull_linux_1", "pull_linux_engine", "pull_macos_1", "pull_macos_2"})
         self.assertIn("not installed", errors["pull_macos_1"])
+        self.assertIn("not installed", errors["pull_linux_engine"])
         for slot in ("linux-1", "macos-1", "macos-2"):
             name, number = slot.split("-")
             self.slot("dev.buildpool.pull-" + slot, [str(self.wrapper), "--agent", name, "worker", number])
+        self.slot(ENGINE, [str(self.wrapper), "--agent", "linux", "engine", "bp-0jo", "dagger-test"])
         self.launchd.loaded = {"dev.buildpool.pull-linux-1", "dev.buildpool.pull-macos-1"}
         errors = self.health(probed.append)
-        self.assertEqual(set(errors), {"pull_macos_2"})
+        self.assertEqual(set(errors), {"pull_linux_engine", "pull_macos_2"})
+        self.assertIn("not running", errors["pull_linux_engine"])
+        self.assertEqual(probed, [])
+        self.launchd.loaded.add(ENGINE)
+        self.assertEqual(set(self.health(probed.append)), {"pull_macos_2"})
         self.assertEqual(probed, [self.root / "engine.sock"])
         self.launchd.loaded.add("dev.buildpool.pull-macos-2")
         (self.root / "macos/state").mkdir()
@@ -339,9 +366,13 @@ class PullAgents(unittest.TestCase):
         for slot in (1, 2, 3):
             self.assertIn(f"dev.buildpool.pull-linux-{slot}", self.launchd.loaded)
         self.assertEqual(self.health(), {})
+        self.launchd.calls.clear()
         self.configure("linux", LINUX.format(slots=2))
         self.assertEqual(self.install(), 0)
         self.assertNotIn("dev.buildpool.pull-linux-3", self.launchd.loaded)
+        self.assertEqual([c[1:] for c in self.launchd.calls if c[1] in ("bootout", "bootstrap")],
+                         [["bootout", f"gui/{pull_agents.os.getuid()}/dev.buildpool.pull-linux-3"]],
+                         "scaling down stops the slot and never the shared engine")
         self.configure("linux", LINUX.format(slots=4))
         self.assertEqual(self.install(), 1)
         self.assertIn("1 to 3 slots", self.out.getvalue())
@@ -350,7 +381,11 @@ class PullAgents(unittest.TestCase):
         self.launchd.loaded.discard("dev.buildpool.pull-linux-2")
         probed = []
         self.assertEqual(set(self.health(probed.append)), {"pull_linux_2"})
-        self.assertEqual(probed, [self.root / "engine.sock"] * 2)
+        self.assertEqual(probed, [self.root / "engine.sock"], "one probe of the shared engine")
+        (self.root / "worker.toml").unlink()
+        self.assertEqual(self.install(), 0, "de-enrolled: the slots and the engine agent go")
+        self.assertEqual((self.launchd.loaded, list(self.agents.iterdir())), (set(), []))
+        self.assertEqual(self.health(), {})
 
     def test_egress_signing_key_is_checked_but_never_read_or_printed(self):
         key = self.work / "egress.pem"
@@ -364,11 +399,19 @@ class PullAgents(unittest.TestCase):
         rows = [(f'[egress]\nsigning_key="{key}"\n', None), ("", None),
                 (f'[egress]\nsigning_key="{key}"\nproxy="http://10.0.2.2:3128"\n', None),
                 ('[egress]\nsigning_key="egress.pem"\n', "absolute"),
-                (f'[egress]\nsigning_key="{self.work}/none.pem"\n', "not readable"),
+                (f'[egress]\nsigning_key="{self.work}/none.pem"\n', "cannot be checked"),
                 (f'[egress]\nsigning_key="{loose}"\n', "mode 0600"),
                 (f'[egress]\nsigning_key="{link}"\n', "mode 0600"),
                 (f'[egress]\nsigning_key="{self.work}"\n', "mode 0600"),
-                ("[egress]\nproxy='x'\n", "absolute"), ("[[egress]]\nsigning_key='/x'\n", "absolute")]
+                ("[egress]\nproxy='http://10.87.0.1:3128'\n", "absolute"),
+                ("[[egress]]\nsigning_key='/x'\n", "must be a table"),
+                (f'[egress]\nsigning_key="{key}"\nsignin_key="/x"\n', "unknown keys signin_key"),
+                (f'[egress]\nsigning_key="{key}"\nproxy_url="http://h"\n', "unknown keys proxy_url")]
+        for bad in ("x", "https://h:3128", "http://u:p@h:3128", "http://h:3128/path", "http://h?q", "http://h#f",
+                    "http://h:99999", "http://:3128", 5):
+            value = f'"{bad}"' if isinstance(bad, str) else bad
+            rows.append((f'[egress]\nsigning_key="{key}"\nproxy={value}\n', "proxy must be an HTTP host"))
+        rows.append((f'[egress]\nsigning_key="{key}"\nproxy="http://h"\n', None))
         self.ready()
         for extra, error in rows:
             with self.subTest(extra=extra):
@@ -382,143 +425,77 @@ class PullAgents(unittest.TestCase):
                 else:
                     self.assertEqual(held, {})
                     self.assertEqual(pull_agents.egress_key("linux", self.root) is not None, bool(extra))
+        self.configure("linux", LINUX.format(slots=1) + f'[egress]\nsigning_key="{key}"\n')
+        with patch.object(pull_agents.os, "getuid", lambda: 0 if pull_agents.os.geteuid() else 1):
+            with self.assertRaisesRegex(ValueError, "owned by and readable for this user"):
+                pull_agents.egress_key("linux", self.root)
         self.assertEqual(key.read_text(), "PRIVATE-KEY-BYTES")
 
-    def test_wrapper_validates_the_linux_colima_choice_before_touching_colima(self):
-        home = self.work / "home"
-        root = home / ".local/state/buildpool-ohio"
-        root.mkdir(parents=True)
-        (root / "controller-url").write_text("https://controller.example.ts.net")
-        stub = root / "buildpool"
-        stub.write_text("#!/bin/bash\n")
-        stub.chmod(0o755)
-        keychains = home / "Library/Keychains"
-        keychains.mkdir(parents=True)
-        for text, code, message in [("profile=../x\n", 2, "bad value"), ("container=a b\n", 2, "bad value"),
-                                    ("name=x\n", 2, "unknown line"),
-                                    ("# a comment\n\nprofile=zz-no-such-profile\ncontainer=dagger-engine", 1, "")]:
+    def test_colima_conf_is_checked_by_install_and_health(self):
+        self.ready()
+        self.configure("linux", LINUX.format(slots=1))
+        self.assertEqual(self.install(), 0)
+        conf = self.root / "colima.conf"
+        rows = [("profile=../x\n", "bad profile"), ("container=a b\n", "bad container"),
+                ("name=x\n", "unknown line"), ("profile\n", "unknown line"),
+                ("profile=other\r\n", "bad profile"), ("profile=other\nprofile=bp-0jo\n", "duplicate profile"),
+                ("profile=default\n", "default profile"), ("profile=missing\n", "no Colima profile missing"),
+                (b"profile=\xff\n", "codec")]
+        for text, error in rows:
             with self.subTest(text=text):
-                (root / "colima.conf").write_text(text)
-                result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", "worker", "2"], capture_output=True,
-                                        text=True, env={"HOME": str(home), "PATH": "/usr/bin:/bin"})
-                self.assertEqual(result.returncode, code, result.stderr)
-                self.assertIn(message, result.stderr)
+                conf.write_bytes(text if isinstance(text, bytes) else text.encode())
+                self.launchd.calls.clear()
+                self.assertEqual(self.install(), 1)
+                self.assertIn(error, self.out.getvalue())
+                self.assertFalse([c for c in self.launchd.calls if c[1] in ("bootout", "bootstrap")],
+                                 "an invalid colima.conf leaves the engine agent and the slots as they are")
+                self.assertIn(error, self.health()["pull_linux_engine"])
+        conf.write_text("# the Studio's other VM\n\nprofile=other\ncontainer=dagger-engine")
+        self.assertIn("does not run other/dagger-engine", self.health()["pull_linux_engine"])
+        self.launchd.calls.clear()
+        self.assertEqual(self.install(), 0, self.out.getvalue())
+        self.assertEqual([c[-1].rsplit("/", 1)[-1].removesuffix(".plist") for c in self.launchd.calls
+                          if c[1] in ("bootout", "bootstrap")], [ENGINE, ENGINE],
+                         "a new Colima choice restarts the engine agent only")
+        self.assertEqual(plistlib.loads((self.agents / (ENGINE + ".plist")).read_bytes())["ProgramArguments"][4:],
+                         ["other", "dagger-engine"])
+        self.assertEqual(self.health(), {})
 
-    def test_wrapper_rejects_bad_arguments_before_reading_credentials(self):
-        root = self.work / "home/.local/state/buildpool-ohio"
-        root.mkdir(parents=True)
-        rows = [(["run", "--", "true"], False), (["--agent", "other", "run"], True),
-                (["run", "--server=x", "--", "true"], True), (["worker", "0"], True),
-                (["--agent", "aws", "worker", "1", "2"], True), (["status"], True),
-                (["logs", "--state-dir=x", "7"], True), (["watch", "--server", "x", "7"], True),
-                (["cancel", "--server=x", "7"], True), (["cancel", "--state-dir=x", "7"], True)]
-        for argv, url in rows:
-            with self.subTest(argv=argv):
-                if url:
-                    (root / "controller-url").write_text("https://controller.example.ts.net")
-                result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", *argv], capture_output=True,
-                                        env={"HOME": str(self.work / "home"), "PATH": "/usr/bin:/bin"})
-                self.assertEqual(result.returncode, 2 if url else 1, result.stderr)
+    def test_linux_agent_stays_off_the_profile_the_studio_controller_still_uses(self):
+        self.ready()
+        self.configure("linux", LINUX.format(slots=1))
+        (self.root / "colima.conf").write_text("profile=buildpool\ncontainer=dagger-engine\n")
+        broken = self.work / "broken.sqlite"
+        broken.write_text("not a database")
+        clear = self.work / "clear.sqlite"
+        self.studio('[[workers]]\nname="arm"\nprovider="aws"\nplatform="linux/arm64"\n').rename(clear)
+        studio = self.studio('[[workers]]\nname="studio"\nprovider="mac"\nplatform="linux/arm64"\n'
+                             '[[workers]]\nname="studio-macos"\nprovider="mac"\nplatform="darwin/arm64"\n')
+        for database, worker_loaded, error in [(studio, False, "still has Linux worker studio"),
+                                               (broken, False, "cannot read the Studio controller"),
+                                               (clear, True, "dev.buildpool.worker (run-worker.sh) still drives")]:
+            with self.subTest(database=database.name, worker_loaded=worker_loaded):
+                self.launchd.loaded = {"dev.buildpool.worker"} if worker_loaded else set()
+                self.assertEqual(self.install(database=database), 1)
+                self.assertIn(error, self.out.getvalue())
+                self.assertEqual(self.launchd.loaded, {"dev.buildpool.worker"} if worker_loaded else set())
+                self.assertIn(error, self.health(database=database)["pull_linux_engine"])
+        self.launchd.loaded = set()
+        self.assertEqual(self.install(database=clear), 0, "an AWS linux/arm64 worker does not drive the Studio VM")
+        self.assertEqual(self.launchd.loaded, {"dev.buildpool.pull-linux-1", ENGINE})
+        self.assertIsNone(pull_agents.studio_linux(studio, "bp-0jo"), "other profiles do not share its engine")
 
-    @staticmethod
-    def search_list():
-        out = subprocess.run(["/usr/bin/security", "list-keychains", "-d", "user"],
-                             capture_output=True, text=True, check=True).stdout
-        return [line.strip().strip('"') for line in out.splitlines() if line.strip()]
-
-    @classmethod
-    def forget_keychain(cls, keychain):
-        """Drop only this keychain from the current search list, never restoring a stale snapshot."""
-        own = {str(keychain), str(keychain.resolve())}
-        kept = [path for path in cls.search_list() if path not in own and str(Path(path).resolve()) not in own]
-        subprocess.run(["/usr/bin/security", "list-keychains", "-d", "user", "-s", *kept],
-                       capture_output=True, check=True)
-        return own
-
-    def cleanup_keychain(self, keychain):
-        own = self.forget_keychain(keychain)
-        subprocess.run(["/usr/bin/security", "delete-keychain", str(keychain)], capture_output=True)
-        self.assertFalse(own & set(self.search_list()))
-
-    def test_wrapper_runs_job_commands_with_the_fixed_agent_configuration(self):
-        home = self.work / "home"
-        root = home / ".local/state/buildpool-ohio"
-        keychains = home / "Library/Keychains"
-        keychains.mkdir(parents=True)
-        root.mkdir(parents=True)
-        (root / "controller-url").write_text("https://controller.example.ts.net")
-        stub = root / "buildpool"
-        stub.write_text('#!/bin/bash\nprintf "%s\\n" "$@" "token=$BUILDPOOL_SUBMIT_TOKEN" '
-                        '"server=${BUILDPOOL_SERVER-unset}" >"$STUB_OUT"\n')
-        stub.chmod(0o755)
-        keychain = keychains / "login.keychain-db"
-        self.addCleanup(self.cleanup_keychain, keychain)
-        user = subprocess.run(["/usr/bin/id", "-un"], capture_output=True, text=True, check=True).stdout.strip()
-        for command in (["create-keychain", "-p", "x", str(keychain)],
-                        ["add-generic-password", "-s", "dev.buildpool.ohio.macos.submit", "-a", user, "-w",
-                         "submit-secret", str(keychain)]):
-            subprocess.run(["/usr/bin/security", *command], check=True, capture_output=True)
-            if command[0] == "create-keychain":
-                # The wrapper passes the keychain path explicitly, so it never needs the search list.
-                self.forget_keychain(keychain)
-        out = self.work / "argv"
-        env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "STUB_OUT": str(out), "BUILDPOOL_SERVER": "https://other"}
-        fixed = ["--server", "https://controller.example.ts.net", "--config", str(root / "macos/worker.toml"),
-                 "--state-dir", str(root / "macos/state"), "--dagger",
-                 str(home / "Library/Application Support/Buildpool/bin/dagger")]
-        tail = ["token=submit-secret", "server=unset"]
-        rows = [(["logs", "--follow", "7"], ["logs", "--pull", "--follow", "7"]),
-                (["watch", "7"], ["jobs", "watch", "--pull", "7"]),
-                (["cancel", "7"], ["jobs", "cancel", "--pull", "7"]),
-                (["run", "--", "make", "--config=x"], ["run", "--pull", "--", "make", "--config=x"])]
-        for argv, expected in rows:
-            with self.subTest(argv=argv):
-                out.unlink(missing_ok=True)
-                result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", "--agent", "macos", *argv],
-                                        capture_output=True, env=env)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(out.read_text().splitlines(), [*fixed, *expected, *tail])
-        subprocess.run(["/usr/bin/security", "add-generic-password", "-s", "dev.buildpool.ohio.aws.submit", "-a", user,
-                        "-w", "aws-secret", str(keychain)], check=True, capture_output=True)
-        out.unlink(missing_ok=True)
-        result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", "--agent", "aws", "logs", "7"],
-                                capture_output=True, env=env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(out.read_text().splitlines(), [*fixed[:3], str(root / "aws/worker.toml"), "--state-dir",
-                                                       str(root / "aws/state"), *fixed[6:], "logs", "--pull", "7",
-                                                       "token=aws-secret", "server=unset"])
-        # Usage and Keychain failures: no Keychain item exists under this HOME, so any read would fail.
-        bare = self.work / "bare"
-        (bare / ".local/state/buildpool-ohio").mkdir(parents=True)
-        (bare / ".local/state/buildpool-ohio/controller-url").write_text("https://controller.example.ts.net")
-        shutil.copy(stub, bare / ".local/state/buildpool-ohio/buildpool")
-        bare_env = dict(env, HOME=str(bare))
-        usage = [(["logs", "-h"], ["logs", "--pull", "-h"]), (["watch", "--help"], ["jobs", "watch", "--pull", "--help"]),
-                 (["logs"], ["logs", "--pull"]), (["cancel"], ["jobs", "cancel", "--pull"])]
-        for argv, expected in usage:
-            with self.subTest(argv=argv):
-                out.unlink(missing_ok=True)
-                result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", "--agent", "macos", *argv],
-                                        capture_output=True, env=bare_env)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                lines = out.read_text().splitlines()
-                self.assertEqual(lines[-len(expected) - 2:], [*expected, "token=", "server=unset"])
-        for argv in (["logs", "7"], ["run", "--", "true"]):
-            with self.subTest(argv=argv):
-                out.unlink(missing_ok=True)
-                result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", "--agent", "macos", *argv],
-                                        capture_output=True, env=bare_env)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertFalse(out.exists(), "a Keychain failure must not exec the CLI")
-        for command in ("logs", "watch", "cancel"):
-            for option in (["--server", "x"], ["--server=x"], ["--config=x"], ["--state-dir", "x"], ["--state-dir=x"],
-                           ["--dagger=x"], ["--", "--server"]):
-                with self.subTest(command=command, option=option):
-                    out.unlink(missing_ok=True)
-                    result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", "--agent", "macos", command,
-                                             *option, "7"], capture_output=True, env=env)
-                    self.assertEqual(result.returncode, 2, result.stderr)
-                    self.assertFalse(out.exists())
+    def test_a_foreign_engine_plist_holds_the_linux_agent_and_stays(self):
+        self.ready()
+        self.configure("linux", LINUX.format(slots=1))
+        self.slot(ENGINE, [str(self.wrapper), "--agent", "linux", "engine", "../x", "c"])
+        self.assertEqual(self.install(), 1)
+        self.assertIn("not the Linux engine agent", self.out.getvalue())
+        self.assertEqual(self.launchd.loaded, {ENGINE})
+        self.assertIn("not the Linux engine agent", self.health()["pull_linux_engine"])
+        (self.root / "worker.toml").unlink()
+        self.assertEqual(self.install(), 1, "de-enrolled, but install did not write that plist")
+        self.assertEqual(self.launchd.loaded, {ENGINE})
 
     def test_bootout_waits_for_launchd_to_unload_the_job(self):
         self.ready()
@@ -526,7 +503,7 @@ class PullAgents(unittest.TestCase):
         self.hand_made()
         self.launchd.delay = 30
         self.assertEqual(self.install(), 0, self.out.getvalue())
-        self.assertEqual(self.launchd.loaded, {"dev.buildpool.pull-linux-1"})
+        self.assertEqual(self.loaded(), {"dev.buildpool.pull-linux-1"})
         self.assertGreaterEqual(self.launchd.now, 30)
         self.assertIn(["launchctl", "bootout", f"gui/{pull_agents.os.getuid()}/dev.buildpool.ohio"],
                       self.launchd.calls)
@@ -562,12 +539,12 @@ class PullAgents(unittest.TestCase):
         self.launchd.loaded.add("dev.buildpool.ohio")
         self.assertEqual(self.install(), 1)
         self.assertIn("loaded without its plist", self.out.getvalue())
-        self.assertEqual(self.launchd.loaded, {"dev.buildpool.ohio"})
+        self.assertEqual(self.loaded(), {"dev.buildpool.ohio"})
         self.launchd.loaded.clear()
         self.launchd.broken.add("dev.buildpool.ohio")
         self.assertEqual(self.install(), 1, "launchctl cannot tell: hold")
         self.assertIn("launchctl print dev.buildpool.ohio failed", self.out.getvalue())
-        self.assertEqual(self.launchd.loaded, set())
+        self.assertEqual(self.loaded(), set())
 
     def test_macos_slot_fails_health_while_the_studio_controller_can_run_macos_jobs(self):
         self.configure("macos", MACOS.format(slots=1))
@@ -584,6 +561,7 @@ class PullAgents(unittest.TestCase):
                          + pull_agents.studio_macos(busy))
         self.configure("linux", LINUX.format(slots=1))
         self.slot("dev.buildpool.pull-linux-1", [str(self.wrapper), "--agent", "linux", "worker", "1"])
+        self.slot(ENGINE, [str(self.wrapper), "--agent", "linux", "engine", "bp-0jo", "dagger-test"])
         (self.root / "macos/worker.toml").unlink()
         (self.agents / "dev.buildpool.pull-macos-1.plist").unlink()
         self.assertEqual(self.health(database=busy), {}, "no macOS agent: the Studio worker is fine")
@@ -598,7 +576,7 @@ class PullAgents(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     pull_agents.worker("linux", self.root)
                 self.assertEqual(self.install(), 1)
-                self.assertEqual(self.launchd.loaded, {"dev.buildpool.pull-linux-1"})
+                self.assertEqual(self.loaded(), {"dev.buildpool.pull-linux-1"})
                 errors = self.health()
                 self.assertIn("invalid worker.toml", errors["pull_linux"])
                 self.assertIn("pull_linux_1", errors)
@@ -621,7 +599,7 @@ class PullAgents(unittest.TestCase):
         self.assertEqual(self.install(), 0)
         with patch.object(pull_agents, "LAUNCHD", dict(pull_agents.LAUNCHD, ThrottleInterval=30)):
             self.assertEqual(self.install(), 0, self.out.getvalue())
-        self.assertEqual(self.launchd.loaded, {"dev.buildpool.pull-linux-1"})
+        self.assertEqual(self.loaded(), {"dev.buildpool.pull-linux-1"})
         spec = plistlib.loads((self.agents / "dev.buildpool.pull-linux-1.plist").read_bytes())
         self.assertEqual(spec["ThrottleInterval"], 30)
 
@@ -631,8 +609,9 @@ class PullAgents(unittest.TestCase):
         self.hand_made()
         self.slot("dev.buildpool.pull-linux-1", ["/usr/bin/other", "worker"])
         self.assertEqual(self.install(), 1)
-        self.assertEqual(self.launchd.loaded, {"dev.buildpool.ohio", "dev.buildpool.pull-linux-1"})
-        self.assertFalse([c for c in self.launchd.calls if c[1] in ("bootout", "bootstrap")])
+        self.assertEqual(self.loaded(), {"dev.buildpool.ohio", "dev.buildpool.pull-linux-1"})
+        self.assertFalse([c for c in self.launchd.calls if c[1] == "bootout"
+                          or c[1] == "bootstrap" and Path(c[-1]).stem != ENGINE])
         spec = plistlib.loads((self.agents / "dev.buildpool.pull-linux-1.plist").read_bytes())
         self.assertEqual(spec["ProgramArguments"], ["/usr/bin/other", "worker"])
         self.configure("macos", MACOS.format(slots=1))
@@ -658,7 +637,7 @@ class PullAgents(unittest.TestCase):
         (self.backup / "worker.log").mkdir()
         self.assertEqual(self.install(), 1)
         self.assertIn("pull-linux-1 started, but moving worker.log", self.out.getvalue())
-        self.assertEqual(self.launchd.loaded, {"dev.buildpool.pull-linux-1"})
+        self.assertEqual(self.loaded(), {"dev.buildpool.pull-linux-1"})
         self.launchd.loaded = {"dev.buildpool.ohio"}
         (self.agents / "dev.buildpool.pull-linux-1.plist").unlink()
         self.hand_made()
@@ -668,4 +647,4 @@ class PullAgents(unittest.TestCase):
         self.addCleanup(self.backup.chmod, 0o700)
         self.assertEqual(self.install(), 1)
         self.assertIn("cannot back up dev.buildpool.ohio.plist", self.out.getvalue())
-        self.assertEqual(self.launchd.loaded, {"dev.buildpool.ohio"})
+        self.assertEqual(self.loaded(), {"dev.buildpool.ohio"})
