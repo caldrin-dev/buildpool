@@ -3,3 +3,4 @@
 /.buildpool-state/
 /.buildpool-out/
 /AGENTS.local.md
+__pycache__/
