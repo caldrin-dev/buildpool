@@ -17,7 +17,9 @@ const AWAY: &str = "http://127.0.0.1:9";
 fn scene(name: &str) -> PathBuf {
     let root =
         Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pull-{name}-{}", std::process::id()));
-    for name in ["state/local-jobs", "source"] {
+    // The source is a repository of its own: this directory can be inside a
+    // checkout, and a part of a repository cannot be submitted.
+    for name in ["state/local-jobs", "source/.git"] {
         fs::create_dir_all(root.join(name)).unwrap();
     }
     for private in ["state", "state/local-jobs"] {
