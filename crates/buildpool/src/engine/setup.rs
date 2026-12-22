@@ -35,6 +35,12 @@ impl Pool {
         self.start.dial = Some(address);
     }
 
+    /// Give up on a leased engine that does not answer one probe this long.
+    #[cfg(test)]
+    pub(crate) fn probe_leased_engines_once(&mut self, probe: std::time::Duration) {
+        self.start.probe_once(probe);
+    }
+
     /// Give the session of a stopped job `stop` to close, and that of a
     /// finished one `finished`.
     #[cfg(test)]

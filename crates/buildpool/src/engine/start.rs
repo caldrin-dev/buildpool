@@ -7,8 +7,13 @@
 //! therefore probes the engine before it opens a session. The wait runs inside
 //! the job's one attempt while the agent renews the lease, so a cancellation,
 //! an interruption notice or the agent stopping ends it early.
-use crate::{Worker, egress::LEASED_SETUP, engine_probe::probe};
-use anyhow::{Context, Result, bail};
+//!
+//! Only a wait that ran to its end calls an engine dead. A job that fails later
+//! says nothing about its engine: the next job's own wait finds out.
+use crate::{
+    Worker, controller::EngineFault, egress::LEASED_SETUP, ended::EngineSilent, engine_probe::probe,
+};
+use anyhow::{Context, Result};
 use std::time::Duration;
 use tokio::{
     net::TcpStream,
@@ -57,9 +62,18 @@ impl Start {
         }
     }
 
+    /// Gives a leased engine no time to start: one probe of this length decides.
+    #[cfg(test)]
+    pub(super) fn probe_once(&mut self, probe: Duration) {
+        self.limit = Duration::ZERO;
+        self.probe = probe;
+    }
+
     /// Returns once the engine answers: `None` if it did at once, otherwise
-    /// the end of the setup time that a cold start may still use. Fails when
-    /// the engine stays silent for the whole limit.
+    /// the end of the setup time that a cold start may still use. Fails with
+    /// [`EngineSilent`] when the engine stays silent for the whole limit. The
+    /// last probe starts within the limit or one pause later, and gets its full
+    /// time, because it decides what is said about the engine.
     pub(super) async fn answered(&self, worker: &Worker, job: &str) -> Result<Option<Instant>> {
         let address = worker
             .engine
@@ -73,8 +87,7 @@ impl Start {
         let deadline = started + self.limit;
         let mut cold = false;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let Err(error) = probe(TcpStream::connect(address), self.probe.min(left)).await else {
+            let Err(silence) = probe(TcpStream::connect(address), self.probe).await else {
                 if cold {
                     let waited = started.elapsed().as_secs();
                     crate::log_line!(
@@ -85,16 +98,22 @@ impl Start {
             };
             if !cold {
                 crate::log_line!(
-                    "buildpool: job {job}: waiting for the engine of {name} ({error})"
+                    "buildpool: job {job}: waiting for the engine of {name} ({silence})"
                 );
                 cold = true;
             }
-            if Instant::now() + self.pause >= deadline {
-                bail!(
-                    "the engine of leased worker {name} did not start within {:?} ({error}); \
+            if Instant::now() >= deadline {
+                let fault = if silence.refused {
+                    EngineFault::Refused
+                } else {
+                    EngineFault::Unanswered
+                };
+                let detail = format!(
+                    "the engine of leased worker {name} did not start within {:?} ({silence}); \
                      check that worker's bootstrap and Tailscale connection",
                     self.limit
                 );
+                return Err(EngineSilent { fault, detail }.into());
             }
             sleep(self.pause).await;
         }

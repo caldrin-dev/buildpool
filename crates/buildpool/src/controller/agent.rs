@@ -6,7 +6,7 @@ use super::{
 use crate::{
     ContainerSource, JobResult, Pool, Provider, Worker,
     egress::LEASED_SETUP,
-    ended::{Unclosed, timing_of},
+    ended::{Unclosed, engine_fault_of, timing_of},
     engine::Placement,
     log::Failures,
     queue::Ticket,
@@ -465,11 +465,16 @@ async fn assigned(
     // controller refuses it if the lease is gone.
     let result = ended.filter(|ended| ended.is_ok() || !cancellation.is_cancelled());
     let staged = result.is_some();
+    // A job that had to stop says nothing about its engine, and is gone here.
+    let engine = result
+        .as_ref()
+        .and_then(|result| engine_fault_of(result.as_ref().err()?));
     let result = result.and_then(Result::ok);
     let completion = Completion {
         lease: lease.clone(),
         exit_code: result.as_ref().map(|result| result.exit_code),
         timing,
+        engine,
     };
     if hold.complete(&completion, stopping).await? && staged {
         receipt(&dir, completion.exit_code)?;
