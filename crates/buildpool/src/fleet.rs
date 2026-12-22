@@ -77,6 +77,12 @@ pub(crate) struct Inventory {
 
 #[cfg(test)]
 impl Inventory {
+    /// A `refreshed_ms` no clock passes, so a slow machine cannot age the
+    /// fixture into a refresh from AWS.
+    pub(crate) const ALWAYS_CURRENT: u64 = u64::MAX;
+    /// A `refreshed_ms` in 1970, too old for every use of an inventory.
+    pub(crate) const ALWAYS_STALE: u64 = 1;
+
     /// An inventory of `config` that `cached` accepts.
     pub(crate) fn fixture(
         config: &AwsConfig,

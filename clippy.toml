@@ -1,0 +1,11 @@
+# Unit tests must not reach the AWS account of whoever runs them. The one
+# loader of AWS credentials, crates/buildpool/src/aws/sdk.rs, refuses to run in
+# them, so nothing else may load credentials.
+disallowed-methods = [
+    { path = "aws_config::defaults", reason = "use aws::sdk::load, which unit tests cannot pass" },
+    { path = "aws_config::from_env", reason = "use aws::sdk::load, which unit tests cannot pass" },
+    { path = "aws_config::load_defaults", reason = "use aws::sdk::load, which unit tests cannot pass" },
+    { path = "aws_config::load_from_env", reason = "use aws::sdk::load, which unit tests cannot pass" },
+    { path = "aws_config::ConfigLoader::load", reason = "use aws::sdk::load, which unit tests cannot pass" },
+    { path = "aws_config::default_provider::credentials::DefaultCredentialsChain::builder", reason = "use aws::sdk::load, which unit tests cannot pass" },
+]

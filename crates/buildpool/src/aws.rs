@@ -1,6 +1,6 @@
 use crate::config::{AwsConfig, instance_id};
 use anyhow::{Context, Result, bail, ensure};
-use aws_config::{BehaviorVersion, Region};
+use aws_config::timeout::TimeoutConfig;
 use aws_sdk_autoscaling::{
     config::{Builder as AutoScalingConfig, retry::RetryConfig},
     types::MixedInstancesPolicy,
@@ -18,6 +18,8 @@ use tokio::{
     process::{Child, Command},
     time::timeout,
 };
+
+pub(crate) mod sdk;
 
 pub(crate) struct Aws {
     ec2: aws_sdk_ec2::Client,
@@ -160,17 +162,10 @@ impl Aws {
     }
 
     pub(crate) async fn connect(config: &AwsConfig) -> Self {
-        let mut loader = aws_config::defaults(BehaviorVersion::latest())
-            .region(Region::new(config.region.clone()))
-            .timeout_config(
-                aws_config::timeout::TimeoutConfig::builder()
-                    .operation_timeout(Duration::from_secs(12))
-                    .build(),
-            );
-        if let Some(profile) = &config.profile {
-            loader = loader.profile_name(profile);
-        }
-        let sdk = loader.load().await;
+        let timeouts = TimeoutConfig::builder()
+            .operation_timeout(Duration::from_secs(12))
+            .build();
+        let sdk = sdk::load(&config.region, config.profile.as_deref(), Some(timeouts)).await;
         Self {
             ec2: aws_sdk_ec2::Client::new(&sdk),
             scaling: aws_sdk_autoscaling::Client::new(&sdk),
