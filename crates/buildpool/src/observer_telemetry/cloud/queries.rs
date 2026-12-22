@@ -9,7 +9,6 @@ use futures::{StreamExt, stream};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use tokio::process::Command;
 
 type Readings = BTreeMap<String, (Option<Series>, Option<Series>)>;
 
@@ -18,7 +17,7 @@ async fn query<T: DeserializeOwned>(
     region: &str,
     arguments: &[&str],
 ) -> Result<T> {
-    let mut command = Command::new(&config.command);
+    let mut command = crate::aws::cli(config);
     command.args([
         "--region",
         region,
@@ -305,6 +304,15 @@ impl MetricData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The path does not exist, so nothing runs even if the guard is lost.
+    #[tokio::test]
+    #[should_panic(expected = "would run the AWS CLI")]
+    async fn a_query_refuses_the_aws_cli_in_unit_tests() {
+        let config: AwsConfig =
+            toml::from_str("region = 'us-east-2'\ncommand = '/no-such-directory/aws'").unwrap();
+        let _ = query::<Value>(&config, "us-east-2", &[]).await;
+    }
 
     #[test]
     fn keeps_cloudwatch_samples_with_utc_offsets() {

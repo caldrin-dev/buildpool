@@ -16,9 +16,9 @@ use anyhow::Result;
 /// pull leases on workers no longer running.
 const MAX_INVENTORY_AGE_MS: u64 = 20_000;
 
-fn current(inventory: &Inventory) -> bool {
+fn current(inventory: &Inventory, now_ms: u64) -> bool {
     inventory.refreshed_ms > 0
-        && now_ms().saturating_sub(inventory.refreshed_ms) <= MAX_INVENTORY_AGE_MS
+        && now_ms.saturating_sub(inventory.refreshed_ms) <= MAX_INVENTORY_AGE_MS
 }
 
 impl Pool {
@@ -30,7 +30,7 @@ impl Pool {
             return Ok(Vec::new());
         };
         let inventory = fleet::cached(config, &self.slots)?;
-        if !current(&inventory) {
+        if !current(&inventory, now_ms()) {
             return Ok(Vec::new());
         }
         let spot_first = fleet::spot_first(config, request);
@@ -70,7 +70,7 @@ impl Pool {
             None => Vec::new(),
             Some(config) => {
                 let inventory = fleet::cached(config, &self.slots)?;
-                if !current(&inventory) {
+                if !current(&inventory, now_ms()) {
                     return Ok(());
                 }
                 inventory.present

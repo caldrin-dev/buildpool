@@ -104,7 +104,7 @@ fn hosts(offers: &[Offer]) -> Vec<&str> {
 #[test]
 fn a_fresh_spot_ticket_is_offered_only_spot_capacity_over_tailscale() {
     let dir = tempfile::tempdir().unwrap();
-    let offers = pool(dir.path(), now_ms())
+    let offers = pool(dir.path(), Inventory::ALWAYS_CURRENT)
         .pull_offers(&request("linux/amd64", 0))
         .unwrap();
     assert_eq!(
@@ -116,7 +116,7 @@ fn a_fresh_spot_ticket_is_offered_only_spot_capacity_over_tailscale() {
 #[test]
 fn an_aged_spot_ticket_falls_back_to_on_demand_after_spot() {
     let dir = tempfile::tempdir().unwrap();
-    let offers = pool(dir.path(), now_ms())
+    let offers = pool(dir.path(), Inventory::ALWAYS_CURRENT)
         .pull_offers(&request("linux/amd64", 600))
         .unwrap();
     // Spot first; SSM is never offered.
@@ -136,7 +136,7 @@ fn a_spot_ticket_is_not_spot_first_when_its_only_spot_fleet_is_behind_ssm() {
         "slots_per_instance = 2\nmax_instances = 2\ntransport = 'ssm'\n",
     );
     let dir = tempfile::tempdir().unwrap();
-    let pool = pool_with(&config, dir.path(), now_ms());
+    let pool = pool_with(&config, dir.path(), Inventory::ALWAYS_CURRENT);
     // The Spot fleet is unreachable for a pull lease, so the ticket is not
     // Spot-first: the Tailscale On-Demand member is offered at once.
     for age in [0, 600] {
@@ -163,7 +163,7 @@ fn a_controller_job_never_lands_on_a_pull_leases_only_entry() {
             "transport = 'tailscale'\npull_leases_only = true\n",
         );
     let dir = tempfile::tempdir().unwrap();
-    let pool = pool_with(&config, dir.path(), now_ms());
+    let pool = pool_with(&config, dir.path(), Inventory::ALWAYS_CURRENT);
     let aws = pool.config.aws.as_ref().unwrap();
     let candidates = || fleet::cached(aws, &pool.slots).unwrap().candidates;
     for (spot, age) in [(true, 0), (true, 600), (false, 0)] {
@@ -189,7 +189,7 @@ fn a_controller_job_never_lands_on_a_pull_leases_only_entry() {
     );
     // Without the flag the controller may use every entry.
     let dir = tempfile::tempdir().unwrap();
-    let unflagged = self::pool(dir.path(), now_ms());
+    let unflagged = self::pool(dir.path(), Inventory::ALWAYS_CURRENT);
     let push = Request {
         pull: false,
         ..request("linux/amd64", 600)
@@ -215,9 +215,7 @@ async fn acquire_never_connects_a_controller_job_to_a_pull_leases_only_entry() {
             "transport = 'tailscale'\npull_leases_only = true\n",
         );
     let dir = tempfile::tempdir().unwrap();
-    // Stamped ahead of the clock: an inventory 2 s old is refreshed from AWS,
-    // and a loaded machine can take that long to get here.
-    let pool = pool_with(&config, dir.path(), now_ms() + 600_000);
+    let pool = pool_with(&config, dir.path(), Inventory::ALWAYS_CURRENT);
     let job = crate::Job {
         source: dir.path().into(),
         container: crate::ContainerSource::Image("alpine".into()),
@@ -251,15 +249,48 @@ async fn acquire_never_connects_a_controller_job_to_a_pull_leases_only_entry() {
         .unwrap();
     let error = format!("{error:#}");
     assert!(error.contains("ec2-i-00000000000000001"), "{error}");
+    // It got as far as starting the AWS CLI, which unit tests do not have.
+    assert!(error.contains("starting AWS Session Manager"), "{error}");
     for flagged in ["ec2-i-0000000000000000s", "ec2-i-0000000000000000d"] {
         assert!(!error.contains(flagged), "{error}");
+    }
+}
+
+/// The mistake the guard exists for: a fixture inventory gone stale sends the
+/// scheduler to AWS, which must fail before any credentials are loaded.
+#[tokio::test]
+#[should_panic(expected = "this test reached AWS in us-east-2")]
+async fn a_stale_inventory_cannot_be_refreshed_from_real_aws() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(dir.path(), Inventory::ALWAYS_STALE);
+    let _ = pool.reconcile().await;
+}
+
+#[test]
+fn an_inventory_is_current_for_twenty_seconds() {
+    for (refreshed_ms, now_ms, expected) in [
+        (100_000, 100_000, true),
+        (100_000, 100_000 + MAX_INVENTORY_AGE_MS, true),
+        (100_000, 100_001 + MAX_INVENTORY_AGE_MS, false),
+        // Another process's clock may be slightly ahead.
+        (100_000, 99_000, true),
+        // Never refreshed.
+        (0, 1, false),
+    ] {
+        let mut inventory = Inventory::default();
+        inventory.refreshed_ms = refreshed_ms;
+        assert_eq!(
+            current(&inventory, now_ms),
+            expected,
+            "refreshed at {refreshed_ms}, read at {now_ms}"
+        );
     }
 }
 
 #[test]
 fn a_stale_inventory_or_another_platform_gets_no_offer() {
     let dir = tempfile::tempdir().unwrap();
-    let stale = pool(dir.path(), now_ms() - MAX_INVENTORY_AGE_MS - 1_000);
+    let stale = pool(dir.path(), Inventory::ALWAYS_STALE);
     assert!(
         stale
             .pull_offers(&request("linux/amd64", 600))
@@ -267,7 +298,7 @@ fn a_stale_inventory_or_another_platform_gets_no_offer() {
             .is_empty()
     );
     let dir = tempfile::tempdir().unwrap();
-    let current = pool(dir.path(), now_ms());
+    let current = pool(dir.path(), Inventory::ALWAYS_CURRENT);
     assert!(
         current
             .pull_offers(&request("linux/arm64", 600))
@@ -350,12 +381,9 @@ fn survives(config: &str, refreshed_ms: Option<u64>) -> bool {
 fn only_a_current_inventory_or_no_aws_configuration_fences_pull_leases() {
     // A missing or stale inventory proves nothing about the worker.
     assert!(survives(CONFIG, None));
-    assert!(survives(
-        CONFIG,
-        Some(now_ms() - MAX_INVENTORY_AGE_MS - 1_000)
-    ));
+    assert!(survives(CONFIG, Some(Inventory::ALWAYS_STALE)));
     // A current inventory without the worker fences its lease.
-    assert!(!survives(CONFIG, Some(now_ms())));
+    assert!(!survives(CONFIG, Some(Inventory::ALWAYS_CURRENT)));
     // Without [aws] no EC2 worker exists, so every pull lease is fenced.
     let local = "default_platform = 'linux/amd64'\n[[workers]]\nname = 'engine'\n\
                  provider = 'mac'\nplatform = 'linux/amd64'\nslots = 1\n";
