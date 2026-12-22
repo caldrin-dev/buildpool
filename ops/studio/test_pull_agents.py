@@ -1,5 +1,5 @@
 import fcntl
-from pathlib import Path
+import io
 import plistlib
 import sqlite3
 import subprocess
@@ -7,7 +7,7 @@ import tempfile
 import time
 import unittest
 from contextlib import ExitStack, closing, redirect_stdout
-import io
+from pathlib import Path
 from unittest.mock import patch
 
 import pull_agents
@@ -120,7 +120,7 @@ class PullCase(unittest.TestCase):
         self.wrapper.parent.mkdir(exist_ok=True)
 
     def slot(self, label, args):
-        (self.agents / (label + ".plist")).write_bytes(plistlib.dumps(dict(Label=label, ProgramArguments=args)))
+        (self.agents / (label + ".plist")).write_bytes(plistlib.dumps({"Label": label, "ProgramArguments": args}))
         self.launchd.loaded.add(label)
 
     def hand_made(self, args=None):
@@ -145,7 +145,7 @@ class PullCase(unittest.TestCase):
                                                   self.launchd.running).items():
                 try:
                     check()
-                except Exception as exc:
+                except pull_agents.ERRORS as exc:
                     errors[name] = str(exc)
         return errors
 
@@ -168,8 +168,7 @@ class PullCase(unittest.TestCase):
     def busy(self, state, name):
         """Hold a slot's lock as the worker of a running job does."""
         state.mkdir(exist_ok=True)
-        file = open(state / f"{name}.lock", "w")
-        self.addCleanup(file.close)
+        file = self.enterContext(open(state / f"{name}.lock", "w"))
         fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return file
 
@@ -275,7 +274,7 @@ class PullAgents(PullCase):
                          [str(self.wrapper), "--agent", "linux", "engine", "bp-0jo", "dagger-test"],
                          "without colima.conf: today's profile and container")
         self.assertEqual({key: engine["EnvironmentVariables"][key] for key in ("PATH", "COLIMA_HOME")},
-                         dict(PATH=pull_agents.ENGINE_PATH, COLIMA_HOME=str(self.colima_home)))
+                         {"PATH": pull_agents.ENGINE_PATH, "COLIMA_HOME": str(self.colima_home)})
         starts = [Path(c[-1]).stem for c in self.launchd.calls if c[1] == "bootstrap"]
         self.assertLess(starts.index(ENGINE), starts.index("dev.buildpool.pull-linux-1"))
         spec = plistlib.loads((self.agents / "dev.buildpool.pull-linux-1.plist").read_bytes())
@@ -468,9 +467,9 @@ class PullAgents(PullCase):
                     self.assertEqual(held, {})
                     self.assertEqual(pull_agents.egress_key("linux", self.root) is not None, bool(extra))
         self.configure("linux", LINUX.format(slots=1) + f'[egress]\nsigning_key="{key}"\n')
-        with patch.object(pull_agents.os, "getuid", lambda: 0 if pull_agents.os.geteuid() else 1):
-            with self.assertRaisesRegex(ValueError, "owned by and readable for this user"):
-                pull_agents.egress_key("linux", self.root)
+        with patch.object(pull_agents.os, "getuid", lambda: 0 if pull_agents.os.geteuid() else 1), \
+                self.assertRaisesRegex(ValueError, "owned by and readable for this user"):
+            pull_agents.egress_key("linux", self.root)
         self.assertEqual(key.read_text(), "PRIVATE-KEY-BYTES")
 
     def test_colima_conf_is_checked_by_install_and_health(self):
@@ -567,8 +566,8 @@ class PullAgents(PullCase):
 
     def test_bootout_gives_up_after_the_exit_timeout_and_keeps_the_plist(self):
         label = "dev.buildpool.pull-linux-1"
-        for spec, waited in [(dict(ExitTimeOut=90), 105), (dict(ExitTimeOut=60), 75), (dict(ExitTimeOut=5), 75), ({}, 75),
-                             (dict(ExitTimeOut="x"), 75)]:
+        for spec, waited in [({"ExitTimeOut": 90}, 105), ({"ExitTimeOut": 60}, 75), ({"ExitTimeOut": 5}, 75), ({}, 75),
+                             ({"ExitTimeOut": "x"}, 75)]:
             with self.subTest(spec=spec):
                 self.launchd.now = 0
                 (self.agents / (label + ".plist")).write_bytes(plistlib.dumps(dict(Label=label, **spec)))

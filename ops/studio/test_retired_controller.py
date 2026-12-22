@@ -1,16 +1,16 @@
 """Health, console and backup without a Studio controller, and the egress key check.
 
 Everything runs in a temporary directory with a fake launchctl, ssh and openssl."""
-from contextlib import closing, redirect_stdout
 import hashlib
 import io
 import json
-from pathlib import Path
 import plistlib
 import sqlite3
 import subprocess
 import tempfile
 import unittest
+from contextlib import closing, redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 import egress_trust
@@ -36,15 +36,15 @@ class Case(unittest.TestCase):
     def run_in(self, action):
         """action's result and output, with every path and launchctl replaced."""
         out = io.StringIO()
-        paths = dict(BASE=self.root, ROOT=self.root / "operations", AGENTS=self.agents, LOG=self.root / "logs",
-                     BACKUPS=self.backups, DB=self.root / "controller.sqlite")
+        paths = {"BASE": self.root, "ROOT": self.root / "operations", "AGENTS": self.agents, "LOG": self.root / "logs",
+                 "BACKUPS": self.backups, "DB": self.root / "controller.sqlite"}
         with patch.multiple(services, **paths), \
                 patch.multiple(pull_agents, ROOT=self.root / "ohio", WRAPPER=self.root / "bin/buildpool-ohio"), \
                 self.launchd.patched(), redirect_stdout(out):
             return action(), out.getvalue()
 
     def plist(self, label):
-        (self.agents / (label + ".plist")).write_bytes(plistlib.dumps(dict(Label=label, ProgramArguments=["x"])))
+        (self.agents / (label + ".plist")).write_bytes(plistlib.dumps({"Label": label, "ProgramArguments": ["x"]}))
 
 
 class Retired(Case):
@@ -53,7 +53,7 @@ class Retired(Case):
         def down(*_):
             raise RuntimeError("down")
         (self.root / "operations").mkdir(exist_ok=True)
-        probes = {**dict(live=down, engine=down, recent=down), **probes}
+        probes = {"live": down, "engine": down, "recent": down, **probes}
         with patch.multiple(services, **probes), patch.object(pull_agents, "checks", lambda *_: {}):
             code, _ = self.run_in(services.health)
         return code, json.loads((self.root / "operations/health.json").read_text())

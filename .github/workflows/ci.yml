@@ -107,7 +107,7 @@ jobs:
             -r .github/requirements-lint.txt
       - name: Lint the Python
         run: |
-          "$RUNNER_TEMP/lint/bin/ruff" check . --exclude ops/studio
+          "$RUNNER_TEMP/lint/bin/ruff" check .
           "$RUNNER_TEMP/lint/bin/ruff" format --check .github/scripts
       - name: Lint the shell scripts
         run: |

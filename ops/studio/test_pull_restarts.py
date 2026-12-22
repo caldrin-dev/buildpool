@@ -1,11 +1,11 @@
 """Restarts of the pull slots and their engine, which must never cut or lose a job."""
-from pathlib import Path
 import plistlib
 import socket
 import subprocess
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import pull_agents
@@ -90,7 +90,7 @@ class Restarts(PullCase):
         self.assertEqual(self.install(), 0)
         job = self.busy(self.root / "state", "studio-2")
         self.launchd.calls.clear()
-        with self.scripts(**{"guest": "# new"}):
+        with self.scripts(guest="# new"):
             self.assertEqual(self.install(), 1)
             self.assertEqual(self.restarted(), [], "the engine serves a running job; the slots read no guest script")
             self.assertIn("pull-linux-engine: error, left as it is: not restarted: slot 2 is busy", self.out.getvalue())

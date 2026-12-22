@@ -2,7 +2,8 @@
 import shlex
 import sys
 
-if sys.version_info < (3, 11):
+# An older interpreter must reach this message, so the check stays below the linter's minimum version.
+if sys.version_info < (3, 11):  # noqa: UP036
     sys.exit("services.py needs Python 3.11 or later, and this is " + sys.version.split()[0]
              + ". Run it with: uv run --no-project --python 3.13 python "
              + shlex.join(["ops/studio/services.py", *sys.argv[1:]]))
@@ -10,7 +11,6 @@ if sys.version_info < (3, 11):
 import getpass
 import json
 import os
-from pathlib import Path
 import plistlib
 import re
 import shutil
@@ -21,6 +21,7 @@ import time
 import tomllib
 import urllib.request
 from contextlib import closing, nullcontext
+from pathlib import Path
 
 import egress_trust
 import pull_agents
@@ -171,7 +172,7 @@ def add_worker_checks(snapshot):
                 if profile:
                     worker["slot_profile"] = profile
         if key and worker.get("state") == "unknown" and type(checks.get(key)) is bool:
-            worker["local_check"] = dict(kind=key, passed=checks[key], observed_ms=report["observed_at"] * 1000)
+            worker["local_check"] = {"kind": key, "passed": checks[key], "observed_ms": report["observed_at"] * 1000}
 
 
 def console():
@@ -209,10 +210,10 @@ def engine():
     # Jobs and the controller's readiness probe pull images by name, so a
     # guest that cannot resolve a registry is not a working engine (bp-bdv).
     subprocess.run(["/usr/bin/ssh", "-o", "BatchMode=yes", "-F", ssh, "lima-colima-buildpool",
-                    "systemctl is-active --quiet buildpool-firewall && "
-                    "systemctl is-active --quiet buildpool-egress && "
-                    "ss -lnt | grep -q '10.87.0.1:3128' && "
-                    "timeout 5 getent ahostsv4 registry-1.docker.io >/dev/null"], check=True, timeout=15)
+                    ("systemctl is-active --quiet buildpool-firewall && "
+                     "systemctl is-active --quiet buildpool-egress && "
+                     "ss -lnt | grep -q '10.87.0.1:3128' && "
+                     "timeout 5 getent ahostsv4 registry-1.docker.io >/dev/null")], check=True, timeout=15)
     dagger_query(HOME / ".local/state/buildpool/engine.sock")
 
 
@@ -242,14 +243,14 @@ def health():
     # Pull-agent state fails a check, never the health run.
     try:
         checks.update(pull_agents.checks(AGENTS, dagger_query, controller_database(gone)))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - any failure here must still leave a health report
         def pull_agents_failed(reason=f"cannot list the pull agents: {exc}"):
             raise RuntimeError(reason)
         checks["pull_agents"] = pull_agents_failed
     for name, check in checks.items():
         try:
             check()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - a probe that fails in any way is a failed check
             errors[name] = str(exc)
     status = ROOT / "health.json"
     previous = json.loads(status.read_text())["errors"] if status.exists() else {}
@@ -267,15 +268,16 @@ def health():
                 resources[kind] = vm_resources(kind)
             except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError):
                 pass
-    report = json.dumps(dict(observed_at=int(time.time()), checks=results, errors=errors,
-                             resources=resources, controller_id=identity,
-                             controller="retired" if gone else "installed"))
+    report = json.dumps({"observed_at": int(time.time()), "checks": results, "errors": errors,
+                         "resources": resources, "controller_id": identity,
+                         "controller": "retired" if gone else "installed"})
     tmp = status.with_suffix(".tmp")
     tmp.write_text(report)
     tmp.replace(status)
     if set(previous) != set(errors):
         message = "Check " + ", ".join(errors) if errors else "All checks recovered"
-        subprocess.run(["/usr/bin/osascript", "-e", f'display notification "{message}" with title "Buildpool"'])
+        subprocess.run(["/usr/bin/osascript", "-e", f'display notification "{message}" with title "Buildpool"'],
+                       check=False)
     if errors or previous:
         print(report)
     return int(bool(errors))
@@ -295,9 +297,9 @@ def agent(task, arguments, interval=None, extra=None, restart=True, hold=nullcon
     """Write and load dev.buildpool.<task>, stopping a loaded one inside the context hold() returns."""
     label = "dev.buildpool." + task
     plist = AGENTS / (label + ".plist")
-    spec = dict(Label=label, ProgramArguments=arguments, RunAtLoad=True,
-                StandardErrorPath=str(LOG / (task + ".err.log")),
-                StandardOutPath=str(LOG / (task + ".out.log")))
+    spec = {"Label": label, "ProgramArguments": arguments, "RunAtLoad": True,
+            "StandardErrorPath": str(LOG / (task + ".err.log")),
+            "StandardOutPath": str(LOG / (task + ".out.log"))}
     if interval:
         spec["StartInterval"] = interval
     else:
@@ -312,7 +314,7 @@ def agent(task, arguments, interval=None, extra=None, restart=True, hold=nullcon
             raise RuntimeError(f"another installation owns {label}")
         # An unchanged job keeps running when asked to, rather than cancel its work.
         if not restart and old == spec and subprocess.run(
-                ["launchctl", "print", domain + "/" + label], capture_output=True).returncode == 0:
+                ["launchctl", "print", domain + "/" + label], capture_output=True, check=False).returncode == 0:
             return
     else:
         hold = nullcontext
