@@ -410,7 +410,9 @@ mod tests {
             command: vec!["/usr/bin/false".into()],
         };
         let ready = Readiness::enroll(&config, root.path(), enrollment).unwrap();
-        direct.pause(0).unwrap();
+        direct
+            .change_maintenance(std::num::NonZeroU32::MIN, true, 0)
+            .unwrap();
         let database = controller::AsyncDatabase::new(direct);
         let checked = ready
             .monitor

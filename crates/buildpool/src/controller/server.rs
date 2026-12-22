@@ -226,7 +226,7 @@ async fn run(
         let stop = state.shutdown.clone();
         async move {
             if let Err(error) = wait_signal().await {
-                eprintln!("buildpool: controller signal error: {error:#}");
+                crate::log_line!("buildpool: controller signal error: {error:#}");
             }
             stop.cancel();
         }
@@ -240,7 +240,7 @@ async fn run(
         state.shutdown.cancel();
         result
     };
-    eprintln!("buildpool: controller listening on {address}");
+    crate::log_line!("buildpool: controller listening on {address}");
     let (http, background, worker_http) = tokio::join!(
         http,
         background(state.clone()),
@@ -339,7 +339,7 @@ impl IntoResponse for ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
-        eprintln!("buildpool: controller error: {error:#}");
+        crate::log_line!("buildpool: controller error: {error:#}");
         Self(
             StatusCode::INTERNAL_SERVER_ERROR,
             "controller operation failed".into(),

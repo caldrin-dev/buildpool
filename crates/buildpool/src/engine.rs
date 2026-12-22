@@ -375,7 +375,7 @@ impl Pool {
                 Ok(tart::Hold::Free) => {}
                 Ok(tart::Hold::Held { .. }) => return Ok(None),
                 Err(error) => {
-                    eprintln!("buildpool: treating Tart slot {number} as held: {error:#}");
+                    crate::log_line!("buildpool: treating Tart slot {number} as held: {error:#}");
                     return Ok(None);
                 }
             }
@@ -715,7 +715,7 @@ impl Pool {
         attempt.finished_ms = now_ms();
         attempt.timing.total_ms = queued_ms.saturating_add(milliseconds(start.elapsed()));
         if let Err(error) = ticket.record(&attempt) {
-            eprintln!("buildpool: could not record job timing: {error:#}");
+            crate::log_line!("buildpool: could not record job timing: {error:#}");
         }
         attempt.timing
     }

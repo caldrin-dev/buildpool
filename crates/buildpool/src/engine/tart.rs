@@ -225,7 +225,7 @@ pub(super) async fn execute(
         if let Some(logs) = settings.logs
             && logs.record_finished(&reply.stdout, &reply.stderr).is_err()
         {
-            eprintln!("buildpool: could not persist macOS job logs");
+            crate::log_line!("buildpool: could not persist macOS job logs");
         }
         Ok(JobResult {
             worker: slot.worker.name.clone(),

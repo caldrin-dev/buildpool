@@ -37,7 +37,7 @@ impl SpoolLock {
 impl Drop for SpoolLock {
     fn drop(&mut self) {
         if let Err(error) = self.0.unlock() {
-            eprintln!("buildpool: releasing spool lock failed: {error}");
+            crate::log_line!("buildpool: releasing spool lock failed: {error}");
         }
     }
 }

@@ -28,7 +28,7 @@ impl Drop for LocalLocks {
     fn drop(&mut self) {
         for file in [&self.0, &self.1] {
             if let Err(error) = file.unlock() {
-                eprintln!("buildpool: releasing local worker lock failed: {error}");
+                crate::log_line!("buildpool: releasing local worker lock failed: {error}");
             }
         }
     }
@@ -77,7 +77,7 @@ impl Drop for Lease {
             } => database.release_slot(worker, *number),
         };
         if let Err(error) = result {
-            eprintln!("buildpool: could not release worker slot state: {error:#}");
+            crate::log_line!("buildpool: could not release worker slot state: {error:#}");
         }
     }
 }
@@ -92,7 +92,7 @@ impl Drop for Exclusive {
         if let Self::Sqlite { database, name } = self
             && let Err(error) = database.release_gate(name)
         {
-            eprintln!("buildpool: could not release controller gate: {error:#}");
+            crate::log_line!("buildpool: could not release controller gate: {error:#}");
         }
     }
 }
