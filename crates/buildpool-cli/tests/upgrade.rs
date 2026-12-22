@@ -1,3 +1,5 @@
+mod common;
+
 use serde_json::{Value, json};
 use std::{process::Stdio, time::Duration};
 use tokio::{
@@ -50,7 +52,7 @@ async fn bare_upgrade_displays_an_eligible_candidate_without_mutating_noninterac
             .unwrap();
         drop(listener);
     };
-    let mut command = Command::new(env!("CARGO_BIN_EXE_buildpool"));
+    let mut command = Command::from(common::buildpool());
     command
         .args(["upgrade", "--url", &origin, "--environment", "test"])
         .env("BUILDPOOL_UPGRADE_TOKEN", "test-upgrade-bearer")
