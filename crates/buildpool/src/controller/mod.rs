@@ -6,6 +6,10 @@ mod client;
 mod logs;
 pub use logs::{LogEntry, LogPage};
 #[cfg(feature = "engine")]
+mod async_database;
+#[cfg(feature = "engine")]
+pub(crate) use async_database::AsyncDatabase;
+#[cfg(feature = "engine")]
 mod database;
 #[cfg(feature = "engine")]
 mod fleet_replacement;

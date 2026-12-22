@@ -82,6 +82,7 @@ async fn a_leased_aws_slot_carries_egress_signed_for_its_job() {
     // Claim the EC2 slot as capacity would, then let the agent's poll
     // collect the lease through the listener.
     app.database
+        .direct()
         .claim_remote_pull(
             "pull:studio",
             1,
@@ -119,14 +120,19 @@ async fn a_claim_without_a_signer_fails_its_job_instead_of_every_poll() {
     // Queued before the signer was removed, so the listener's 422 never ran.
     let job = app
         .database
+        .direct()
         .submit_local("pull:studio", &ticket(), Some(crate::Market::OnDemand))
         .unwrap();
     // Declined before claiming: the ticket stays queued.
     assert!(worker.poll(&poll()).await.unwrap().is_none());
-    assert_eq!(app.database.job(job).unwrap().unwrap().status, "queued");
+    assert_eq!(
+        app.database.direct().job(job).unwrap().unwrap().status,
+        "queued"
+    );
     // A claim made anyway, as by a replay after a config replace, fails the
     // job and frees its slots; later polls answer normally.
     app.database
+        .direct()
         .claim_remote_pull(
             "pull:studio",
             1,
@@ -139,7 +145,7 @@ async fn a_claim_without_a_signer_fails_its_job_instead_of_every_poll() {
         .unwrap();
     assert!(worker.poll(&poll()).await.unwrap().is_none());
     assert!(worker.poll(&poll()).await.unwrap().is_none());
-    let view = app.database.job(job).unwrap().unwrap();
+    let view = app.database.direct().job(job).unwrap().unwrap();
     assert_eq!(view.status, "failed");
     assert!(view.error.unwrap().contains("egress"));
     app.shutdown.cancel();
@@ -161,6 +167,7 @@ async fn the_largest_two_phase_allowlist_fits_every_pull_body() {
     };
     let job = submitter.submit(&ticket).await.unwrap();
     app.database
+        .direct()
         .claim_remote_pull(
             "pull:studio",
             1,
@@ -194,7 +201,7 @@ async fn a_local_identity_cannot_ask_for_egress() {
     let (_, submitter) = serve_identity(&app, Placement::Local).await;
     let error = submitter.submit(&ticket()).await.unwrap_err();
     assert!(format!("{error:#}").contains("400"), "{error:#}");
-    assert!(app.database.pending().unwrap().is_empty());
+    assert!(app.database.direct().pending().unwrap().is_empty());
     app.shutdown.cancel();
 }
 

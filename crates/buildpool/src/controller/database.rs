@@ -33,8 +33,7 @@ mod timings_tests;
 
 /// How long a statement waits for another connection's lock. A backup replicator such as
 /// Litestream briefly takes the write lock to checkpoint the WAL; that must not fail admission.
-/// Handlers hold the database mutex on a runtime thread while they wait, and a pull worker
-/// gives up on a renewal after its 5-second request timeout, so stay below that.
+/// Other database work queues behind the mutex while a statement waits, and a pull worker gives up on a renewal after its 5-second request timeout, so stay below that.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub(crate) struct Claimed {

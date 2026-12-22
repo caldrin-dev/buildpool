@@ -282,7 +282,11 @@ async fn submit(
             "this controller has no egress signing key for jobs that allow hosts".into(),
         ));
     }
-    match app.database.submit_local(&id.name, &ticket, id.market()) {
+    let submitted = app
+        .database
+        .run(move |db| db.submit_local(&id.name, &ticket, id.market()))
+        .await;
+    match submitted {
         Ok(job) => Ok(Json(job)),
         Err(error) if error.is::<crate::controller::database::LocalConflict>() => Err(ApiError(
             StatusCode::CONFLICT,
@@ -311,7 +315,8 @@ async fn status(
     id.ticket(&ticket)?;
     let status = app
         .database
-        .local_status(&id.name, &ticket)?
+        .run(move |db| db.local_status(&id.name, &ticket))
+        .await?
         .ok_or_else(not_found)?;
     Ok(if query.detail {
         Json(status).into_response()
@@ -328,7 +333,8 @@ async fn cancel(
     id.ticket(&ticket)?;
     let job = app
         .database
-        .local_job(&id.name, &ticket, true)?
+        .run(move |db| db.local_job(&id.name, &ticket, true))
+        .await?
         .ok_or_else(not_found)?;
     Ok(Json(matches!(
         job.status.as_str(),
@@ -348,20 +354,24 @@ async fn poll(
             && poll.remote == (id.placement == Placement::Aws),
     )?;
     if id.placement == Placement::Aws {
-        return remote::claim(&app, &id.name, id.slots.get(), &poll)
+        let pool = app.current_pool().await.clone();
+        let state = app.clone();
+        return app
+            .database
+            .run(move |db| remote::claim(&state, db, &pool, &id.name, id.slots.get(), &poll))
             .await
             .map(Json);
     }
-    let limit = app.max_in_flight.lock().map_err(|_| unavailable())?;
-    if app.shutdown.is_cancelled() {
-        return Ok(Json(None));
-    }
-    Ok(Json(app.database.claim_pull(
-        &id.name,
-        &poll,
-        limit.get(),
-        now_ms,
-    )?))
+    let state = app.clone();
+    app.database
+        .run(move |db| {
+            let limit = state.max_in_flight.lock().map_err(|_| unavailable())?;
+            if state.shutdown.is_cancelled() {
+                return Ok(Json(None));
+            }
+            Ok(Json(db.claim_pull(&id.name, &poll, limit.get(), now_ms)?))
+        })
+        .await
 }
 
 async fn renew(
@@ -371,7 +381,11 @@ async fn renew(
 ) -> ApiResult<Json<bool>> {
     id.lease(&lease)?;
     Ok(Json(
-        !app.shutdown.is_cancelled() && app.database.renew_pull(&id.name, &lease, now_ms)?,
+        !app.shutdown.is_cancelled()
+            && app
+                .database
+                .run(move |db| db.renew_pull(&id.name, &lease, now_ms))
+                .await?,
     ))
 }
 
@@ -381,11 +395,11 @@ async fn complete(
     Json(completion): Json<Completion>,
 ) -> ApiResult<Json<bool>> {
     id.lease(&completion.lease)?;
-    Ok(Json(app.database.complete_pull(
-        &id.name,
-        &completion,
-        now_ms,
-    )?))
+    Ok(Json(
+        app.database
+            .run(move |db| db.complete_pull(&id.name, &completion, now_ms))
+            .await?,
+    ))
 }
 
 mod remote;

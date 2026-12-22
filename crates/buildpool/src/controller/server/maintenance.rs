@@ -59,29 +59,28 @@ async fn authorize(State(state): State<App>, request: Request, next: Next) -> Re
 }
 
 async fn status(State(state): State<App>) -> ApiResult<Json<ControllerMaintenance>> {
-    Ok(Json(state.database.maintenance()?))
+    Ok(Json(state.database.run(move |db| db.maintenance()).await?))
 }
 
 async fn pause(
     State(state): State<App>,
     Path(generation): Path<NonZeroU32>,
 ) -> ApiResult<Json<ControllerMaintenance>> {
-    change(&state, generation, true)
+    change(&state, generation, true).await
 }
 
 async fn resume(
     State(state): State<App>,
     Path(generation): Path<NonZeroU32>,
 ) -> ApiResult<Json<ControllerMaintenance>> {
-    change(&state, generation, false)
+    change(&state, generation, false).await
 }
 
 async fn worker_status(
     State(state): State<App>,
     Path(worker): Path<String>,
 ) -> ApiResult<Json<WorkerMaintenance>> {
-    validate_worker(&worker)?;
-    let current = state.database.worker_maintenance(&worker)?;
+    let current = recorded_worker(&state, &worker).await?;
     require_known_worker(&state, &worker, current.generation.is_some()).await?;
     Ok(Json(current))
 }
@@ -90,18 +89,26 @@ async fn pause_worker(
     State(state): State<App>,
     Path((worker, generation)): Path<(String, NonZeroU32)>,
 ) -> ApiResult<Json<WorkerMaintenance>> {
-    validate_worker(&worker)?;
-    let current = state.database.worker_maintenance(&worker)?;
+    let current = recorded_worker(&state, &worker).await?;
     let same_pause = current.generation == Some(generation) && current.paused_since_ms.is_some();
     require_known_worker(&state, &worker, same_pause).await?;
-    change_worker(&state, &worker, generation, true)
+    change_worker(&state, worker, generation, true).await
 }
 
 async fn resume_worker(
     State(state): State<App>,
     Path((worker, generation)): Path<(String, NonZeroU32)>,
 ) -> ApiResult<Json<WorkerMaintenance>> {
-    change_worker(&state, &worker, generation, false)
+    change_worker(&state, worker, generation, false).await
+}
+
+async fn recorded_worker(state: &App, worker: &str) -> ApiResult<WorkerMaintenance> {
+    validate_worker(worker)?;
+    let worker = worker.to_owned();
+    Ok(state
+        .database
+        .run(move |db| db.worker_maintenance(&worker))
+        .await?)
 }
 
 fn validate_worker(worker: &str) -> ApiResult<()> {
@@ -124,28 +131,30 @@ async fn require_known_worker(state: &App, worker: &str, recorded: bool) -> ApiR
     Err(ApiError(StatusCode::NOT_FOUND, "unknown worker".into()))
 }
 
-fn change_worker(
+async fn change_worker(
     state: &App,
-    worker: &str,
+    worker: String,
     generation: NonZeroU32,
     pause: bool,
 ) -> ApiResult<Json<WorkerMaintenance>> {
-    validate_worker(worker)?;
+    validate_worker(&worker)?;
     state
         .database
-        .change_worker_maintenance(worker, generation, pause, now_ms())?
+        .run(move |db| db.change_worker_maintenance(&worker, generation, pause, now_ms()))
+        .await?
         .map(Json)
         .ok_or_else(|| ApiError(StatusCode::CONFLICT, "worker maintenance conflict".into()))
 }
 
-fn change(
+async fn change(
     state: &App,
     generation: NonZeroU32,
     pause: bool,
 ) -> ApiResult<Json<ControllerMaintenance>> {
     state
         .database
-        .change_maintenance(generation, pause, now_ms())?
+        .run(move |db| db.change_maintenance(generation, pause, now_ms()))
+        .await?
         .map(Json)
         .ok_or_else(|| {
             ApiError(

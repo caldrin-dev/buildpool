@@ -168,7 +168,7 @@ impl Pool {
         ready.task.get_or_init(|| {
             let monitor = ready.monitor.clone();
             let dagger = self.dagger.clone();
-            let db = db.clone();
+            let db = controller::AsyncDatabase::new(db.clone());
             tokio::spawn(async move {
                 loop {
                     let result = monitor.refresh(&dagger, &db).await;
@@ -242,10 +242,17 @@ impl Monitor {
         Ok(status)
     }
 
-    async fn refresh(&self, dagger: &Path, db: &controller::Database) -> Result<()> {
-        if db.maintenance()?.paused_since_ms.is_some()
-            || db.worker_maintenance_paused(&self.worker.name)?
-        {
+    async fn paused(&self, db: &controller::AsyncDatabase) -> Result<bool> {
+        let worker = self.worker.name.clone();
+        db.run(move |db| {
+            Ok(db.maintenance()?.paused_since_ms.is_some()
+                || db.worker_maintenance_paused(&worker)?)
+        })
+        .await
+    }
+
+    async fn refresh(&self, dagger: &Path, db: &controller::AsyncDatabase) -> Result<()> {
+        if self.paused(db).await? {
             self.status.lock().await.observe(None);
             return Ok(());
         }
@@ -275,9 +282,7 @@ impl Monitor {
         .await
         .context("background isolation probe timed out")??;
         let mut status = self.inspect().await?;
-        if db.maintenance()?.paused_since_ms.is_some()
-            || db.worker_maintenance_paused(&self.worker.name)?
-        {
+        if self.paused(db).await? {
             status.observe(None);
             return Ok(());
         }

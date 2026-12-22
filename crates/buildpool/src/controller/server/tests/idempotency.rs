@@ -76,7 +76,14 @@ async fn cancelling_an_unseen_key_fences_a_post_waiting_for_the_pool_bp_dwb_4_1(
         .await;
         assert_eq!(status, StatusCode::GONE, "{body}");
     }
-    assert!(restarted.database.list(None, 10).unwrap().is_empty());
+    assert!(
+        restarted
+            .database
+            .direct()
+            .list(None, 10)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -219,5 +226,5 @@ async fn a_submission_key_recovers_the_same_job_after_concurrency_and_restart() 
             expected
         );
     }
-    assert_eq!(restarted.database.list(None, 10).unwrap().len(), 1);
+    assert_eq!(restarted.database.direct().list(None, 10).unwrap().len(), 1);
 }
