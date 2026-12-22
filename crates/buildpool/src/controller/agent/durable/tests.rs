@@ -1,5 +1,6 @@
 use super::*;
 use crate::controller::agent::{append_log, tests::controller};
+use crate::slots::FileLock;
 use std::sync::atomic::Ordering;
 
 const KEY: Option<&str> = Some("damwick:check-1");
@@ -222,10 +223,7 @@ fn reap_as_v0_11_0(root: &Path) -> Result<()> {
         ) else {
             continue;
         };
-        if let (Ok(_owner), Ok(_active)) = (
-            spool::SpoolLock::acquire(owner),
-            spool::SpoolLock::acquire(active),
-        ) {
+        if let (Ok(_owner), Ok(_active)) = (FileLock::acquire(owner), FileLock::acquire(active)) {
             fs::remove_dir_all(dir)?;
         }
     }
@@ -299,7 +297,7 @@ async fn logs_complete_only_after_the_executor_releases_the_entry() -> Result<()
     let job = submit_durable(&client, &c.pool, &c.root, c.submission(), None, true).await?;
     let logs = job.dir.join("logs");
     append_log(&logs, 1, &[("stdout", "start\n".into())])?;
-    let executor = spool::SpoolLock::acquire(File::open(job.dir.join("executing"))?)?;
+    let executor = FileLock::acquire(File::open(job.dir.join("executing"))?)?;
     assert!(!job.logs(&client, 0).await?.complete);
     // A torn write is repaired by the next append and never shown.
     fs::OpenOptions::new()

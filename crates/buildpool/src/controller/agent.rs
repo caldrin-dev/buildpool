@@ -9,7 +9,7 @@ use crate::{
     ended::{Unclosed, timing_of},
     engine::Placement,
     queue::Ticket,
-    slots::Slot,
+    slots::{FileLock, Slot},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -328,7 +328,7 @@ async fn assigned(
     };
     let run = async {
         let active = File::open(dir.join("executing"))?;
-        let _active = spool::SpoolLock::acquire(active)?;
+        let _active = FileLock::acquire(active)?;
         ensure!(confirmed().await, "lease withdrawn");
         // Submission and poll may race. Never trust a controller-supplied job
         // number until the originating process has bound its local ticket.

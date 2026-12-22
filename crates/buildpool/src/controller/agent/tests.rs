@@ -461,10 +461,10 @@ fn only_abandoned_spools_are_reclaimed() -> Result<()> {
     // bp-7xe: a concurrent fork can retain both descriptors until exec.
     let _inherited_owner = owner.try_clone()?;
     let _inherited_executor = executing.try_clone()?;
-    let owner = spool::SpoolLock::acquire(owner)?;
+    let owner = FileLock::acquire(owner)?;
     spool::reap(&root)?;
     assert!(dir.exists());
-    let executing = spool::SpoolLock::acquire(executing)?;
+    let executing = FileLock::acquire(executing)?;
     drop(owner);
     assert!(!spool::alive(&dir));
     spool::reap(&root)?;
