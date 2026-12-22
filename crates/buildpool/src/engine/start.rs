@@ -1,0 +1,98 @@
+//! Waits for the engine of a leased AWS slot to start.
+//!
+//! The controller may lease a slot as soon as AWS runs its instance. It has no
+//! route to the engine, so it cannot tell whether the engine serves yet. Only
+//! the agent can, and until then the instance's name may not resolve, or its
+//! Tailscale forward may accept connections that nothing answers. The agent
+//! therefore probes the engine before it opens a session. The wait runs inside
+//! the job's one attempt while the agent renews the lease, so a cancellation,
+//! an interruption notice or the agent stopping ends it early.
+use crate::{Worker, egress::LEASED_SETUP, engine_probe::probe};
+use anyhow::{Context, Result, bail};
+use std::time::Duration;
+use tokio::{
+    net::TcpStream,
+    time::{Instant, sleep},
+};
+
+/// Covers the first boot of a fleet member, whose bootstrap installs and pulls
+/// the engine. An engine silent for longer is taken for dead.
+const LIMIT: Duration = Duration::from_secs(10 * 60);
+// The lease's egress credentials outlast the job's timeout by the setup
+// budget. Leave part of it for the session and network checks after the wait.
+const _: () = assert!(LIMIT.as_secs() + 2 * 60 <= LEASED_SETUP.as_secs());
+
+#[cfg(test)]
+mod tests;
+
+pub(super) struct Start {
+    limit: Duration,
+    probe: Duration,
+    pause: Duration,
+    /// Where tests dial instead of the leased name, so they need no network.
+    #[cfg(test)]
+    pub(super) dial: Option<String>,
+}
+
+impl Default for Start {
+    fn default() -> Self {
+        Self {
+            limit: LIMIT,
+            probe: Duration::from_secs(5),
+            pause: Duration::from_secs(1),
+            #[cfg(test)]
+            dial: None,
+        }
+    }
+}
+
+impl Start {
+    #[cfg(test)]
+    pub(super) fn quick(limit: Duration) -> Self {
+        Self {
+            limit,
+            probe: Duration::from_millis(100),
+            pause: Duration::from_millis(10),
+            dial: None,
+        }
+    }
+
+    /// Returns once the engine answers: `None` if it did at once, otherwise
+    /// the end of the setup time that a cold start may still use. Fails when
+    /// the engine stays silent for the whole limit.
+    pub(super) async fn answered(&self, worker: &Worker, job: &str) -> Result<Option<Instant>> {
+        let address = worker
+            .engine
+            .as_deref()
+            .and_then(|engine| engine.strip_prefix("tcp://"))
+            .context("a leased engine must use TCP")?;
+        #[cfg(test)]
+        let address = self.dial.as_deref().unwrap_or(address);
+        let name = &worker.name;
+        let started = Instant::now();
+        let deadline = started + self.limit;
+        let mut cold = false;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Err(error) = probe(TcpStream::connect(address), self.probe.min(left)).await else {
+                if cold {
+                    let waited = started.elapsed().as_secs();
+                    eprintln!("buildpool: job {job}: the engine of {name} answers after {waited}s");
+                }
+                return Ok(cold.then_some(deadline));
+            };
+            if !cold {
+                eprintln!("buildpool: job {job}: waiting for the engine of {name} ({error})");
+                cold = true;
+            }
+            if Instant::now() + self.pause >= deadline {
+                bail!(
+                    "the engine of leased worker {name} did not start within {:?} ({error}); \
+                     check that worker's bootstrap and Tailscale connection",
+                    self.limit
+                );
+            }
+            sleep(self.pause).await;
+        }
+    }
+}
