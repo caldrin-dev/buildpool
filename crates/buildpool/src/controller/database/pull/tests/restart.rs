@@ -3,6 +3,7 @@ use super::*;
 use crate::controller::StartupPause;
 use std::{os::unix::fs::MetadataExt, path::Path};
 
+mod clock;
 mod repeated;
 
 const EC2: &str = "ec2-i-0123456789abcdef0";
@@ -38,11 +39,15 @@ fn submit(db: &Database, place: Place, handle: &str) -> i64 {
 /// A poll for the one slot of `place`. AWS polls come from different agent
 /// slots, so only the EC2 slot can turn one down.
 fn claim(db: &Database, place: Place, agent: u16, now: u64) -> Option<Lease> {
+    claim_at(db, place, agent, || now)
+}
+
+fn claim_at(db: &Database, place: Place, agent: u16, clock: impl Clock) -> Option<Lease> {
     let session = format!("session-{agent}");
     let admission = Admission::open(8);
     match place {
         Local => db
-            .claim_pull(WORKER, &poll(&session), admission, || now)
+            .claim_pull(WORKER, &poll(&session), admission, clock)
             .unwrap(),
         Aws => {
             let offers = [Offer {
@@ -61,7 +66,7 @@ fn claim(db: &Database, place: Place, agent: u16, now: u64) -> Option<Lease> {
                 remote: true,
                 ..poll(&session)
             };
-            db.claim_remote_pull(WORKER, 8, &request, admission, waiting, || now)
+            db.claim_remote_pull(WORKER, 8, &request, admission, waiting, clock)
                 .unwrap()
         }
     }

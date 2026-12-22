@@ -2,10 +2,9 @@ use super::{ApiError, ApiResult, App, authentication_required, not_found, unavai
 use crate::{
     config::valid_name,
     controller::{
-        Admission, EngineFault,
+        Admission, EngineFault, SystemClock,
         pull::{Completion, Lease, LocalTicket, Poll, identifier},
     },
-    queue::now_ms,
 };
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
@@ -398,7 +397,12 @@ async fn poll(
                 limit: limit.get(),
                 caller_gone,
             };
-            Ok(Json(db.claim_pull(&id.name, &poll, admission, now_ms)?))
+            Ok(Json(db.claim_pull(
+                &id.name,
+                &poll,
+                admission,
+                SystemClock,
+            )?))
         })
         .await
 }
@@ -412,7 +416,7 @@ async fn renew(
     id.lease(&lease)?;
     Ok(Json(
         app.database
-            .run(move |db| db.renew_pull(&id.name, &lease, now_ms))
+            .run(move |db| db.renew_pull(&id.name, &lease, SystemClock))
             .await?,
     ))
 }
@@ -434,7 +438,7 @@ async fn complete(
     completion.engine = query.engine.as_deref().and_then(EngineFault::parse);
     Ok(Json(
         app.database
-            .run(move |db| db.complete_pull(&id.name, &completion, now_ms))
+            .run(move |db| db.complete_pull(&id.name, &completion, SystemClock))
             .await?,
     ))
 }

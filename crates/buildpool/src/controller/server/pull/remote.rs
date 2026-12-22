@@ -4,10 +4,9 @@ use super::super::{ApiResult, StateData, unavailable};
 use crate::{
     Pool,
     controller::{
-        Admission, Database,
+        Admission, Database, SystemClock,
         pull::{Lease, Poll},
     },
-    queue::now_ms,
 };
 use anyhow::Context;
 use tokio_util::sync::CancellationToken;
@@ -48,7 +47,7 @@ pub(super) fn claim(
             limit: limit.get(),
             caller_gone,
         };
-        database.claim_remote_pull(worker, slots, poll, admission, waiting, now_ms)?
+        database.claim_remote_pull(worker, slots, poll, admission, waiting, SystemClock)?
     };
     // Sign exactly what the ticket asked for, for this job only. A replayed
     // poll gets fresh credentials for the same job and hosts. A claim that
@@ -66,7 +65,7 @@ pub(super) fn claim(
             Err(error) => {
                 let reason = format!("signing the leased job's egress failed: {error:#}");
                 crate::log_line!("buildpool: job {}: {reason}", claimed.job_id);
-                database.fail_pull(worker, claimed, &reason, now_ms)?;
+                database.fail_pull(worker, claimed, &reason, SystemClock)?;
                 return Ok(None);
             }
         }

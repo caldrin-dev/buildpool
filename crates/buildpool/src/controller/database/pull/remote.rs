@@ -1,8 +1,8 @@
 //! Pull claims that lease an AWS slot. The EC2 lease row carries the job, so
 //! scaling, idle-stop and fleet replacement see it as a controller-run job.
 use super::{
-    Admission, Database, LocalTicket, Market, Poll, Remote, admission_available, blocked, event,
-    expiry, now_ms, oldest, replay, timestamp_ms,
+    Admission, Clock, Database, LocalTicket, Market, Poll, Remote, admission_available, blocked,
+    event, expiry, now_ms, oldest, replay, timestamp_ms,
 };
 use crate::{
     Provider,
@@ -240,9 +240,9 @@ impl Database {
         poll: &Poll,
         admission: Admission,
         waiting: Option<(i64, &[Offer])>,
-        clock: impl FnOnce() -> u64,
+        clock: impl Clock,
     ) -> Result<Option<Lease>> {
-        let (lease, changed) = self.timed_transaction(clock, |tx, now| {
+        let (lease, changed) = self.timed_transaction(clock, |tx, now, lease_now| {
             if admission.caller_gone.is_cancelled() {
                 return Ok((None, false));
             }
@@ -260,7 +260,7 @@ impl Database {
                 // A lost reply. Replay requires the agent-slot lease, and
                 // renewal and completion require the EC2 lease too, so a
                 // replay after the EC2 slot was lost fails its first renewal.
-                return Ok((replay(tx, worker, poll, now)?, false));
+                return Ok((replay(tx, worker, poll, lease_now)?, false));
             }
             if !admission_available(tx, admission.limit)? || blocked(tx, worker, poll.slot)? {
                 return Ok((None, false));
@@ -304,7 +304,7 @@ impl Database {
                 params![
                     poll.session,
                     poll.nonce,
-                    expiry(now),
+                    expiry(lease_now),
                     serde_json::to_string(&remote)?,
                     id
                 ],
