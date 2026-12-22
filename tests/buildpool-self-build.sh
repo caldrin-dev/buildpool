@@ -10,8 +10,8 @@ candidate=$(realpath -- "$1")
 repository=$(git rev-parse --show-toplevel)
 engine_image=$(awk -F"'" '/^ENGINE_IMAGE=/ {print $2}' "$repository/ops/worker/bootstrap.sh")
 [[ "$engine_image" =~ ^registry\.dagger\.io/engine:v[0-9.]+@sha256:[0-9a-f]{64}$ ]]
-rust_version=1.99.1
-rust_image="rust:$rust_version-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c"
+rust_version=1.100.1
+rust_image="rust:$rust_version-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d"
 toolchain=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["toolchain"]["channel"])' \
     "$repository/rust-toolchain.toml")
 if [[ "$rust_version" != "$toolchain" && "$rust_version" != "$toolchain".* ]]; then

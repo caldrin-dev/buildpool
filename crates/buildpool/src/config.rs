@@ -7,6 +7,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg_attr(
+    not(feature = "engine"),
+    expect(
+        dead_code,
+        reason = "these sections are parsed so that every build accepts and checks the same file, but only the engine reads their values"
+    )
+)]
+mod file;
+
+#[cfg(feature = "engine")]
+pub(crate) use file::{EgressSettings, StorageSettings};
+pub(crate) use file::{FileSettings, LeasedEgressSettings};
+
 #[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Provider {
@@ -72,70 +85,6 @@ pub struct Config {
     #[serde(default)]
     pub workers: Vec<Worker>,
     pub aws: Option<AwsConfig>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct EgressSettings {
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) signing_key: PathBuf,
-    #[serde(default = "egress_proxy")]
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) proxy: String,
-}
-
-/// A pull agent's trust for leased AWS slots: the controller's egress public
-/// key (standard base64 Ed25519) and the workers' proxy. Public values only.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct LeasedEgressSettings {
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) public_key: String,
-    #[serde(default = "egress_proxy")]
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) proxy: String,
-}
-
-pub(crate) struct FileSettings {
-    pub(crate) pool: Config,
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) egress: Option<EgressSettings>,
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) leased_egress: Option<LeasedEgressSettings>,
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) source_file_cache: bool,
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) storage: Option<StorageSettings>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct StorageSettings {
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) bucket: String,
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) region: String,
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) profile: Option<String>,
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) input_prefix: String,
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) output_prefix: String,
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) object_cache: Option<ObjectCacheSettings>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ObjectCacheSettings {
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) prefix: String,
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub(crate) read_role: String,
-}
-
-fn egress_proxy() -> String {
-    "http://10.87.0.1:3128".to_owned()
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, Eq, PartialEq)]
