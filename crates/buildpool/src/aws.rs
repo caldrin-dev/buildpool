@@ -21,6 +21,60 @@ use tokio::{
 
 pub(crate) mod sdk;
 
+/// A process of the AWS CLI that `config` names. The CLI finds the machine's
+/// credentials by itself, so every process of it is built here.
+///
+/// # Panics
+///
+/// In this crate's unit tests, when the command could be the real CLI: it is
+/// named `aws`, or it is looked up on the `PATH`. A test's stand-in is an
+/// absolute path with another name.
+pub(crate) fn cli(config: &AwsConfig) -> Command {
+    if cfg!(test) {
+        let path = &config.command;
+        assert!(
+            path.is_absolute() && path.file_stem().is_none_or(|name| name != "aws"),
+            "this test would run the AWS CLI ({}), which acts on the AWS account of whoever \
+             runs it: set `command` to the absolute path of a stand-in",
+            path.display()
+        );
+    }
+    Command::new(&config.command)
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::{AwsConfig, Tunnel, cli};
+    use std::num::NonZeroU16;
+
+    fn config(command: &str) -> AwsConfig {
+        toml::from_str(&format!("region = 'us-east-2'\ncommand = '{command}'")).unwrap()
+    }
+
+    #[test]
+    fn unit_tests_can_run_only_a_stand_in_for_the_aws_cli() {
+        for (command, allowed) in [
+            ("aws", false),
+            ("aws-vault", false),
+            ("./stand-in", false),
+            ("/opt/homebrew/bin/aws", false),
+            ("/no-such-directory/stand-in", true),
+        ] {
+            let config = config(command);
+            let built = std::panic::catch_unwind(|| cli(&config));
+            assert_eq!(built.is_ok(), allowed, "{command}");
+        }
+    }
+
+    // The path does not exist, so nothing runs even if the guard is lost.
+    #[tokio::test]
+    #[should_panic(expected = "would run the AWS CLI")]
+    async fn a_tunnel_refuses_the_aws_cli_in_unit_tests() {
+        let config = config("/no-such-directory/aws");
+        let _ = Tunnel::open(&config, "i-00000000000000001", NonZeroU16::MIN).await;
+    }
+}
+
 pub(crate) struct Aws {
     ec2: aws_sdk_ec2::Client,
     scaling: aws_sdk_autoscaling::Client,
@@ -388,7 +442,7 @@ impl Tunnel {
         // claimed in the short handoff, the session fails and placement retries.
         let port_claim = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let local = port_claim.local_addr()?.port();
-        let mut command = Command::new(&config.command);
+        let mut command = cli(config);
         command.args(["--region", &config.region, "--no-cli-pager"]);
         if let Some(profile) = &config.profile {
             command.args(["--profile", profile]);

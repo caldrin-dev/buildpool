@@ -8,4 +8,14 @@ disallowed-methods = [
     { path = "aws_config::load_from_env", reason = "use aws::sdk::load, which unit tests cannot pass" },
     { path = "aws_config::ConfigLoader::load", reason = "use aws::sdk::load, which unit tests cannot pass" },
     { path = "aws_config::default_provider::credentials::DefaultCredentialsChain::builder", reason = "use aws::sdk::load, which unit tests cannot pass" },
+    # The providers that read credentials without the loader.
+    { path = "aws_config::credential_process::CredentialProcessProvider::new", reason = "use aws::sdk::load, which unit tests cannot pass" },
+    { path = "aws_config::ecs::EcsCredentialsProvider::builder", reason = "use aws::sdk::load, which unit tests cannot pass" },
+    { path = "aws_config::environment::credentials::EnvironmentVariableCredentialsProvider::new", reason = "use aws::sdk::load, which unit tests cannot pass" },
+    { path = "aws_config::imds::credentials::ImdsCredentialsProvider::builder", reason = "use aws::sdk::load, which unit tests cannot pass" },
+    { path = "aws_config::login::LoginCredentialsProvider::builder", reason = "use aws::sdk::load, which unit tests cannot pass" },
+    { path = "aws_config::profile::ProfileFileCredentialsProvider::builder", reason = "use aws::sdk::load, which unit tests cannot pass" },
+    { path = "aws_config::sso::SsoCredentialsProvider::builder", reason = "use aws::sdk::load, which unit tests cannot pass" },
+    { path = "aws_config::sts::AssumeRoleProvider::builder", reason = "use aws::sdk::load, which unit tests cannot pass" },
+    { path = "aws_config::web_identity_token::WebIdentityTokenCredentialsProvider::builder", reason = "use aws::sdk::load, which unit tests cannot pass" },
 ]
