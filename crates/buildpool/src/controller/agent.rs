@@ -1,7 +1,7 @@
 //! Outbound Studio worker and paired foreground submitter.
 use super::{
     Submission,
-    pull::{Completion, LEASE_MS, Lease, LocalTicket, Poll, PullClient, REQUEST_LIMIT, unanswered},
+    pull::{Completion, Lease, LocalTicket, Poll, PullClient, REQUEST_LIMIT, unanswered},
 };
 use crate::{
     ContainerSource, JobResult, Pool, Provider, Worker,
@@ -38,6 +38,8 @@ mod spool;
 mod tests;
 
 pub use durable::{KeyConflict, PullJob, RETENTION, submit_durable, submit_keyed};
+#[cfg(test)]
+pub(super) use hold::Terms;
 use link::Link;
 pub(crate) use logs::append_log;
 pub use report::{PullOutcome, PullReport, PullStatus};
@@ -49,21 +51,11 @@ const TERMS: hold::Terms = if cfg!(test) {
         retry: Duration::from_millis(50),
         lease: Duration::from_secs(6),
         margin: Duration::from_secs(2),
+        binding: hold::TERMS.binding,
     }
 } else {
     hold::TERMS
 };
-
-/// How long a leased job may wait for its submitter to learn the job's number.
-/// The answer to the submission may be lost in an outage that this agent's
-/// lease survives, and the submitter then asks again.
-const BINDING_LIMIT: Duration = Duration::from_millis(LEASE_MS);
-const _: () = assert!(
-    BINDING_LIMIT.as_millis()
-        >= (hold::TERMS.lease.as_millis() - hold::TERMS.margin.as_millis())
-            + REQUEST_LIMIT.as_millis()
-            + link::LONGEST_PAUSE.as_millis()
-);
 
 fn random_id() -> Result<String> {
     let mut bytes = [0_u8; 32];
@@ -172,8 +164,11 @@ pub async fn submit(
     let (submission, platform, wait_ms, budget) = admit(pool, submission)?;
     let root = spool::root(state)?;
     let leased = local(pool)?.leases_aws();
-    let stage =
-        spawn_blocking(move || spool::Pending::stage(&root, submission, platform, wait_ms, leased));
+    let staging = CancellationToken::new();
+    let _abandoned = staging.clone().drop_guard();
+    let stage = spawn_blocking(move || {
+        spool::Pending::stage(&root, submission, platform, wait_ms, leased, &staging)
+    });
     tokio::pin!(shutdown);
     let pending = tokio::select! {
         biased;
@@ -204,7 +199,7 @@ pub async fn submit(
     let outcome = tokio::select! {
         biased;
         () = &mut shutdown => {
-            link.withdraw(ticket).await?;
+            link.withdraw(ticket, || Ok(None)).await?;
             return Ok(None);
         }
         outcome = timeout(budget, wait) => outcome.context("local controller deadline elapsed").and_then(|result| result),
@@ -247,7 +242,25 @@ pub async fn serve(
     number: u16,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
+    serve_on(client, pool, state, number, TERMS, shutdown).await
+}
+
+/// [`serve`] with leases on other terms.
+pub(super) async fn serve_on(
+    client: &PullClient,
+    pool: &Pool,
+    state: &Path,
+    number: u16,
+    terms: hold::Terms,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
     let worker = local(pool)?;
+    let agent = Agent {
+        client,
+        pool,
+        worker,
+        terms,
+    };
     let root = spool::root(state)?;
     let durable = spool::durable_root(state)?;
     spool::advertise_durable(&root)?;
@@ -305,7 +318,7 @@ pub async fn serve(
                 };
                 if let Some((lease, claimed)) = claimed {
                     let dir = spool::locate(&root, &durable, &lease.ticket.handle);
-                    assigned(client, pool, worker, dir, slot, (lease, claimed), &stopping).await?;
+                    assigned(&agent, dir, slot, (lease, claimed), &stopping).await?;
                     return Ok::<_, anyhow::Error>(());
                 }
             }
@@ -324,22 +337,33 @@ pub async fn serve(
     }
 }
 
+struct Agent<'a> {
+    client: &'a PullClient,
+    pool: &'a Pool,
+    worker: &'a Worker,
+    terms: hold::Terms,
+}
+
 async fn assigned(
-    client: &PullClient,
-    pool: &Pool,
-    worker: &Worker,
+    agent: &Agent<'_>,
     dir: PathBuf,
     slot: Slot,
     (lease, claimed): (Lease, hold::Moment),
     stopping: &CancellationToken,
 ) -> Result<()> {
+    let Agent {
+        client,
+        pool,
+        worker,
+        terms,
+    } = *agent;
     let _locks = slot.hold_until_receipt()?;
     let leased = hold::Leased {
         client,
         lease: &lease,
         dir: &dir,
     };
-    let hold = hold::Hold::new(leased, TERMS, claimed);
+    let hold = hold::Hold::new(leased, terms, claimed);
     let cancellation = stopping.child_token();
     // Set if the job's work may still run on a leased engine.
     let unclosed = AtomicBool::new(false);
@@ -354,7 +378,7 @@ async fn assigned(
         ensure!(confirmed().await, "lease withdrawn");
         // Submission and poll may race. Never trust a controller-supplied job
         // number until the originating process has bound its local ticket.
-        timeout(BINDING_LIMIT, async {
+        timeout(terms.binding, async {
             while !dir.join("job").is_file() && spool::alive(&dir) {
                 sleep(Duration::from_millis(25)).await;
             }

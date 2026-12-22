@@ -262,13 +262,20 @@ no job that ran when the controller went away can still end with a result.
   agent starts it, or keeps it running, once the submitter is gone.
 - A detached or keyed job stays as it is. `jobs watch --pull --json` reports
   `status` `unknown` and `outcome` `infrastructure`. Watch the job again, or
-  submit it again with the same key.
+  submit it again with the same key. If the job number never reached this Mac and
+  the job ended without being started, because no agent waits longer than 30
+  seconds for that number, the same key starts a new job. A job that was
+  cancelled keeps its key.
 
 Interrupting `run --pull` stops the wait for the job at once, also during an
 outage. The command then goes on trying to deliver the cancellation until the 60
-seconds are over. After 2 seconds it says so, and a further interruption ends it
-immediately with exit code 130. A keyed job whose cancellation was not delivered
-may still run: the command names it and exits with 125 if it gave up by itself.
+seconds are over. After 2 seconds it says that a further interruption ends it
+immediately, with exit code 130.
+
+- A foreground job without a key ends with its submitter, so the exit code is
+  130 even if the controller never got the cancellation.
+- A keyed job whose cancellation was not delivered may still run. The command
+  names it, and exits with 125 if it gave up by itself.
 
 ### Pull job outcome
 

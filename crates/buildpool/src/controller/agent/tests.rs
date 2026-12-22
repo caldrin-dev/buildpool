@@ -66,6 +66,7 @@ fn local_authorization_binds_snapshot_and_job_once() -> Result<()> {
         "linux/arm64".into(),
         60_000,
         false,
+        &CancellationToken::new(),
     )?;
     let dir = spool.join(&pending.ticket.handle);
     pending.bind(13)?;
@@ -101,9 +102,23 @@ fn a_leased_ticket_carries_the_largest_allowlist_through_the_spool() -> Result<(
         job.job.network = network.clone();
         job
     };
-    let local = spool::Pending::stage(&spool, job(), "linux/arm64".into(), 60_000, false)?;
+    let local = spool::Pending::stage(
+        &spool,
+        job(),
+        "linux/arm64".into(),
+        60_000,
+        false,
+        &CancellationToken::new(),
+    )?;
     assert!(local.ticket.egress.is_none());
-    let leased = spool::Pending::stage(&spool, job(), "linux/arm64".into(), 60_000, true)?;
+    let leased = spool::Pending::stage(
+        &spool,
+        job(),
+        "linux/arm64".into(),
+        60_000,
+        true,
+        &CancellationToken::new(),
+    )?;
     let timeout = RunOptions::default().timeout;
     assert_eq!(
         leased.ticket.egress,
@@ -128,6 +143,7 @@ fn changed_snapshot_or_manifest_cannot_be_consumed() -> Result<()> {
             "linux/arm64".into(),
             60_000,
             false,
+            &CancellationToken::new(),
         )?;
         let dir = spool.join(&pending.ticket.handle);
         pending.bind(13)?;
@@ -148,6 +164,7 @@ fn a_receipt_for_a_submitter_that_removed_its_spool_is_not_an_error() -> Result<
         "linux/arm64".into(),
         60_000,
         false,
+        &CancellationToken::new(),
     )?;
     let dir = spool.join(&pending.ticket.handle);
     super::receipt(&dir, Some(0))?;
@@ -177,6 +194,7 @@ fn publication_requires_matching_success_and_never_clobbers() -> Result<()> {
             "linux/arm64".into(),
             60_000,
             false,
+            &CancellationToken::new(),
         )?;
         let dir = spool.join(&pending.ticket.handle);
         let existing = output.exists();
@@ -317,8 +335,14 @@ async fn worker_releases_the_slot_but_withholds_unaccepted_results() -> Result<(
     let durable = spool::durable_root(&root)?;
     // The worker serves leases for foreground and durable entries alike.
     for (accepted, base) in [(false, &spool), (true, &spool), (true, &durable)] {
-        let pending =
-            spool::Pending::stage(base, submission(&root), "linux/arm64".into(), 60_000, false)?;
+        let pending = spool::Pending::stage(
+            base,
+            submission(&root),
+            "linux/arm64".into(),
+            60_000,
+            false,
+            &CancellationToken::new(),
+        )?;
         pending.bind(13)?;
         let ticket = pending.ticket.clone();
         let stop = CancellationToken::new();

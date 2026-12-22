@@ -317,19 +317,35 @@ impl PullClient {
             .map_err(|error| explain_refusal(ticket, error))
     }
 
+    /// Asks something about the job that `ticket` was submitted for.
+    async fn about<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        ticket: &LocalTicket,
+    ) -> Result<T> {
+        self.post(path, ticket)
+            .await
+            .map_err(|error| match error.downcast_ref() {
+                Some(Refused(reqwest::StatusCode::NOT_FOUND)) => {
+                    error.context("the controller does not know this job")
+                }
+                _ => error,
+            })
+    }
+
     pub async fn status(&self, ticket: &LocalTicket) -> Result<String> {
-        self.post("/v1/local/status", ticket).await
+        self.about("/v1/local/status", ticket).await
     }
 
     /// The job's state with the controller's outcome and error, which an
     /// older controller does not report.
     pub async fn local_status(&self, ticket: &LocalTicket) -> Result<LocalStatus> {
-        let reply: StatusReply = self.post("/v1/local/status?detail=true", ticket).await?;
+        let reply: StatusReply = self.about("/v1/local/status?detail=true", ticket).await?;
         Ok(reply.into())
     }
 
     pub async fn cancel(&self, ticket: &LocalTicket) -> Result<bool> {
-        self.post("/v1/local/cancel", ticket).await
+        self.about("/v1/local/cancel", ticket).await
     }
 
     pub async fn poll(&self, poll: &Poll) -> Result<Option<Lease>> {

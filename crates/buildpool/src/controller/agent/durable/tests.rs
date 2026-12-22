@@ -44,6 +44,41 @@ async fn a_key_replays_the_same_job_without_resubmitting() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_undelivered_cancellation_names_a_keyed_job_that_may_run() -> Result<()> {
+    let c = controller("running").await?;
+    let away = PullClient::new("http://127.0.0.1:9", &"f".repeat(64))?;
+    let root = spool::durable_root(&c.root)?;
+    let before = now_ms();
+    // Another submitter with the same key learns the number in the outage.
+    let interrupted = async {
+        let dir = loop {
+            let staged = spool::entries(&root).expect("the spool is readable").pop();
+            match staged.filter(|dir| dir.join("durable").is_file()) {
+                Some(dir) => break dir,
+                None => sleep(Duration::from_millis(1)).await,
+            }
+        };
+        sleep(Duration::from_secs(5)).await;
+        // One whole outage and the requests at both of its ends fit in.
+        let bytes = fs::read(dir.join("durable")).expect("a durable entry");
+        let record: serde_json::Value = serde_json::from_slice(&bytes).expect("a record");
+        let wait = spool::ticket(&dir).expect("a ticket").wait_ms;
+        assert!(record["bind_by_ms"].as_u64() >= Some(before + wait + 70_000));
+        spool::bind(&dir, wait, 7).expect("the entry had no number");
+    };
+    let key = "damwick:check-1";
+    let submitted = submit_keyed(&away, &c.pool, &c.root, c.submission(), key, interrupted);
+    let told = "job 7 was not cancelled and may still run: \
+                the controller did not answer for 60 seconds";
+    let error = submitted.await.err().context("cancelled")?;
+    assert!(format!("{error:#}").starts_with(told), "{error:#}");
+    let job = PullJob::open(&away, &c.root, 7)?;
+    let error = job.cancel(&away).await.err().context("cancelled")?;
+    assert!(format!("{error:#}").starts_with(told), "{error:#}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_key_conflict_is_a_typed_error() -> Result<()> {
     let c = controller("running").await?;
@@ -137,8 +172,14 @@ async fn open_explains_foreground_and_expired_entries() -> Result<()> {
     let c = controller("running").await?;
     let client = c.client('f')?;
     let root = spool::root(&c.root)?;
-    let foreground =
-        spool::Pending::stage(&root, c.submission(), "linux/arm64".into(), 60_000, false)?;
+    let foreground = spool::Pending::stage(
+        &root,
+        c.submission(),
+        "linux/arm64".into(),
+        60_000,
+        false,
+        &CancellationToken::new(),
+    )?;
     foreground.bind(5)?;
     let error = PullJob::open(&client, &c.root, 5).err().context("opened")?;
     assert!(format!("{error:#}").contains("foreground"));

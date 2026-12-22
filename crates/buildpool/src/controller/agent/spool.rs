@@ -1,5 +1,5 @@
 //! Private local authorization. The controller never supplies a path or command.
-use super::{LocalTicket, Submission, random_id};
+use super::{LocalTicket, REQUEST_LIMIT, Submission, link::OUTAGE_LIMIT, random_id};
 use crate::{
     ContainerSource, JobResult, Outcome, queue::now_ms, slots::FileLock, source_files::filters,
 };
@@ -12,11 +12,19 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     process::Command,
+    thread,
+    time::Duration,
 };
 use tempfile::{NamedTempFile, TempDir};
+use tokio_util::sync::CancellationToken;
 
 const MAX_RESULT: u64 = 16 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 1024 * 1024;
+
+/// How long an entry stays unbound at most, beyond its job's queue deadline.
+/// A submission may be repeated for a whole outage. That time counts from the
+/// end of its first request, and the last one may start just before it is over.
+const BINDING_GRACE: Duration = OUTAGE_LIMIT.saturating_add(REQUEST_LIMIT.saturating_mul(2));
 
 pub(super) struct Pending {
     pub ticket: LocalTicket,
@@ -155,7 +163,21 @@ pub(super) fn locate(root: &Path, durable: &Path, handle: &str) -> PathBuf {
     }
 }
 
-fn copy_tree(source: &Path, target: &Path, rules: &[String]) -> Result<()> {
+/// How often staging looks whether its copy has ended or is not wanted any more.
+const COPY_POLL: Duration = Duration::from_millis(10);
+
+/// Fails once the submitter no longer waits for its snapshot.
+fn wanted(stop: &CancellationToken) -> Result<()> {
+    ensure!(!stop.is_cancelled(), "the submission was interrupted");
+    Ok(())
+}
+
+fn copy_tree(
+    source: &Path,
+    target: &Path,
+    rules: &[String],
+    stop: &CancellationToken,
+) -> Result<()> {
     ensure!(
         !target.starts_with(source)
             && !source.starts_with(target.parent().context("missing spool")?),
@@ -164,19 +186,30 @@ fn copy_tree(source: &Path, target: &Path, rules: &[String]) -> Result<()> {
     let mut path = source.as_os_str().to_owned();
     path.push("/");
     fs::create_dir(target)?;
-    let status = Command::new("rsync")
+    let mut copy = Command::new("rsync")
         .env_clear()
         .args(["--recursive", "--links", "--perms", "--times"])
         .args(rules.iter().map(|r| format!("--exclude={r}")))
         .arg("--")
         .arg(path)
         .arg(target)
-        .status()?;
+        .spawn()?;
+    let status = loop {
+        if let Some(status) = copy.try_wait()? {
+            break status;
+        }
+        if let Err(error) = wanted(stop) {
+            copy.kill()?;
+            copy.wait()?;
+            return Err(error);
+        }
+        thread::sleep(COPY_POLL);
+    };
     ensure!(status.success(), "snapshot failed");
     Ok(())
 }
 
-fn digest(directory: &Path, manifest: &[u8]) -> Result<String> {
+fn digest(directory: &Path, manifest: &[u8], stop: &CancellationToken) -> Result<String> {
     let mut hash = Sha256::new();
     hash.update((manifest.len() as u64).to_le_bytes());
     hash.update(manifest);
@@ -186,6 +219,7 @@ fn digest(directory: &Path, manifest: &[u8]) -> Result<String> {
     }
     let mut count = 0;
     while let Some(path) = entries.pop() {
+        wanted(stop)?;
         count += 1;
         ensure!(count <= 65_536, "snapshot entry limit exceeded");
         let relative = path.strip_prefix(directory)?;
@@ -206,6 +240,7 @@ fn digest(directory: &Path, manifest: &[u8]) -> Result<String> {
             let mut buffer = [0; 16_384];
             let mut bytes = 0;
             loop {
+                wanted(stop)?;
                 let n = file.read(&mut buffer)?;
                 if n == 0 {
                     break;
@@ -248,12 +283,15 @@ fn save(directory: &Path, name: &str, bytes: &[u8]) -> Result<()> {
 }
 
 impl Pending {
+    /// Copies the job's source into a new entry. Once `stop` is cancelled this
+    /// ends the copy, removes the entry and fails.
     pub fn stage(
         root: &Path,
         mut submission: Submission,
         platform: String,
         wait_ms: u64,
         leased: bool,
+        stop: &CancellationToken,
     ) -> Result<Self> {
         // An agent leasing AWS slots asks its controller to sign the job's egress.
         let egress = if leased {
@@ -277,11 +315,11 @@ impl Pending {
         let rules = filters::rules(&worktree, &job.exclude)?
             .context("cannot safely snapshot these source filters or tree size")?;
         job.source = dir.join("source");
-        copy_tree(&worktree, &job.source, &rules)?;
+        copy_tree(&worktree, &job.source, &rules, stop)?;
         if let ContainerSource::DockerContext(path) = &mut job.container {
             ensure!(!path.starts_with(base), "cannot submit local job state");
             let context = dir.join("context");
-            copy_tree(path, &context, &filters::private_rules())?;
+            copy_tree(path, &context, &filters::private_rules(), stop)?;
             *path = context;
         }
         let destination = job
@@ -299,7 +337,7 @@ impl Pending {
         );
         let ticket = LocalTicket {
             handle,
-            digest: digest(dir, &bytes)?,
+            digest: digest(dir, &bytes, stop)?,
             platform,
             wait_ms,
             egress,
@@ -329,7 +367,7 @@ impl Pending {
             keep_until_ms,
             bind_by_ms: now_ms()
                 .saturating_add(self.ticket.wait_ms)
-                .saturating_add(60_000),
+                .saturating_add(u64::try_from(BINDING_GRACE.as_millis())?),
             scope,
             detached,
             destination: self.destination.clone(),
@@ -391,6 +429,11 @@ pub(super) fn ticket(dir: &Path) -> Result<LocalTicket> {
 
 pub(super) fn acknowledged(dir: &Path) -> bool {
     dir.join("accepted").is_file()
+}
+
+/// Whether an agent took the job to start it.
+pub(super) fn consumed(dir: &Path) -> bool {
+    dir.join("consumed").is_file()
 }
 
 /// Whether the executor recorded how the job ended, either a command result
@@ -549,7 +592,7 @@ pub(super) fn consume(dir: &Path, ticket: &LocalTicket, id: i64) -> Result<Manif
     let bytes = bounded(&dir.join("manifest"), MAX_MANIFEST)?;
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
     ensure!(
-        digest(dir, &bytes)? == expected.digest,
+        digest(dir, &bytes, &CancellationToken::new())? == expected.digest,
         "snapshot or command changed"
     );
     ensure!(

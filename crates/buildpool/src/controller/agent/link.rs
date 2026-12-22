@@ -30,9 +30,14 @@ pub(super) const OUTAGE_LIMIT: Duration = Duration::from_millis(2 * LEASE_MS);
 const FIRST_PAUSE: Duration = Duration::from_millis(250);
 pub(super) const LONGEST_PAUSE: Duration = Duration::from_secs(1);
 
+/// How long an interrupted submission may still take to reach the controller
+/// before it is cancelled a second time.
+const LATE_SUBMISSION: Duration = Duration::from_secs(1);
+
 struct Silence {
     /// When the first request of the current outage failed.
     since: Option<Instant>,
+    faltered: bool,
     log: Sink,
 }
 
@@ -47,7 +52,11 @@ impl<'a> Link<'a> {
     }
 
     fn with_sink(client: &'a PullClient, log: Sink) -> Self {
-        let silence = Mutex::new(Silence { since: None, log });
+        let silence = Mutex::new(Silence {
+            since: None,
+            faltered: false,
+            log,
+        });
         Self { client, silence }
     }
 
@@ -69,24 +78,47 @@ impl<'a> Link<'a> {
         self.ask(|| self.client.cancel(ticket)).await
     }
 
-    /// Cancels the job of an interrupted submitter that it cannot outlive: a
-    /// foreground job, or one that is not bound to its number yet. If the
-    /// controller stays away the job ends all the same, because no agent starts
-    /// such a job, or keeps it going, without the submitter.
-    pub(super) async fn withdraw(&self, ticket: &LocalTicket) -> Result<()> {
-        match self.cancel(ticket).await {
-            Ok(_) => Ok(()),
-            // The submission never reached the controller.
-            Err(error) if not_found(&error) => Ok(()),
-            Err(error) if unanswered(&error) => {
-                self.say(&format!(
-                    "buildpool: could not tell the controller to cancel the job, \
-                     which ends without its submitter: {error:#}"
-                ));
-                Ok(())
-            }
-            Err(error) => Err(error),
+    /// Whether any request so far got no answer at first.
+    pub(super) fn faltered(&self) -> bool {
+        let silence = self.silence.lock().unwrap_or_else(PoisonError::into_inner);
+        silence.faltered
+    }
+
+    /// Cancels the job of an interrupted submitter. If the controller stays
+    /// away, a foreground job and one that is not bound to its number end all
+    /// the same, because no agent starts such a job, or keeps it going, without
+    /// the submitter. `outlives` returns the number of a job that does not, and
+    /// it is then an error that the job was not cancelled.
+    pub(super) async fn withdraw(
+        &self,
+        ticket: &LocalTicket,
+        outlives: impl FnOnce() -> Result<Option<i64>>,
+    ) -> Result<()> {
+        let mut answer = self.cancel(ticket).await;
+        if answer.as_ref().is_err_and(not_found) {
+            // The submission that the interruption cut short may still be on
+            // its way, and the controller would then keep the job.
+            sleep(LATE_SUBMISSION).await;
+            answer = self.cancel(ticket).await;
         }
+        let error = match answer {
+            Ok(_) => return Ok(()),
+            // The submission never reached the controller.
+            Err(error) if not_found(&error) => return Ok(()),
+            Err(error) => error,
+        };
+        if let Some(id) = outlives()? {
+            return Err(error)
+                .with_context(|| format!("job {id} was not cancelled and may still run"));
+        }
+        if !unanswered(&error) {
+            return Err(error);
+        }
+        self.say(&format!(
+            "buildpool: could not tell the controller to cancel the job, \
+             which ends without its submitter: {error:#}"
+        ));
+        Ok(())
     }
 
     /// Repeats `request` until the controller answers it, if only to refuse
@@ -127,6 +159,7 @@ impl<'a> Link<'a> {
             return since.elapsed();
         }
         silence.since = Some(Instant::now());
+        silence.faltered = true;
         (silence.log)(&format!(
             "buildpool: the controller does not answer, retrying: {error:#}"
         ));

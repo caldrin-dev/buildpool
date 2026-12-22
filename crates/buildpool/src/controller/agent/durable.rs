@@ -1,7 +1,7 @@
 //! Detached and keyed pull submissions. A durable entry outlives its
 //! submitting process, so any local process of the same user can later watch,
 //! read logs from or cancel the job by number. Ohio still sees only the ticket.
-use super::{Link, LocalTicket, PullClient, Submission, logs, random_id, spool};
+use super::{Link, LocalTicket, PullClient, Submission, logs, spool};
 use crate::{
     JobResult, Outcome, Pool,
     controller::{
@@ -10,6 +10,7 @@ use crate::{
         pull::{LocalStatus, PullTiming},
     },
     queue::now_ms,
+    slots::FileLock,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -18,12 +19,14 @@ use std::{
     fmt,
     fs::{self, File},
     io::{self, Read},
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
     time::Duration,
 };
 use tempfile::NamedTempFile;
 use tokio::{task::spawn_blocking, time::sleep};
+use tokio_util::sync::CancellationToken;
 
 /// How long a finished detached job stays available to watchers and to
 /// replays of its idempotency key.
@@ -225,26 +228,39 @@ impl PullJob {
         self.detached
     }
 
+    /// The controller's state of the job, asked for through a short outage.
     pub async fn status(&self, client: &PullClient) -> Result<String> {
-        client.status(&self.ticket).await
+        Link::new(client).status(&self.ticket).await
     }
 
     /// Request cancellation; true once the controller has accepted it. A
     /// request without an answer is repeated through a short outage.
     pub async fn cancel(&self, client: &PullClient) -> Result<bool> {
-        Link::new(client).cancel(&self.ticket).await
+        let accepted = Link::new(client).cancel(&self.ticket).await;
+        accepted.with_context(|| format!("job {} was not cancelled and may still run", self.id))
+    }
+
+    /// Whether the job ended by itself before any agent started it. Its command
+    /// cannot run any more then: an agent records that it takes a job, and
+    /// starts it only if the controller confirms its lease after that.
+    async fn never_ran(&self, link: &Link<'_>) -> bool {
+        // The caller learns the state of the job from its own requests if it
+        // cannot be read here.
+        let status = link.status(&self.ticket).await;
+        status.is_ok_and(|status| matches!(status.as_str(), "failed" | "interrupted"))
+            && !spool::consumed(&self.dir)
     }
 
     /// The same page contract as the controller's job log endpoint. A page is
     /// complete once the job is terminal and no executor still writes.
     pub async fn logs(&self, client: &PullClient, after: i64) -> Result<LogPage> {
-        self.page(self.status(client).await?, after)
+        self.page(client.status(&self.ticket).await?, after)
     }
 
     /// The next [`logs`](Self::logs) page for a reader that follows the job,
     /// also through a short outage of the controller.
     pub async fn follow(&self, client: &PullClient, after: i64) -> Result<LogPage> {
-        self.page(Link::new(client).status(&self.ticket).await?, after)
+        self.page(self.status(client).await?, after)
     }
 
     fn page(&self, status: String, after: i64) -> Result<LogPage> {
@@ -300,17 +316,29 @@ pub async fn submit_durable(
     key: Option<&str>,
     detached: bool,
 ) -> Result<PullJob> {
-    let dir = entry(client, pool, state, submission, key, detached).await?;
-    match number(&Link::new(client), dir.clone()).await {
+    let request = Request {
+        client,
+        pool,
+        state,
+        submission,
+        key,
+        detached,
+    };
+    let sent = Mutex::new(None);
+    match request.submit(&Link::new(client), &sent).await {
         // Without a key, nothing can find this entry again.
-        Err(error) if key.is_none() => Err(discard(&dir, error)),
-        numbered => numbered,
+        Err(error) if key.is_none() => Err(match taken(&sent) {
+            Some(dir) => discard(&dir, error),
+            None => error,
+        }),
+        submitted => submitted,
     }
 }
 
 /// Submit a keyed job for a caller that stays to wait for it. `None` once
 /// `shutdown` ended the submission: the job is then cancelled, unless it was
-/// first submitted detached.
+/// first submitted detached. This fails if the job could not be cancelled and
+/// may still run.
 pub async fn submit_keyed(
     client: &PullClient,
     pool: &Pool,
@@ -319,73 +347,139 @@ pub async fn submit_keyed(
     key: &str,
     shutdown: impl Future<Output = ()>,
 ) -> Result<Option<PullJob>> {
-    let dir = entry(client, pool, state, submission, Some(key), false).await?;
-    let ticket = spool::ticket(&dir)?;
-    let handed_over = spool::durable(&dir).is_some_and(|value| value.detached);
+    let request = Request {
+        client,
+        pool,
+        state,
+        submission,
+        key: Some(key),
+        detached: false,
+    };
     let link = Link::new(client);
+    let sent = Mutex::new(None);
     tokio::select! {
         biased;
-        () = shutdown => {
-            // No agent runs the job: its number was never bound.
-            if !handed_over {
-                link.withdraw(&ticket).await?;
-            }
-            Ok(None)
-        }
-        job = number(&link, dir) => job.map(Some),
+        () = shutdown => {}
+        job = request.submit(&link, &sent) => return job.map(Some),
     }
+    let Some(dir) = taken(&sent) else {
+        // The controller was not asked for anything yet.
+        return Ok(None);
+    };
+    if !spool::durable(&dir).is_some_and(|value| value.detached) {
+        // No agent starts the job without its number. Another submitter with
+        // the same key may have learned that, and the job then runs on.
+        let outlives = || spool::bound(&dir);
+        link.withdraw(&spool::ticket(&dir)?, outlives).await?;
+    }
+    Ok(None)
 }
 
-/// The durable entry of a submission: the one its key names, or a new one.
-async fn entry(
-    client: &PullClient,
-    pool: &Pool,
-    state: &Path,
+fn taken(sent: &Mutex<Option<PathBuf>>) -> Option<PathBuf> {
+    sent.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+/// One call to submit a durable job.
+struct Request<'a> {
+    client: &'a PullClient,
+    pool: &'a Pool,
+    state: &'a Path,
     submission: Submission,
-    key: Option<&str>,
+    key: Option<&'a str>,
     detached: bool,
-) -> Result<PathBuf> {
-    let spool = spool::root(state)?;
-    ensure!(
-        spool::durable_supported(&spool),
-        "the pull worker for {} has not run this version; upgrade and restart it \
-         before submitting detached or keyed jobs",
-        spool.display()
-    );
-    let root = spool::durable_root(state)?;
-    let submission = super::normalize(pool, submission)?;
-    let scope = client.identity();
-    let key = key
-        .map(|key| Key::new(&root, &scope, key, &submission))
-        .transpose()?;
-    if let Some(key) = &key
-        && let Some(handle) = key.replay()?
-    {
-        return Ok(root.join(handle));
-    }
-    let (submission, platform, wait_ms, budget) = super::admit(pool, submission)?;
-    let keep_until = now_ms().saturating_add(u64::try_from((budget + RETENTION).as_millis())?);
-    let stage_root = root.clone();
-    let leased = super::local(pool)?.leases_aws();
-    let pending = spawn_blocking(move || {
-        let pending = spool::Pending::stage(&stage_root, submission, platform, wait_ms, leased)?;
-        pending.persist(keep_until, scope, detached)?;
-        Ok::<_, anyhow::Error>(pending)
-    })
-    .await??;
-    let handle = pending.ticket.handle.clone();
-    let dir = pending.release();
-    if let Some(key) = &key {
-        match key.claim(&handle) {
-            Ok(None) => {}
-            Ok(Some(winner)) => {
-                fs::remove_dir_all(&dir)?;
-                return Ok(root.join(winner));
-            }
-            Err(error) => return Err(discard(&dir, error)),
+}
+
+struct Entry {
+    dir: PathBuf,
+    key: Option<Key>,
+    /// Another call with the same key made the entry.
+    replayed: bool,
+}
+
+impl Request<'_> {
+    /// Submits the job of the request's entry and binds its number. `sent` is
+    /// the entry whose ticket the controller may have seen.
+    async fn submit(&self, link: &Link<'_>, sent: &Mutex<Option<PathBuf>>) -> Result<PullJob> {
+        let submit = async |dir: PathBuf| {
+            *sent.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir.clone());
+            number(link, dir).await
+        };
+        let Entry { dir, key, replayed } = self.entry().await?;
+        let numbered = spool::bound(&dir)?.is_some();
+        let job = submit(dir).await?;
+        // An agent gives up on a job whose number does not arrive in time. If
+        // that happened before anyone learned the number, the key must not
+        // stay with a job that ended without a run.
+        if let Some(key) = key
+            && !numbered
+            && (replayed || link.faltered())
+            && job.never_ran(link).await
+        {
+            key.release(&job.ticket.handle)?;
+            return submit(self.entry().await?.dir).await;
         }
+        Ok(job)
     }
-    Ok(dir)
+
+    /// The durable entry of a submission: the one its key names, or a new one.
+    async fn entry(&self) -> Result<Entry> {
+        let spool = spool::root(self.state)?;
+        ensure!(
+            spool::durable_supported(&spool),
+            "the pull worker for {} has not run this version; upgrade and restart it \
+             before submitting detached or keyed jobs",
+            spool.display()
+        );
+        let root = spool::durable_root(self.state)?;
+        let submission = super::normalize(self.pool, self.submission.clone())?;
+        let scope = self.client.identity();
+        let key = self
+            .key
+            .map(|key| Key::new(&root, &scope, key, &submission))
+            .transpose()?;
+        if let Some(named) = &key
+            && let Some(handle) = named.replay()?
+        {
+            return Ok(Entry {
+                dir: root.join(handle),
+                key,
+                replayed: true,
+            });
+        }
+        let (submission, platform, wait_ms, budget) = super::admit(self.pool, submission)?;
+        let keep_until = now_ms().saturating_add(u64::try_from((budget + RETENTION).as_millis())?);
+        let stage_root = root.clone();
+        let leased = super::local(self.pool)?.leases_aws();
+        let detached = self.detached;
+        let staging = CancellationToken::new();
+        let _abandoned = staging.clone().drop_guard();
+        let pending = spawn_blocking(move || {
+            let root = &stage_root;
+            let pending =
+                spool::Pending::stage(root, submission, platform, wait_ms, leased, &staging)?;
+            pending.persist(keep_until, scope, detached)?;
+            Ok::<_, anyhow::Error>(pending)
+        })
+        .await??;
+        let handle = pending.ticket.handle.clone();
+        let mut entry = Entry {
+            dir: pending.release(),
+            key,
+            replayed: false,
+        };
+        if let Some(key) = &entry.key {
+            match key.claim(&handle) {
+                Ok(None) => {}
+                Ok(Some(winner)) => {
+                    fs::remove_dir_all(&entry.dir)?;
+                    entry.dir = root.join(winner);
+                    entry.replayed = true;
+                }
+                Err(error) => return Err(discard(&entry.dir, error)),
+            }
+        }
+        Ok(entry)
+    }
 }
 
 fn discard(dir: &Path, error: anyhow::Error) -> anyhow::Error {
@@ -451,19 +545,21 @@ impl Key {
         })
     }
 
-    /// The handle a previous identical submission staged, if it is retained.
-    fn replay(&self) -> Result<Option<String>> {
+    fn record(&self) -> Result<Option<Record>> {
         let mut bytes = Vec::new();
-        let seen = match File::open(&self.path) {
-            Ok(file) => {
-                let seen = file.metadata()?;
-                file.take(4096).read_to_end(&mut bytes)?;
-                seen
-            }
+        match File::open(&self.path) {
+            Ok(file) => file.take(4096).read_to_end(&mut bytes)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let record: Record = serde_json::from_slice(&bytes)?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    /// The handle a previous identical submission staged, if it is retained.
+    fn replay(&self) -> Result<Option<String>> {
+        let Some(record) = self.record()? else {
+            return Ok(None);
+        };
         if record.fingerprint != self.fingerprint {
             return Err(KeyConflict.into());
         }
@@ -472,34 +568,25 @@ impl Key {
             return Ok(Some(record.handle));
         }
         // The entry has passed its retention and the reaper owns it.
-        self.forget(&seen)?;
+        self.release(&record.handle)?;
         Ok(None)
     }
 
-    /// Remove the record read as `seen`, never one a concurrent submitter
-    /// has claimed since.
-    ///
-    /// Accepted window, at expiry only: if B forgets the expired record and
-    /// claims the key after this caller read it, the rename below moves B's
-    /// record aside. A third submitter C that looks before the restoring link
-    /// finds no record and claims the key, and the restore yields to C. B's job
-    /// still runs, but the key now names C's job, so one key started two jobs.
-    /// This needs three submissions of one key within that instant of its
-    /// expiry, and is accepted rather than locking every replay.
-    fn forget(&self, seen: &fs::Metadata) -> Result<()> {
-        let aside = self.path.with_extension(random_id()?);
-        match fs::rename(&self.path, &aside) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            result => result?,
+    /// Free the key if it still names `handle`. A concurrent submitter may have
+    /// freed and claimed it since the caller looked, and its claim must stay,
+    /// or one key could start two jobs. A claim never replaces a record, so it
+    /// is enough that releases exclude each other.
+    fn release(&self, handle: &str) -> Result<()> {
+        let _releasing = FileLock::wait(
+            File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(self.root.join("keys.lock"))?,
+        )?;
+        if self.record()?.is_some_and(|record| record.handle == handle) {
+            fs::remove_file(&self.path)?;
         }
-        let moved = aside.symlink_metadata()?;
-        if (moved.dev(), moved.ino()) != (seen.dev(), seen.ino()) {
-            match fs::hard_link(&aside, &self.path) {
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                result => result?,
-            }
-        }
-        fs::remove_file(&aside)?;
         Ok(())
     }
 

@@ -25,8 +25,20 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
-/// Turns a hang into a failure. Nothing here depends on it.
+mod keyed;
+
+/// Turns a hang into a failure.
 const HANG: Duration = Duration::from_secs(120);
+
+/// Leases that no agent here gives up by itself. What is left that depends on
+/// the speed of the machine is the controller's own lease of 30 seconds.
+const PATIENT: agent::Terms = agent::Terms {
+    renewal: Duration::from_millis(50),
+    retry: Duration::from_millis(50),
+    lease: HANG,
+    margin: Duration::from_secs(1),
+    binding: HANG,
+};
 
 /// The proxy in front of the controller. Its address stays the same when the
 /// controller restarts, and it fails every request while there is none.
@@ -211,8 +223,12 @@ impl Scene {
     }
 
     async fn serve(&self, stop: &CancellationToken) {
-        let stopped = stop.cancelled();
-        agent::serve(&self.worker, &self.pool, &self.state(), 1, stopped)
+        self.serve_on(PATIENT, stop).await;
+    }
+
+    async fn serve_on(&self, terms: agent::Terms, stop: &CancellationToken) {
+        let (state, stopped) = (self.state(), stop.cancelled());
+        agent::serve_on(&self.worker, &self.pool, &state, 1, terms, stopped)
             .await
             .unwrap();
     }
@@ -401,9 +417,11 @@ async fn an_outage_over_the_limit_ends_a_foreground_job_and_a_watcher_but_no_det
     let submitted = async { (scene.submit(pending()).await, Instant::now()) };
     let watched = async { (job.report(client).await, Instant::now()) };
     let ((result, gave_up), (report, left), away) = tokio::join!(submitted, watched, drive);
-    // The outage began just before the clock stopped.
+    // The outage began just before the clock stopped for one of the two, and
+    // at its next request for the other. The requests around it take up to
+    // five seconds each.
     for waited in [gave_up - away, left - away] {
-        assert!((50..70).contains(&waited.as_secs()), "{waited:?}");
+        assert!((50..90).contains(&waited.as_secs()), "{waited:?}");
     }
     let error = format!("{:#}", result.err().unwrap());
     let message = "the controller did not answer for 60 seconds";
