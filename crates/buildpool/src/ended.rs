@@ -1,13 +1,14 @@
 //! How a failed execution ended, carried inside its error so callers can
 //! classify it without reading the message.
-use crate::Outcome;
+use crate::{Outcome, Timing};
 use std::{error::Error, fmt};
 
-/// An execution error tagged with the outcome recorded for its attempt. It
-/// prints exactly as the wrapped error does.
+/// An execution error tagged with the outcome and timing recorded for its
+/// attempt. It prints exactly as the wrapped error does.
 #[derive(Debug)]
 pub(crate) struct Ended {
     outcome: Outcome,
+    timing: Timing,
     error: anyhow::Error,
 }
 
@@ -23,9 +24,18 @@ impl Error for Ended {
     }
 }
 
-/// Tag `error` with the way its attempt ended.
-pub(crate) fn ended(error: anyhow::Error, outcome: Outcome) -> anyhow::Error {
-    anyhow::Error::new(Ended { outcome, error })
+/// Tag `error` with the way its attempt ended and the timing observed for it.
+pub(crate) fn ended(error: anyhow::Error, outcome: Outcome, timing: Timing) -> anyhow::Error {
+    anyhow::Error::new(Ended {
+        outcome,
+        timing,
+        error,
+    })
+}
+
+/// The timing an execution error was tagged with, if any.
+pub(crate) fn timing_of(error: &anyhow::Error) -> Option<&Timing> {
+    error.downcast_ref::<Ended>().map(|ended| &ended.timing)
 }
 
 /// The outcome an execution error was tagged with, if any.
@@ -44,14 +54,18 @@ mod tests {
         let tagged = ended(
             anyhow::anyhow!("boom").context("while running"),
             Outcome::Timeout,
+            Timing {
+                connection_ms: Some(7),
+                ..Timing::default()
+            },
         )
         .context("outer");
         assert_eq!(outcome_of(&tagged), Some(Outcome::Timeout));
+        assert_eq!(timing_of(&tagged).unwrap().connection_ms, Some(7));
         assert_eq!(format!("{tagged:#}"), format!("outer: {plain:#}"));
         assert_eq!(outcome_of(&plain), None);
-        let wrapped = Err::<(), _>(ended(anyhow::anyhow!("x"), Outcome::Cancelled))
-            .context("y")
-            .unwrap_err();
+        let cancelled = ended(anyhow::anyhow!("x"), Outcome::Cancelled, Timing::default());
+        let wrapped = Err::<(), _>(cancelled).context("y").unwrap_err();
         assert_eq!(outcome_of(&wrapped), Some(Outcome::Cancelled));
     }
 }

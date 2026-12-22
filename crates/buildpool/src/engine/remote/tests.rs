@@ -215,7 +215,9 @@ async fn acquire_never_connects_a_controller_job_to_a_pull_leases_only_entry() {
             "transport = 'tailscale'\npull_leases_only = true\n",
         );
     let dir = tempfile::tempdir().unwrap();
-    let pool = pool_with(&config, dir.path(), now_ms());
+    // Stamped ahead of the clock: an inventory 2 s old is refreshed from AWS,
+    // and a loaded machine can take that long to get here.
+    let pool = pool_with(&config, dir.path(), now_ms() + 600_000);
     let job = crate::Job {
         source: dir.path().into(),
         container: crate::ContainerSource::Image("alpine".into()),

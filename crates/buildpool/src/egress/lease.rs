@@ -27,10 +27,10 @@ const LEASED_ATTEMPT: u16 = 1;
 const CLOCK_SKEW: Duration = Duration::from_secs(60);
 const MAX_TIMEOUT_MS: u64 = 86_400_000;
 /// Time a leased job may spend between its claim and its command: renewals,
-/// reading the spooled snapshot, opening the session and uploading source.
-/// Leased credentials are signed at claim time, so they carry this on top of
-/// the job's timeout and the usual grace.
-const LEASED_SETUP: Duration = Duration::from_secs(15 * 60);
+/// reading the spooled snapshot, waiting for a cold engine to start and opening
+/// the session. Leased credentials are signed at claim time, so they carry this
+/// on top of the job's timeout and the usual grace.
+pub(crate) const LEASED_SETUP: Duration = Duration::from_secs(15 * 60);
 
 /// What a pull agent leasing AWS slots trusts for egress: the controller's
 /// public key and the workers' proxy, both from the agent's own config.

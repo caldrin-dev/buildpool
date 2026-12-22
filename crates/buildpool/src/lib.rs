@@ -17,6 +17,8 @@ mod ended;
 #[cfg(feature = "engine")]
 mod engine;
 #[cfg(feature = "engine")]
+mod engine_probe;
+#[cfg(feature = "engine")]
 mod fleet;
 mod history;
 #[cfg(any(feature = "engine", test))]
