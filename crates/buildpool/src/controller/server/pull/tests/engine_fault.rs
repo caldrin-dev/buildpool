@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::sync::Mutex;
 
 /// An agent's completion of a leased job that never ran, and its controller.
-async fn leased(root: &std::path::Path) -> (App, PullClient, Completion) {
+async fn leased(root: &std::path::Path) -> (App, String, Completion) {
     let app = test_state(root);
     let mut config = policy();
     config.workers[0].placement = Placement::Aws;
