@@ -20,6 +20,11 @@ if docker container inspect dagger-engine >/dev/null 2>&1; then
     current=$(docker container inspect -f '{{index .Config.Labels "buildpool.engine-definition"}}' dagger-engine)
 fi
 if [[ $current == "$definition" ]]; then
+    running=$(docker container inspect -f '{{.State.Running}}' dagger-engine)
+    # A socket a stopped engine left would pass for a serving one.
+    if [[ $running != true ]]; then
+        rm -f /var/lib/buildpool-engine/engine.sock
+    fi
     docker start dagger-engine >/dev/null
 else
     # Pull first: a failed pull then leaves the old engine running.

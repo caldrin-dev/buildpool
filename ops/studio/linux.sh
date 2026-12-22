@@ -12,6 +12,13 @@ vm=(ssh -F "$COLIMA_HOME/_lima/colima-buildpool/ssh.config" lima-colima-buildpoo
 # Take the engine definition, firewall, service definitions, pin and DNS wrapper from the same checkout.
 bootstrap=ops/worker/bootstrap.sh
 git diff --quiet HEAD -- "$bootstrap" || { echo "Use a clean bootstrap" >&2; exit 1; }
+# engine_script takes only the `engine_options=(...)` assignment, so an option added elsewhere would be lost.
+check_engine_options() {
+    if grep -Eq 'engine_options(\+=|\[[^]]*\]\+?=)' "$bootstrap"; then
+        echo "Set every engine option in the engine_options=(...) assignment of $bootstrap" >&2
+        return 1
+    fi
+}
 # The guest script that creates or replaces the engine.
 engine_script() {
     sed -n '/^ENGINE_IMAGE=/p; /^engine_stop_seconds=/p; /^engine_options=(/,/)$/p' "$bootstrap"
@@ -19,15 +26,24 @@ engine_script() {
 }
 # The same for an existing VM, which may still have systemd's shorter stop limit for Docker.
 reapply_script() {
+    local dropin
+    dropin=$(sed -n '/^cat >\/etc\/systemd\/system\/docker\.service\.d\/buildpool\.conf/,/^EOF$/p' "$bootstrap")
+    if [[ $dropin != *$'\nTimeoutStopSec='* ]]; then
+        echo "No Docker stop limit found in $bootstrap" >&2
+        return 1
+    fi
     echo 'set -euo pipefail'
-    sed -n '/^cat >\/etc\/systemd\/system\/docker\.service\.d\/buildpool\.conf/,/^EOF$/p' "$bootstrap"
+    printf '%s\n' "$dropin"
     echo 'systemctl daemon-reload'
     engine_script
 }
+check_engine_options
 if test -e "$profile"; then
+    # Built first: a bootstrap it cannot read stops the run before the VM is touched.
+    script=$(reapply_script)
     colima status -p buildpool >/dev/null 2>&1 || colima start buildpool --activate=false
     "${vm[@]}" sudo bash -s -- dagger-engine < ops/studio/guest-dns.sh
-    reapply_script | "${vm[@]}" sudo bash -s
+    printf '%s\n' "$script" | "${vm[@]}" 'cat > reapply.sh && bash -n reapply.sh && sudo bash reapply.sh'
     # The engine creates its socket a few seconds after a restart. The loop runs in the guest.
     # shellcheck disable=SC2016
     "${vm[@]}" 'set -e; systemctl is-active buildpool-firewall buildpool-egress

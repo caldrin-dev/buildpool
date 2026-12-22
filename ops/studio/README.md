@@ -13,9 +13,15 @@ once on a profile provisioned before the engine had a 120 second stop timeout.
 Run it from a checkout whose `ops/worker/bootstrap.sh` is committed, during an
 idle window: when the engine's definition changed, it stops the engine, removes
 the container and creates a new one, which fails the jobs still running. The
-`dagger-engine-cache` volume and its build cache stay. It also gives Docker's
-systemd unit 150 seconds to stop. Nothing changes when the definition is the
-same. It does not touch other profiles, such as a hand-made `bp-0jo`.
+`dagger-engine-cache` volume and its build cache stay. If creating the new
+container fails after the old one was removed, there is no engine until
+`linux.sh` is rerun successfully.
+
+When the definition is the same, the container is kept. The run still rewrites
+Docker's systemd drop-in, which gives the unit 150 seconds to stop, and starts a
+stopped engine. It may also restart a running engine whose DNS settings are
+stale, which fails its jobs, so use an idle window then too. It does not touch
+other profiles, such as a hand-made `bp-0jo`.
 
 Stop the VM with `colima stop buildpool`, which stops Docker and waits for the
 engine first. `colima stop --force` kills it. `limactl stop` and a Mac shutdown
