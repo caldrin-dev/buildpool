@@ -118,13 +118,24 @@ fn push_and_pull_share_one_admission_limit_without_queue_head_blocking() {
     assert_eq!(db.pending().unwrap().len(), 1);
     assert_eq!(db.claim_limited(1).unwrap().unwrap().id, push);
     let now = now_ms;
-    assert!(db.claim_pull(WORKER, &poll("a"), 1, now).unwrap().is_none());
+    assert!(
+        db.claim_pull(WORKER, &poll("a"), Admission::open(1), now)
+            .unwrap()
+            .is_none()
+    );
     let wrong = Poll {
         platform: "linux/amd64".into(),
         ..poll("a")
     };
-    assert!(db.claim_pull(WORKER, &wrong, 2, now).unwrap().is_none());
-    let lease = db.claim_pull(WORKER, &poll("a"), 2, now).unwrap().unwrap();
+    assert!(
+        db.claim_pull(WORKER, &wrong, Admission::open(2), now)
+            .unwrap()
+            .is_none()
+    );
+    let lease = db
+        .claim_pull(WORKER, &poll("a"), Admission::open(2), now)
+        .unwrap()
+        .unwrap();
     assert_eq!(lease.job_id, local);
     let next = enqueue_push(&db);
     assert!(db.claim_limited(2).unwrap().is_none());
@@ -147,7 +158,7 @@ fn unreadable_push_rows_do_not_break_pull_claim_or_expiry() {
     let id = db.submit_local(WORKER, &ticket("local"), None).unwrap();
     db.expire_pull(now_ms).unwrap();
     let lease = db
-        .claim_pull(WORKER, &poll("a"), 1, now_ms)
+        .claim_pull(WORKER, &poll("a"), Admission::open(1), now_ms)
         .unwrap()
         .unwrap();
     assert_eq!(lease.job_id, id);
@@ -179,7 +190,10 @@ fn exact_ticket_poll_and_receipt_replay_only() {
     db.submit_local(WORKER, &ticket("two"), None).unwrap();
     let instant = now_ms();
     let now = || instant;
-    let claim = |request: &Poll| db.claim_pull(WORKER, request, 2, now).unwrap();
+    let claim = |request: &Poll| {
+        db.claim_pull(WORKER, request, Admission::open(2), now)
+            .unwrap()
+    };
     let lease = claim(&poll("one")).unwrap();
     assert_eq!(lease.job_id, id);
     assert_eq!(claim(&poll("one")).unwrap(), lease);
@@ -260,7 +274,7 @@ fn time_waiting_for_the_sqlite_writer_counts_against_a_pull_lease() {
         let id = db.submit_local(WORKER, &ticket("one"), None).unwrap();
         let start = now_ms();
         let lease = db
-            .claim_pull(WORKER, &poll("a"), 1, || start)
+            .claim_pull(WORKER, &poll("a"), Admission::open(1), || start)
             .unwrap()
             .unwrap();
         let writer = Connection::open(&path).unwrap();
@@ -278,7 +292,7 @@ fn time_waiting_for_the_sqlite_writer_counts_against_a_pull_lease() {
         let clock = || time.load(Ordering::SeqCst);
         match kind {
             RequestKind::Replay => assert!(
-                db.claim_pull(WORKER, &poll("a"), 1, clock)
+                db.claim_pull(WORKER, &poll("a"), Admission::open(1), clock)
                     .unwrap()
                     .is_none()
             ),
@@ -302,7 +316,7 @@ fn expiry_fences_late_results_and_releases_capacity_only_after_renewed_deadline(
     let next = db.submit_local(WORKER, &ticket("b"), None).unwrap();
     let now = now_ms();
     let lease = db
-        .claim_pull(WORKER, &poll("a"), 1, || now)
+        .claim_pull(WORKER, &poll("a"), Admission::open(1), || now)
         .unwrap()
         .unwrap();
     assert!(db.renew_pull(WORKER, &lease, || now + 500).unwrap());
@@ -318,12 +332,12 @@ fn expiry_fences_late_results_and_releases_capacity_only_after_renewed_deadline(
     assert_eq!(db.job(id).unwrap().unwrap().status, "interrupted");
     assert_eq!(db.attempts(id).unwrap()[0].outcome, Outcome::Interrupted);
     assert!(
-        db.claim_pull(WORKER, &poll("a"), 1, expired)
+        db.claim_pull(WORKER, &poll("a"), Admission::open(1), expired)
             .unwrap()
             .is_none()
     );
     let fresh = db
-        .claim_pull(WORKER, &poll("b"), 1, expired)
+        .claim_pull(WORKER, &poll("b"), Admission::open(1), expired)
         .unwrap()
         .unwrap();
     assert_eq!(fresh.job_id, next);
@@ -342,7 +356,10 @@ fn restart_fences_active_sessions_and_preserves_cancellation() {
             slot,
             ..poll(session)
         };
-        let lease = db.claim_pull(WORKER, &request, 2, now_ms).unwrap().unwrap();
+        let lease = db
+            .claim_pull(WORKER, &request, Admission::open(2), now_ms)
+            .unwrap()
+            .unwrap();
         if slot == 2 {
             db.local_job(WORKER, &ticket, true).unwrap();
         }
@@ -353,7 +370,7 @@ fn restart_fences_active_sessions_and_preserves_cancellation() {
     let db = Database::open(&path, CONFIG).unwrap();
     for (request, lease) in claims {
         assert!(
-            db.claim_pull(WORKER, &request, 2, now_ms)
+            db.claim_pull(WORKER, &request, Admission::open(2), now_ms)
                 .unwrap()
                 .is_none()
         );
@@ -370,7 +387,7 @@ fn restart_fences_active_sessions_and_preserves_cancellation() {
         );
     }
     assert_eq!(
-        db.claim_pull(WORKER, &poll("new"), 2, now_ms)
+        db.claim_pull(WORKER, &poll("new"), Admission::open(2), now_ms)
             .unwrap()
             .unwrap()
             .job_id,
@@ -384,7 +401,7 @@ fn cancellation_wins_against_an_inflight_success() {
     let db = Database::open(&dir.path().join("db"), CONFIG).unwrap();
     let id = db.submit_local(WORKER, &ticket("a"), None).unwrap();
     let lease = db
-        .claim_pull(WORKER, &poll("a"), 1, now_ms)
+        .claim_pull(WORKER, &poll("a"), Admission::open(1), now_ms)
         .unwrap()
         .unwrap();
     db.cancel(id).unwrap();
@@ -412,7 +429,10 @@ fn queue_deadline_excludes_controller_pause_and_applies_without_polls() {
     let start = u64::try_from(view.submitted_ms).unwrap();
     let gen_id = NonZeroU32::MIN;
     db.change_maintenance(gen_id, true, start + 10).unwrap();
-    let claim = |at| db.claim_pull(WORKER, &poll("a"), 1, || start + at).unwrap();
+    let claim = |at| {
+        db.claim_pull(WORKER, &poll("a"), Admission::open(1), || start + at)
+            .unwrap()
+    };
     let expire = |at| db.expire_pull(|| start + at).unwrap();
     assert!(claim(20).is_none());
     expire(200);
@@ -462,7 +482,7 @@ fn the_local_status_says_how_the_controller_ended_the_job() {
     assert_eq!(timing.source_sync_ms, None);
     db.submit_local(WORKER, &ticket("ran"), None).unwrap();
     let lease = db
-        .claim_pull(WORKER, &poll("a"), 1, now_ms)
+        .claim_pull(WORKER, &poll("a"), Admission::open(1), now_ms)
         .unwrap()
         .unwrap();
     let mut failed = completion(lease);

@@ -1,6 +1,8 @@
-use super::*;
+use super::{scheduler::claim_with_capacity, *};
 mod idempotency;
 mod observer;
+mod shutdown;
+pub(super) mod stall;
 mod storage;
 
 const CONFIG: &str = r#"default_platform = "linux/amd64"
@@ -29,10 +31,10 @@ fn test_state_with_observer(root: &FsPath, config: &str, token: Option<String>) 
         .unwrap_or(NonZeroUsize::MIN);
     let observer = token.map(|token| super::observer::Access::new(token, &database).unwrap());
     Arc::new(StateData {
-        database,
+        database: AsyncDatabase::new(database),
         root,
         dagger: PathBuf::from("dagger"),
-        pool: RwLock::new(Arc::new(pool)),
+        pool: Arc::new(RwLock::new(Arc::new(pool))),
         max_in_flight: Mutex::new(max_in_flight),
         token: TOKEN.into(),
         maintenance_token: Some(MAINTENANCE_TOKEN.into()),
@@ -153,8 +155,18 @@ async fn capacity_changes_immediately_without_interrupting_claimed_jobs() {
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         ids.push(serde_json::from_str::<JobView>(&body).unwrap().id);
     }
-    assert_eq!(claim_with_capacity(&state, 0).unwrap().unwrap().id, ids[0]);
-    assert!(claim_with_capacity(&state, 1).unwrap().is_none());
+    assert_eq!(
+        claim_with_capacity(&state, state.database.direct(), 0)
+            .unwrap()
+            .unwrap()
+            .id,
+        ids[0]
+    );
+    assert!(
+        claim_with_capacity(&state, state.database.direct(), 1)
+            .unwrap()
+            .is_none()
+    );
 
     let (status, _) = send_to(
         state.clone(),
@@ -164,8 +176,18 @@ async fn capacity_changes_immediately_without_interrupting_claimed_jobs() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(claim_with_capacity(&state, 1).unwrap().unwrap().id, ids[1]);
-    assert!(claim_with_capacity(&state, 2).unwrap().is_none());
+    assert_eq!(
+        claim_with_capacity(&state, state.database.direct(), 1)
+            .unwrap()
+            .unwrap()
+            .id,
+        ids[1]
+    );
+    assert!(
+        claim_with_capacity(&state, state.database.direct(), 2)
+            .unwrap()
+            .is_none()
+    );
 
     let (status, _) = send_to(
         state.clone(),
@@ -175,20 +197,24 @@ async fn capacity_changes_immediately_without_interrupting_claimed_jobs() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(claim_with_capacity(&state, 2).unwrap().is_none());
+    assert!(
+        claim_with_capacity(&state, state.database.direct(), 2)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
-        state.database.job(ids[0]).unwrap().unwrap().status,
+        state.database.direct().job(ids[0]).unwrap().unwrap().status,
         "scheduling"
     );
     assert_eq!(
-        state.database.job(ids[1]).unwrap().unwrap().status,
+        state.database.direct().job(ids[1]).unwrap().unwrap().status,
         "scheduling"
     );
     assert_eq!(
-        state.database.job(ids[2]).unwrap().unwrap().status,
+        state.database.direct().job(ids[2]).unwrap().unwrap().status,
         "queued"
     );
-    assert_eq!(state.database.config().unwrap().version, 1);
+    assert_eq!(state.database.direct().config().unwrap().version, 1);
 }
 
 #[tokio::test]

@@ -75,7 +75,7 @@ read_role = "arn:aws:iam::123456789012:role/blob-reader"
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let view: JobView = serde_json::from_str(&body).unwrap();
         assert_eq!(view.queue_budget_ms, Some(queue_seconds * 1000));
-        let claim = state.database.claim().unwrap().unwrap();
+        let claim = state.database.direct().claim().unwrap().unwrap();
         assert_eq!(claim.id, id);
         assert_eq!(claim.request.spot, retries.is_some());
         assert_eq!(claim.job.options.wait_for_slot.as_secs(), queue_seconds);
@@ -93,6 +93,7 @@ read_role = "arn:aws:iam::123456789012:role/blob-reader"
         let attempts = if retries.is_some() { 2 } else { 1 };
         state
             .database
+            .direct()
             .finish(
                 id,
                 Ok(StorageResult {
@@ -153,20 +154,28 @@ read_role = "arn:aws:iam::123456789012:role/blob-reader"
     let submitted = u64::try_from(view.submitted_ms).unwrap();
     state
         .database
+        .direct()
         .expire_queued_spot(submitted + 899_999)
         .unwrap();
     assert_eq!(
-        state.database.job(view.id).unwrap().unwrap().status,
+        state
+            .database
+            .direct()
+            .job(view.id)
+            .unwrap()
+            .unwrap()
+            .status,
         "queued"
     );
     state
         .database
+        .direct()
         .expire_queued_spot(submitted + 900_000)
         .unwrap();
-    let finished = state.database.job(view.id).unwrap().unwrap();
+    let finished = state.database.direct().job(view.id).unwrap().unwrap();
     assert_eq!(finished.status, "failed");
     assert!(finished.started_ms.is_none());
-    let timings = state.database.timings(view.id).unwrap().unwrap();
+    let timings = state.database.direct().timings(view.id).unwrap().unwrap();
     assert_eq!(timings.controller_queue_ms, Some(900_000));
     assert_eq!(timings.attempts.len(), 1);
     assert_eq!(

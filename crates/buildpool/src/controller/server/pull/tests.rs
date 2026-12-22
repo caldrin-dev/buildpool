@@ -3,6 +3,7 @@ use crate::Timing;
 use crate::controller::{pull::PullClient, server::tests::test_state};
 
 mod egress;
+mod stall;
 
 fn policy() -> PullListener {
     PullListener {
@@ -67,7 +68,7 @@ async fn only_an_aws_identity_leases_aws_slots_and_only_to_remote_agents() {
     };
     submitter.submit(&ticket).await.unwrap();
     // AWS demand counts only once the identity's agent polls.
-    assert!(app.database.pending().unwrap().is_empty());
+    assert!(app.database.direct().pending().unwrap().is_empty());
     let mut request = Poll {
         session: "3".repeat(64),
         nonce: "4".repeat(64),
@@ -79,7 +80,7 @@ async fn only_an_aws_identity_leases_aws_slots_and_only_to_remote_agents() {
     request.remote = true;
     // No AWS capacity is configured, so the ticket stays queued.
     assert_eq!(worker.poll(&request).await.unwrap(), None);
-    let demand = app.database.pending().unwrap();
+    let demand = app.database.direct().pending().unwrap();
     assert_eq!(demand.len(), 1);
     assert!(!demand[0].spot && demand[0].provider == Some(crate::Provider::Aws));
     app.shutdown.cancel();

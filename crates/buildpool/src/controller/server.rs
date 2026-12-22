@@ -1,8 +1,8 @@
 use super::{
-    ControllerCapacity, ControllerConfig, Database, JobEvent, JobTimings, JobView, StorageResult,
-    database::Claimed,
+    AsyncDatabase, ControllerCapacity, ControllerConfig, Database, JobEvent, JobTimings, JobView,
+    StorageResult,
 };
-use crate::{Attempt, ContainerSource, Pool, Stats, queue::Ticket};
+use crate::{Attempt, ContainerSource, Pool, Stats};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -15,10 +15,7 @@ use axum::{
     },
     routing::get,
 };
-use futures::{
-    Stream, StreamExt,
-    stream::{self, FuturesUnordered},
-};
+use futures::{Stream, stream};
 use serde::Deserialize;
 use std::{
     collections::{HashMap, VecDeque},
@@ -30,7 +27,7 @@ use std::{
     time::Duration,
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::RwLock;
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 
 mod fleet_runtime;
@@ -38,6 +35,8 @@ mod maintenance;
 mod observer;
 mod pull;
 pub use pull::PullListener;
+mod scheduler;
+use scheduler::background;
 mod submission;
 
 pub struct ServeOptions {
@@ -61,10 +60,11 @@ pub struct StartupPause {
 }
 
 struct StateData {
-    database: Database,
+    database: AsyncDatabase,
     root: PathBuf,
     dagger: PathBuf,
-    pool: RwLock<Arc<Pool>>,
+    pool: Arc<RwLock<Arc<Pool>>>,
+    /// Held during database work, so lock it only inside such work.
     max_in_flight: Mutex<NonZeroUsize>,
     token: String,
     maintenance_token: Option<String>,
@@ -76,6 +76,14 @@ struct StateData {
 }
 
 type App = Arc<StateData>;
+
+impl StateData {
+    /// The configuration cannot be replaced while this guard lives. Move it into the database
+    /// work that depends on it: a disconnected client drops everything the handler still holds.
+    async fn current_pool(&self) -> OwnedRwLockReadGuard<Arc<Pool>> {
+        self.pool.clone().read_owned().await
+    }
+}
 
 pub async fn serve(options: ServeOptions) -> Result<()> {
     serve_with_maintenance(options, None).await
@@ -162,7 +170,6 @@ pub async fn serve_with_pull(
         ),
         None => None,
     };
-    let address = listener.local_addr()?;
     let database = match startup_pause {
         Some(pause) => {
             Database::open_for_startup(&options.database, &options.initial_config, pause)?
@@ -186,8 +193,8 @@ pub async fn serve_with_pull(
         .unwrap_or_default();
     aws_identities.check(pool.aws_config())?;
     let state = Arc::new(StateData {
-        pool: RwLock::new(Arc::new(pool)),
-        database,
+        pool: Arc::new(RwLock::new(Arc::new(pool))),
+        database: AsyncDatabase::new(database),
         max_in_flight: Mutex::new(max_in_flight),
         root,
         dagger: options.dagger,
@@ -202,7 +209,17 @@ pub async fn serve_with_pull(
         shutdown: CancellationToken::new(),
         active: Mutex::new(HashMap::new()),
     });
-    state.pool.read().await.start_readiness();
+    run(state, listener, outbound).await
+}
+
+/// Serve until shutdown, then return once every job and all started database work has ended.
+async fn run(
+    state: App,
+    listener: tokio::net::TcpListener,
+    outbound: Option<pull::Bound>,
+) -> Result<()> {
+    let address = listener.local_addr()?;
+    state.current_pool().await.start_readiness(&state.database);
     let router = router(state.clone());
 
     let signal = tokio::spawn({
@@ -214,11 +231,8 @@ pub async fn serve_with_pull(
             stop.cancel();
         }
     });
-    let scheduler = async {
-        let result = schedule(state.clone()).await;
-        state.shutdown.cancel();
-        result
-    };
+    // Background work outlives this future, so dropping this one must stop it.
+    let _stop = state.shutdown.clone().drop_guard();
     let http = async {
         let result = axum::serve(listener, router)
             .with_graceful_shutdown(state.shutdown.clone().cancelled_owned())
@@ -227,15 +241,14 @@ pub async fn serve_with_pull(
         result
     };
     eprintln!("buildpool: controller listening on {address}");
-    let (http, scheduler, (), (), worker_http) = tokio::join!(
+    let (http, background, worker_http) = tokio::join!(
         http,
-        scheduler,
-        reconcile(state.clone()),
-        observer::collect(state.clone()),
+        background(state.clone()),
         pull::serve(state.clone(), outbound),
     );
     signal.abort();
-    scheduler?;
+    state.database.finish().await;
+    background?;
     worker_http?;
     http?;
     Ok(())
@@ -361,7 +374,12 @@ fn scoped(root: &FsPath, path: &FsPath) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-fn prepare(state: &StateData, pool: &Pool, submission: &mut super::StoredSubmission) -> Result<()> {
+fn prepare(
+    state: &StateData,
+    database: &Database,
+    pool: &Pool,
+    submission: &mut super::StoredSubmission,
+) -> Result<()> {
     submission.job.source = scoped(&state.root, &submission.job.source)?;
     if let ContainerSource::DockerContext(path) = &mut submission.job.container {
         *path = scoped(&state.root, path)?;
@@ -380,10 +398,7 @@ fn prepare(state: &StateData, pool: &Pool, submission: &mut super::StoredSubmiss
                 .context("output file name is required")?,
         );
         ensure!(
-            !state
-                .database
-                .internal_paths()
-                .contains(&output.destination),
+            !database.internal_paths().contains(&output.destination),
             "output destination is reserved for controller state"
         );
     }
@@ -411,33 +426,57 @@ async fn list_jobs(
     State(state): State<App>,
     Query(query): Query<List>,
 ) -> ApiResult<Json<Vec<JobView>>> {
-    Ok(Json(state.database.list(
-        query.before,
-        query.limit.unwrap_or(100).clamp(1, 1000),
-    )?))
+    Ok(Json(
+        state
+            .database
+            .run(move |db| db.list(query.before, query.limit.unwrap_or(100).clamp(1, 1000)))
+            .await?,
+    ))
 }
 
 async fn get_job(State(state): State<App>, Path(id): Path<i64>) -> ApiResult<Json<JobView>> {
-    Ok(Json(state.database.job(id)?.ok_or_else(not_found)?))
+    Ok(Json(
+        state
+            .database
+            .run(move |db| db.job(id))
+            .await?
+            .ok_or_else(not_found)?,
+    ))
 }
 
 async fn get_result(
     State(state): State<App>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<StorageResult>> {
-    let view = state.database.job(id)?.ok_or_else(not_found)?;
-    Ok(Json(state.database.result(id)?.ok_or_else(|| {
-        ApiError(
-            StatusCode::CONFLICT,
-            format!("no command result for job {id} ({})", view.status),
-        )
-    })?))
+    let view = state
+        .database
+        .run(move |db| db.job(id))
+        .await?
+        .ok_or_else(not_found)?;
+    Ok(Json(
+        state
+            .database
+            .run(move |db| db.result(id))
+            .await?
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::CONFLICT,
+                    format!("no command result for job {id} ({})", view.status),
+                )
+            })?,
+    ))
 }
 
 async fn cancel(State(state): State<App>, Path(id): Path<i64>) -> ApiResult<Json<JobView>> {
-    let job = state.database.cancel(id)?.ok_or_else(not_found)?;
-    signal_cancellation(&state, &job)?;
-    Ok(Json(job))
+    let app = state.clone();
+    state
+        .database
+        .run(move |db| {
+            let job = db.cancel(id)?.ok_or_else(not_found)?;
+            signal_cancellation(&app, &job)?;
+            Ok(Json(job))
+        })
+        .await
 }
 
 fn signal_cancellation(state: &StateData, job: &JobView) -> ApiResult<()> {
@@ -457,8 +496,14 @@ fn unavailable() -> ApiError {
 }
 
 async fn get_capacity(State(state): State<App>) -> ApiResult<Json<ControllerCapacity>> {
-    let max_in_flight = *state.max_in_flight.lock().map_err(|_| unavailable())?;
-    Ok(Json(ControllerCapacity { max_in_flight }))
+    let app = state.clone();
+    state
+        .database
+        .run(move |_| {
+            let max_in_flight = *app.max_in_flight.lock().map_err(|_| unavailable())?;
+            Ok(Json(ControllerCapacity { max_in_flight }))
+        })
+        .await
 }
 
 async fn put_capacity(
@@ -466,15 +511,21 @@ async fn put_capacity(
     body: Result<Json<ControllerCapacity>, JsonRejection>,
 ) -> ApiResult<Json<ControllerCapacity>> {
     let Json(capacity) = body.map_err(rejected)?;
-    let mut limit = state.max_in_flight.lock().map_err(|_| unavailable())?;
-    state.database.set_max_in_flight(capacity.max_in_flight)?;
-    *limit = capacity.max_in_flight;
-    state.database.notify().notify_waiters();
-    Ok(Json(capacity))
+    let app = state.clone();
+    state
+        .database
+        .run(move |db| {
+            let mut limit = app.max_in_flight.lock().map_err(|_| unavailable())?;
+            db.set_max_in_flight(capacity.max_in_flight)?;
+            *limit = capacity.max_in_flight;
+            db.notify().notify_waiters();
+            Ok(Json(capacity))
+        })
+        .await
 }
 
 async fn get_config(State(state): State<App>) -> ApiResult<Json<ControllerConfig>> {
-    Ok(Json(state.database.config()?))
+    Ok(Json(state.database.run(move |db| db.config()).await?))
 }
 
 async fn put_config(
@@ -482,40 +533,57 @@ async fn put_config(
     body: Result<Json<ControllerConfig>, JsonRejection>,
 ) -> ApiResult<Json<ControllerConfig>> {
     let Json(config) = body.map_err(rejected)?;
-    let replacement = Pool::managed(
-        &config.toml,
-        state.database.clone(),
-        state.dagger.clone(),
-        &state.root,
-    )
-    .map_err(invalid)?;
-    // Without this, AWS tickets would count as demand that no lease can serve.
-    state
-        .aws_identities
-        .check(replacement.aws_config())
-        .map_err(invalid)?;
-    let mut pool = state.pool.write().await;
-    let updated = state
+    let app = state.clone();
+    let (config, replacement) = state
         .database
-        .replace_config(config.version, &config.toml)?
-        .ok_or_else(|| {
-            ApiError(
-                StatusCode::CONFLICT,
-                "config version changed, jobs are active, or an enrolled fleet was removed".into(),
-            )
-        })?;
-    *pool = Arc::new(replacement);
-    pool.start_readiness();
-    Ok(Json(updated))
+        .run(move |db| {
+            let pool = Pool::managed(&config.toml, db.clone(), app.dagger.clone(), &app.root)
+                .map_err(invalid)?;
+            // Without this, AWS tickets would count as demand that no lease can serve.
+            app.aws_identities
+                .check(pool.aws_config())
+                .map_err(invalid)?;
+            Ok::<_, ApiError>((config, pool))
+        })
+        .await?;
+    let mut pool = state.pool.clone().write_owned().await;
+    let database = state.database.clone();
+    state
+        .database
+        .run(move |db| {
+            let updated = db
+                .replace_config(config.version, &config.toml)?
+                .ok_or_else(|| {
+                    ApiError(
+                        StatusCode::CONFLICT,
+                        "config version changed, jobs are active, or an enrolled fleet was removed"
+                            .into(),
+                    )
+                })?;
+            *pool = Arc::new(replacement);
+            pool.start_readiness(&database);
+            Ok(Json(updated))
+        })
+        .await
 }
 
 async fn attempts(State(state): State<App>, Path(id): Path<i64>) -> ApiResult<Json<Vec<Attempt>>> {
-    state.database.job(id)?.ok_or_else(not_found)?;
-    Ok(Json(state.database.attempts(id)?))
+    state
+        .database
+        .run(move |db| db.job(id))
+        .await?
+        .ok_or_else(not_found)?;
+    Ok(Json(state.database.run(move |db| db.attempts(id)).await?))
 }
 
 async fn timings(State(state): State<App>, Path(id): Path<i64>) -> ApiResult<Json<JobTimings>> {
-    Ok(Json(state.database.timings(id)?.ok_or_else(not_found)?))
+    Ok(Json(
+        state
+            .database
+            .run(move |db| db.timings(id))
+            .await?
+            .ok_or_else(not_found)?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -527,10 +595,9 @@ async fn stats(
     State(state): State<App>,
     Query(query): Query<StatsQuery>,
 ) -> ApiResult<Json<Stats>> {
-    let pool = state.pool.read().await;
-    Ok(Json(pool.stats(Duration::from_secs(
-        query.since_seconds.unwrap_or(86_400),
-    ))?))
+    let since = Duration::from_secs(query.since_seconds.unwrap_or(86_400));
+    let pool = state.current_pool().await;
+    Ok(Json(state.database.run(move |_| pool.stats(since)).await?))
 }
 
 #[derive(Deserialize)]
@@ -557,8 +624,14 @@ async fn logs(
             "invalid log cursor".into(),
         ));
     }
-    let job = state.database.job(id)?.ok_or_else(not_found)?;
-    Ok(Json(state.database.logs(&job, after)?))
+    let job = state
+        .database
+        .run(move |db| db.job(id))
+        .await?
+        .ok_or_else(not_found)?;
+    Ok(Json(
+        state.database.run(move |db| db.logs(&job, after)).await?,
+    ))
 }
 
 async fn events(
@@ -567,7 +640,11 @@ async fn events(
     Query(query): Query<EventQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
-    state.database.job(id)?.ok_or_else(not_found)?;
+    state
+        .database
+        .run(move |db| db.job(id))
+        .await?
+        .ok_or_else(not_found)?;
     let header = headers
         .get("last-event-id")
         .and_then(|value| value.to_str().ok())
@@ -596,13 +673,15 @@ async fn next_event(mut watch: Watch) -> Option<(std::result::Result<Event, Infa
         let notified = watch.state.database.notify().notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let job = watch.state.database.job(watch.job).ok()??;
-        watch.buffer = watch
+        let (id, cursor) = (watch.job, watch.cursor);
+        let (job, changes) = watch
             .state
             .database
-            .changes(watch.job, watch.cursor)
-            .ok()?
-            .into();
+            .run(move |db| anyhow::Ok((db.job(id)?, db.changes(id, cursor)?)))
+            .await
+            .ok()?;
+        let job = job?;
+        watch.buffer = changes.into();
         if !watch.buffer.is_empty() {
             continue;
         }
@@ -612,108 +691,6 @@ async fn next_event(mut watch: Watch) -> Option<(std::result::Result<Event, Infa
         tokio::select! {
             _ = watch.state.shutdown.cancelled() => return None,
             _ = &mut notified => {}
-        }
-    }
-}
-
-fn claim_with_capacity(state: &StateData, in_flight: usize) -> Result<Option<Claimed>> {
-    // Hold the same lock as the API writer so a lower limit takes effect
-    // before the next claim. Existing work can finish under the new limit.
-    let limit = state
-        .max_in_flight
-        .lock()
-        .map_err(|_| anyhow::anyhow!("controller capacity lock poisoned"))?;
-    if in_flight >= limit.get() {
-        return Ok(None);
-    }
-    state.database.claim_limited(limit.get())
-}
-
-async fn schedule(state: App) -> Result<()> {
-    let mut jobs = FuturesUnordered::new();
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-    loop {
-        state.database.expire_pull(crate::queue::now_ms)?;
-        while !state.shutdown.is_cancelled() {
-            let Some(claim) = claim_with_capacity(&state, jobs.len())? else {
-                break;
-            };
-            let token = state.shutdown.child_token();
-            state
-                .active
-                .lock()
-                .map_err(|_| anyhow::anyhow!("active job map poisoned"))?
-                .insert(claim.id, token.clone());
-            jobs.push(execute(state.clone(), claim, token));
-        }
-        tokio::select! {
-            _ = state.shutdown.cancelled() => break,
-            _ = state.database.notify().notified() => {},
-            _ = tick.tick() => {},
-            Some(result) = jobs.next(), if !jobs.is_empty() => { result?; }
-        }
-    }
-    while let Some(result) = jobs.next().await {
-        result?;
-    }
-    Ok(())
-}
-
-async fn execute(state: App, mut claim: Claimed, cancel: CancellationToken) -> Result<()> {
-    let pool = state.pool.read().await.clone();
-    let current = state
-        .database
-        .job(claim.id)?
-        .context("claimed job disappeared")?;
-    if current.status == "cancelling" {
-        cancel.cancel();
-    }
-    let outcome = async {
-        prepare(&state, &pool, &mut claim.job)?;
-        let transfer = claim
-            .job
-            .storage
-            .as_ref()
-            .map(|storage| {
-                pool.storage_transfer(&storage.source, storage.output.as_ref(), &claim.job.options)
-            })
-            .transpose()?;
-        let ticket = Ticket::managed(
-            state.database.clone(),
-            claim.id,
-            claim.request,
-            claim.paused_queue_ms,
-        );
-        pool.run_ticket(claim.job.job, claim.job.options, &ticket, &cancel, transfer)
-            .await
-    }
-    .await;
-    let finished = state
-        .database
-        .finish(claim.id, outcome, state.shutdown.is_cancelled());
-    state
-        .active
-        .lock()
-        .map_err(|_| anyhow::anyhow!("active job map poisoned"))?
-        .remove(&claim.id);
-    finished
-}
-
-async fn reconcile(state: App) {
-    let mut tick = tokio::time::interval(Duration::from_secs(5));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            _ = state.shutdown.cancelled() => return,
-            _ = tick.tick() => {}
-        }
-        if let Err(error) = state.database.expire_queued_spot(crate::queue::now_ms()) {
-            eprintln!("buildpool: expiring queued Spot jobs failed: {error:#}");
-        }
-        tokio::select! {
-            _ = state.shutdown.cancelled() => return,
-            result = async { state.pool.read().await.reconcile().await } =>
-                if let Err(error) = result { eprintln!("buildpool: controller reconciliation failed: {error:#}"); }
         }
     }
 }

@@ -785,9 +785,15 @@ async fn wait_for_job(
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run(Cli::parse()).await {
+fn main() -> ExitCode {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        // The controller drives engine and AWS futures on a blocking thread, which gets 2 MiB by
+        // default; this matches the main thread that drives them everywhere else.
+        .thread_stack_size(8 * 1024 * 1024)
+        .build()
+        .context("starting the async runtime");
+    match runtime.and_then(|runtime| runtime.block_on(run(Cli::parse()))) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("buildpool: {error:#}");
