@@ -33,10 +33,11 @@ On an orderly stop, Dagger first marks its cache clean and then releases 128
 pooled network namespaces one by one. A kill can leak network state, and one
 that lands before the clean mark makes the next start discard the build cache.
 Docker's default of 10 seconds barely fits an idle engine. A reapplied bootstrap
-stops the engines before anything that restarts Docker. EC2 powers an instance off after "a few minutes", so
-both limits stay below that. The records of those namespaces and their address
-leases live in tmpfs, because on disk they would outlive a kill and use up the
-job network. A host crash still costs the build cache.
+stops the engines before anything that restarts Docker. EC2 powers an instance
+off after "a few minutes", so both limits stay below that. The records of those
+namespaces and their address leases live in tmpfs, because on disk they would
+outlive a kill and use up the job network. A host crash still costs the build
+cache.
 
 ## First available slot
 
