@@ -4,12 +4,13 @@ use super::super::{ApiResult, StateData, unavailable};
 use crate::{
     Pool,
     controller::{
-        Database,
+        Admission, Database,
         pull::{Lease, Poll},
     },
     queue::now_ms,
 };
 use anyhow::Context;
+use tokio_util::sync::CancellationToken;
 
 /// Runs as one unit of database work, so a claim that cannot be signed is
 /// failed even when the agent has stopped waiting for its poll.
@@ -20,6 +21,7 @@ pub(super) fn claim(
     worker: &str,
     slots: u16,
     poll: &Poll,
+    caller_gone: CancellationToken,
 ) -> ApiResult<Option<Lease>> {
     if app.shutdown.is_cancelled() {
         return Ok(None);
@@ -42,7 +44,11 @@ pub(super) fn claim(
         let waiting = waiting
             .as_ref()
             .map(|(job, offers)| (*job, offers.as_slice()));
-        database.claim_remote_pull(worker, slots, poll, limit.get(), waiting, now_ms)?
+        let admission = Admission {
+            limit: limit.get(),
+            caller_gone,
+        };
+        database.claim_remote_pull(worker, slots, poll, admission, waiting, now_ms)?
     };
     // Sign exactly what the ticket asked for, for this job only. A replayed
     // poll gets fresh credentials for the same job and hosts. A claim that

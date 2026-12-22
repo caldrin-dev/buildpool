@@ -161,14 +161,15 @@ impl Readiness {
 }
 
 impl Pool {
-    pub(crate) fn start_readiness(&self) {
-        let (Some(ready), Slots::Sqlite(db)) = (&self.readiness, &self.slots) else {
+    /// Takes the controller's own handle, so that its shutdown waits for these reads too.
+    pub(crate) fn start_readiness(&self, db: &controller::AsyncDatabase) {
+        let Some(ready) = &self.readiness else {
             return;
         };
         ready.task.get_or_init(|| {
             let monitor = ready.monitor.clone();
             let dagger = self.dagger.clone();
-            let db = controller::AsyncDatabase::new(db.clone());
+            let db = db.clone();
             tokio::spawn(async move {
                 loop {
                     let result = monitor.refresh(&dagger, &db).await;
@@ -385,5 +386,44 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn readiness_reads_count_as_the_controllers_database_work() {
+        let root = tempfile::tempdir().unwrap();
+        let contents = "default_platform = 'linux/arm64'\n[[workers]]\nname = 'studio'\n\
+                        platform = 'linux/arm64'\nprovider = 'mac'\nslots = 1\n\
+                        engine = 'unix:///tmp/studio.sock'\n";
+        let path = root.path().join("controller.sqlite");
+        let direct = controller::Database::open(&path, contents).unwrap();
+        let mut pool =
+            Pool::managed(contents, direct.clone(), "dagger".into(), root.path()).unwrap();
+        let enrollment = Enrollment {
+            worker: "studio".into(),
+            engine: "unix:///tmp/studio.sock".into(),
+            command: vec!["/usr/bin/false".into()],
+        };
+        pool.readiness = Some(Readiness::enroll(&pool.config, root.path(), enrollment).unwrap());
+        let database = controller::AsyncDatabase::new(direct.clone());
+        let (held, holding) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            direct.read(|_| {
+                held.send(())?;
+                Ok(released.recv_timeout(Duration::from_secs(10))?)
+            })
+        });
+        holding.recv().unwrap();
+
+        pool.start_readiness(&database);
+        let counted = timeout(Duration::from_secs(5), async {
+            while database.in_flight() == 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        release.send(()).unwrap();
+        holder.join().unwrap().unwrap();
+        counted.expect("shutdown would not wait for the readiness read");
     }
 }

@@ -4,7 +4,7 @@ use std::sync::mpsc;
 
 /// Hold the connection as a slow statement would. Sending on the returned channel lets go, and
 /// fails if the lock was already given up because nothing got through in time.
-fn hold_database(state: &App) -> mpsc::Sender<()> {
+pub(in crate::controller::server) fn hold_database(state: &App) -> mpsc::Sender<()> {
     let database = state.database.direct().clone();
     let (held, holding) = mpsc::channel();
     let (release, released) = mpsc::channel();
@@ -18,7 +18,7 @@ fn hold_database(state: &App) -> mpsc::Sender<()> {
     release
 }
 
-async fn wait_for_work(state: &App, count: usize) {
+pub(in crate::controller::server) async fn wait_for_work(state: &App, count: usize) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while state.database.in_flight() < count {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -26,6 +26,16 @@ async fn wait_for_work(state: &App, count: usize) {
     })
     .await
     .expect("database work did not reach the blocking threads");
+}
+
+pub(in crate::controller::server) async fn wait_for_idle(state: &App) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.database.in_flight() > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("database work did not end");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

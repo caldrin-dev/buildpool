@@ -219,7 +219,7 @@ async fn run(
     outbound: Option<pull::Bound>,
 ) -> Result<()> {
     let address = listener.local_addr()?;
-    state.current_pool().await.start_readiness();
+    state.current_pool().await.start_readiness(&state.database);
     let router = router(state.clone());
 
     let signal = tokio::spawn({
@@ -547,6 +547,7 @@ async fn put_config(
         })
         .await?;
     let mut pool = state.pool.clone().write_owned().await;
+    let database = state.database.clone();
     state
         .database
         .run(move |db| {
@@ -560,7 +561,7 @@ async fn put_config(
                     )
                 })?;
             *pool = Arc::new(replacement);
-            pool.start_readiness();
+            pool.start_readiness(&database);
             Ok(Json(updated))
         })
         .await

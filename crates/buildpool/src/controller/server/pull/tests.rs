@@ -3,6 +3,7 @@ use crate::Timing;
 use crate::controller::{pull::PullClient, server::tests::test_state};
 
 mod egress;
+mod stall;
 
 fn policy() -> PullListener {
     PullListener {

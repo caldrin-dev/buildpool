@@ -17,7 +17,7 @@ fn network() -> Networks {
     }
 }
 
-fn ticket() -> LocalTicket {
+pub(super) fn ticket() -> LocalTicket {
     LocalTicket {
         handle: "1".repeat(64),
         digest: "2".repeat(64),
@@ -27,7 +27,7 @@ fn ticket() -> LocalTicket {
     }
 }
 
-fn poll() -> Poll {
+pub(super) fn poll() -> Poll {
     Poll {
         session: "3".repeat(64),
         nonce: "4".repeat(64),
@@ -38,7 +38,7 @@ fn poll() -> Poll {
 }
 
 /// One EC2 slot, as capacity would offer it.
-fn offer() -> Offer {
+pub(super) fn offer() -> Offer {
     Offer {
         worker: "ec2-i-0123456789abcdef0".into(),
         slots: 1,
@@ -51,7 +51,7 @@ fn offer() -> Offer {
 }
 
 /// A controller with an egress signing key kept outside its workspace.
-fn signing_state(root: &std::path::Path, keys: &tempfile::TempDir) -> App {
+pub(super) fn signing_state(root: &std::path::Path, keys: &tempfile::TempDir) -> App {
     let key = crate::egress::tests::fixture(keys.path()).signing_key;
     let config = format!(
         "default_platform = 'linux/amd64'\n[[workers]]\nname = 'engine'\nprovider = 'mac'\n\
@@ -87,7 +87,7 @@ async fn a_leased_aws_slot_carries_egress_signed_for_its_job() {
             "pull:studio",
             1,
             &poll(),
-            8,
+            Admission::open(8),
             Some((job, &[offer()][..])),
             now_ms,
         )
@@ -137,7 +137,7 @@ async fn a_claim_without_a_signer_fails_its_job_instead_of_every_poll() {
             "pull:studio",
             1,
             &poll(),
-            8,
+            Admission::open(8),
             Some((job, &[offer()][..])),
             now_ms,
         )
@@ -172,7 +172,7 @@ async fn the_largest_two_phase_allowlist_fits_every_pull_body() {
             "pull:studio",
             1,
             &poll(),
-            8,
+            Admission::open(8),
             Some((job, &[offer()][..])),
             now_ms,
         )

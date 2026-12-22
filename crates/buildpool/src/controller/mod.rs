@@ -27,7 +27,7 @@ mod worker_state;
 
 pub use client::Client;
 #[cfg(feature = "engine")]
-pub(crate) use database::{Database, Offer};
+pub(crate) use database::{Admission, Database, Offer};
 #[cfg(feature = "engine")]
 pub(crate) use protocol::StoredSubmission;
 pub use protocol::{

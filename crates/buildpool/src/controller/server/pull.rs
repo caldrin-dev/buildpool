@@ -1,7 +1,10 @@
 use super::{ApiError, ApiResult, App, authentication_required, not_found, unavailable};
 use crate::{
     config::valid_name,
-    controller::pull::{Completion, Lease, LocalTicket, Poll, identifier},
+    controller::{
+        Admission,
+        pull::{Completion, Lease, LocalTicket, Poll, identifier},
+    },
     queue::now_ms,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -18,6 +21,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashSet, net::SocketAddr, num::NonZeroU16, sync::Arc};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 
 /// Only expose this listener to the tailnet. The administrative router stays separate.
 #[derive(Deserialize)]
@@ -276,7 +280,12 @@ async fn submit(
     Json(ticket): Json<LocalTicket>,
 ) -> ApiResult<Json<i64>> {
     id.ticket(&ticket)?;
-    if ticket.egress.is_some() && app.pool.read().await.egress().is_none() {
+    // Held until the ticket is stored, so the signer it needs cannot be removed in between.
+    let signing = match &ticket.egress {
+        Some(_) => Some(app.current_pool().await),
+        None => None,
+    };
+    if signing.as_ref().is_some_and(|pool| pool.egress().is_none()) {
         return Err(ApiError(
             StatusCode::UNPROCESSABLE_ENTITY,
             "this controller has no egress signing key for jobs that allow hosts".into(),
@@ -284,7 +293,10 @@ async fn submit(
     }
     let submitted = app
         .database
-        .run(move |db| db.submit_local(&id.name, &ticket, id.market()))
+        .run(move |db| {
+            let _signing = signing;
+            db.submit_local(&id.name, &ticket, id.market())
+        })
         .await;
     match submitted {
         Ok(job) => Ok(Json(job)),
@@ -353,23 +365,34 @@ async fn poll(
             && id.platform == poll.platform
             && poll.remote == (id.placement == Placement::Aws),
     )?;
+    // Axum drops this future when the agent disconnects, for example because its request timed
+    // out during a stall. The agent then retries with the same nonce, which recovers a lease
+    // claimed before it left and otherwise claims afresh.
+    let caller_gone = CancellationToken::new();
+    let _caller = caller_gone.clone().drop_guard();
+    let state = app.clone();
     if id.placement == Placement::Aws {
-        let pool = app.current_pool().await.clone();
-        let state = app.clone();
+        let pool = app.current_pool().await;
         return app
             .database
-            .run(move |db| remote::claim(&state, db, &pool, &id.name, id.slots.get(), &poll))
+            .run(move |db| {
+                let slots = id.slots.get();
+                remote::claim(&state, db, &pool, &id.name, slots, &poll, caller_gone)
+            })
             .await
             .map(Json);
     }
-    let state = app.clone();
     app.database
         .run(move |db| {
             let limit = state.max_in_flight.lock().map_err(|_| unavailable())?;
             if state.shutdown.is_cancelled() {
                 return Ok(Json(None));
             }
-            Ok(Json(db.claim_pull(&id.name, &poll, limit.get(), now_ms)?))
+            let admission = Admission {
+                limit: limit.get(),
+                caller_gone,
+            };
+            Ok(Json(db.claim_pull(&id.name, &poll, admission, now_ms)?))
         })
         .await
 }

@@ -25,7 +25,7 @@ mod logs;
 pub(super) mod maintenance;
 pub(super) mod observer;
 mod pull;
-pub(crate) use pull::Offer;
+pub(crate) use pull::{Admission, Offer};
 mod schema;
 pub(super) mod submission;
 #[cfg(test)]

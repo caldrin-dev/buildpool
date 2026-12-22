@@ -2,7 +2,7 @@ use super::{scheduler::claim_with_capacity, *};
 mod idempotency;
 mod observer;
 mod shutdown;
-mod stall;
+pub(super) mod stall;
 mod storage;
 
 const CONFIG: &str = r#"default_platform = "linux/amd64"
