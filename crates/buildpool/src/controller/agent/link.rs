@@ -144,18 +144,21 @@ impl<'a, C> Link<'a, C> {
     }
 
     /// Repeats `request` until the controller answers it, if only to refuse
-    /// it, or has been away for [`OUTAGE_LIMIT`]. No request is left open for
-    /// longer than that. An outage counts across requests, so once it is over
-    /// the limit each one is tried only once, for [`REQUEST_LIMIT`].
+    /// it, or has been away for [`OUTAGE_LIMIT`]. No try is left open past that,
+    /// except that the first one gets at least [`REQUEST_LIMIT`]: a cancel sent
+    /// late in an outage still reaches a controller that is just back. An outage
+    /// counts across requests, so once it is over the limit each one is tried
+    /// only once.
     async fn ask<T, F>(&self, request: impl Fn() -> F) -> Result<T>
     where
         F: Future<Output = Result<T>>,
     {
         let mut pause = FIRST_PAUSE;
+        let mut least = REQUEST_LIMIT;
         loop {
             let started = Instant::now();
-            let left = self.left();
-            let limit = if left.is_zero() { REQUEST_LIMIT } else { left };
+            let limit = self.left().max(least);
+            least = Duration::ZERO;
             let answer = timeout(limit, request()).await;
             let error = match answer.context("waiting for its reply") {
                 Ok(Err(error)) if unanswered(&error) => error,

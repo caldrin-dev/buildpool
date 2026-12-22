@@ -67,6 +67,21 @@ async fn a_controller_that_never_replies_gets_no_longer_than_the_limit() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_request_made_late_in_an_outage_has_time_for_its_answer() {
+    let client = client();
+    let (link, _) = recorded(&client);
+    let began = Instant::now();
+    sleep(OUTAGE_LIMIT - Duration::from_millis(100)).await;
+    link.failed(began, &anyhow::anyhow!("away"));
+    let slow = || async {
+        sleep(Duration::from_secs(1)).await;
+        reply(StatusCode::OK).await
+    };
+    link.ask(slow).await.unwrap();
+    assert_eq!(link.left(), OUTAGE_LIMIT);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_outage_is_waited_out_and_told_once() {
     let client = client();
     let (link, lines) = recorded(&client);
