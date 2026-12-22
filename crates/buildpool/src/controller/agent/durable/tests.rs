@@ -79,6 +79,35 @@ async fn an_undelivered_cancellation_names_a_keyed_job_that_may_run() -> Result<
     Ok(())
 }
 
+#[test]
+fn an_interruption_while_the_source_is_copied_ends_the_submission_and_the_copy() -> Result<()> {
+    // The copy cannot end before the interruption: another task holds the only
+    // thread it may run on.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?;
+    runtime.block_on(async {
+        let c = controller("running").await?;
+        let client = c.client('f')?;
+        let (thread, held) = std::sync::mpsc::channel::<()>();
+        let holder = spawn_blocking(move || held.recv());
+        let submission = c.submission();
+        let shutdown = tokio::task::yield_now();
+        let submitted = submit_keyed(&client, &c.pool, &c.root, submission, "key-1", shutdown);
+        // The bound only turns a hang into a failure.
+        let submitted = tokio::time::timeout(Duration::from_secs(120), submitted).await;
+        assert!(submitted.context("waited for the copy")??.is_none());
+        drop(thread);
+        assert!(holder.await?.is_err());
+        // The thread is free again once the copy has ended.
+        spawn_blocking(|| ()).await?;
+        assert_eq!(c.submits.load(Ordering::SeqCst), 0);
+        assert!(spool::entries(&spool::durable_root(&c.root)?)?.is_empty());
+        Ok(())
+    })
+}
+
 #[tokio::test]
 async fn a_key_conflict_is_a_typed_error() -> Result<()> {
     let c = controller("running").await?;
@@ -209,6 +238,15 @@ async fn an_expired_key_submits_anew_and_its_record_is_reaped() -> Result<()> {
     spool::reap(&root)?;
     assert!(!first.dir.exists() && second.dir.exists());
     assert_eq!(fs::read_dir(root.join("keys"))?.count(), 1);
+    // The reaper does not wait for a submitter that releases a key, and does
+    // not remove a record that it may be about to replace.
+    fs::remove_dir_all(&second.dir)?;
+    let releasing = FileLock::acquire(removals(&root)?)?;
+    spool::reap(&root)?;
+    assert_eq!(fs::read_dir(root.join("keys"))?.count(), 1);
+    drop(releasing);
+    spool::reap(&root)?;
+    assert_eq!(fs::read_dir(root.join("keys"))?.count(), 0);
     Ok(())
 }
 

@@ -27,6 +27,39 @@ async fn reply(status: StatusCode) -> Result<()> {
     }
 }
 
+/// The interruption may overtake the submission: the controller does not know
+/// the job at first, and stores it a moment later.
+#[tokio::test]
+async fn a_job_the_controller_does_not_know_yet_is_cancelled_a_second_time() {
+    use axum::{Json, Router, routing::post};
+    let asked = Arc::new(AtomicU32::new(0));
+    let count = asked.clone();
+    let cancel = post(move || async move {
+        match count.fetch_add(1, Ordering::SeqCst) {
+            0 => Err(StatusCode::NOT_FOUND),
+            _ => Ok(Json(true)),
+        }
+    });
+    let app = Router::new().route("/v1/local/cancel", cancel);
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    let client = PullClient::new(&url, &"f".repeat(64)).unwrap();
+    let (link, lines) = recorded(&client);
+    let ticket = LocalTicket {
+        handle: "a".repeat(64),
+        digest: "b".repeat(64),
+        platform: "linux/arm64".into(),
+        wait_ms: 60_000,
+        egress: None,
+    };
+    tokio::select! {
+        stopped = axum::serve(socket, app) => panic!("the controller stopped: {stopped:?}"),
+        withdrawn = link.withdraw(&ticket, || Ok(None)) => withdrawn.unwrap(),
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    assert!(lines.lock().unwrap().is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_outage_is_waited_out_and_told_once() {
     let client = client();

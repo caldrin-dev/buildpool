@@ -185,10 +185,19 @@ fn exit_code(report: &PullReport) -> Result<u8> {
 pub(super) async fn cancel(client: &PullClient, state: &Path, id: i64) -> Result<()> {
     let job = PullJob::open(client, state, id)?;
     let accepted = job.cancel(client).await?;
+    let status = job.status(client).await.with_context(|| {
+        if accepted {
+            format!(
+                "the controller accepted the cancellation of job {id}, but its state is unknown"
+            )
+        } else {
+            format!("the controller did not cancel job {id}, and its state is unknown")
+        }
+    })?;
     print_json(&serde_json::json!({
         "id": id,
         "accepted": accepted,
-        "status": job.status(client).await?,
+        "status": status,
     }))
 }
 

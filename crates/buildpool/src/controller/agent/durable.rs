@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fmt,
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::{self, Read},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
@@ -575,15 +575,9 @@ impl Key {
     /// Free the key if it still names `handle`. A concurrent submitter may have
     /// freed and claimed it since the caller looked, and its claim must stay,
     /// or one key could start two jobs. A claim never replaces a record, so it
-    /// is enough that releases exclude each other.
+    /// is enough that removals exclude each other.
     fn release(&self, handle: &str) -> Result<()> {
-        let _releasing = FileLock::wait(
-            File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(self.root.join("keys.lock"))?,
-        )?;
+        let _removing = FileLock::wait(removals(&self.root)?)?;
         if self.record()?.is_some_and(|record| record.handle == handle) {
             fs::remove_file(&self.path)?;
         }
@@ -614,12 +608,29 @@ impl Key {
     }
 }
 
-/// Drop key records whose entry the reaper has removed.
+/// The file that whoever removes a key record locks, from reading the record
+/// until it is gone. The lock ends with the process that holds it.
+fn removals(root: &Path) -> io::Result<File> {
+    File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("keys.lock"))
+}
+
+/// Drop key records whose entry the reaper has removed. This leaves them for
+/// the next round while a submitter releases a key, so that a submitter that
+/// was stopped then cannot hold up the agent.
 pub(super) fn reap_keys(root: &Path) -> Result<()> {
     let entries = match fs::read_dir(root.join("keys")) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
+    };
+    let _removing = match FileLock::acquire(removals(root)?) {
+        Ok(lock) => lock,
+        Err(TryLockError::WouldBlock) => return Ok(()),
+        Err(TryLockError::Error(error)) => return Err(error.into()),
     };
     for entry in entries {
         let path = entry?.path();
