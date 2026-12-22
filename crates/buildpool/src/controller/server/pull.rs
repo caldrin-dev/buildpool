@@ -65,7 +65,7 @@ impl Identity {
 }
 
 pub(super) struct Bound {
-    socket: TcpListener,
+    pub(super) socket: TcpListener,
     workers: Vec<Arc<Identity>>,
 }
 
