@@ -71,17 +71,25 @@ fi
 # The trap never aborts itself, so a failing cleanup step does not hide the
 # original exit status.
 egress_download=
-remove_engines() {
+# Dagger marks its cache clean only when it shuts down in order. After a kill,
+# the next start wipes the whole build cache before it opens its port. An idle
+# stop takes about 8 of Docker's default 10 seconds, so allow more. Docker's own
+# stop limit (TimeoutStopSec below) must stay longer than this.
+engine_stop_seconds=120
+engines=()
+stop_engines() {
   local containers
-  local -a slot_containers
-  containers=$(docker ps -aq --filter label=buildpool.slot-engine=true) || return
+  engines=()
+  containers=$(docker ps -aq --filter 'name=^/?dagger-engine(-slot-[0-9]+)?$') || return
   if [[ -n "$containers" ]]; then
-    mapfile -t slot_containers <<<"$containers"
-    docker rm -f "${slot_containers[@]}" || return
+    mapfile -t engines <<<"$containers"
+    docker stop -t "$engine_stop_seconds" "${engines[@]}"
   fi
-  if docker container inspect dagger-engine >/dev/null 2>&1; then
-    docker rm -f dagger-engine
-  fi
+}
+
+remove_engines() {
+  stop_engines || return
+  if ((${#engines[@]})); then docker rm "${engines[@]}"; fi
 }
 
 cleanup_on_failure() {
@@ -203,6 +211,9 @@ cat >/etc/systemd/system/docker.service.d/buildpool.conf <<'EOF'
 [Unit]
 Requires=buildpool-firewall.service
 After=buildpool-firewall.service
+
+[Service]
+TimeoutStopSec=150
 EOF
 
 cat >/etc/systemd/system/buildpool-egress.service <<'EOF'
@@ -349,6 +360,9 @@ withdraw_slot_forwards() {
 }
 withdraw_slot_forwards /etc/buildpool/tailscale-worker.env
 
+# Restarting Docker stops the engines with the timeout they were created with,
+# which is too short on workers from an older bootstrap. Stop them first.
+if systemctl is-active --quiet docker.service; then stop_engines; fi
 # A controlled reapply can follow a recent Docker start or rollback.
 systemctl reset-failed docker.service docker.socket
 systemctl restart docker
@@ -393,9 +407,14 @@ verify_slot_limits() {
   fi
 }
 
+# Network namespaces and their address leases end with the container, so keep
+# their records in tmpfs. On disk they outlive a kill or power loss, and two of
+# those use up a slot's /24, after which its engine cannot start.
+engine_options=(--privileged --network host --restart unless-stopped
+  --stop-timeout "$engine_stop_seconds" --tmpfs /var/lib/cni --tmpfs /var/lib/dagger/net)
 if [[ -z "$slot_count" ]]; then
-  docker run -d --name dagger-engine --privileged --network host \
-    --restart unless-stopped -v dagger-engine-cache:/var/lib/dagger \
+  docker run -d --name dagger-engine "${engine_options[@]}" \
+    -v dagger-engine-cache:/var/lib/dagger \
     "$ENGINE_IMAGE" \
     --addr "tcp://127.0.0.1:$engine_port" --network-name dagger --network-cidr 10.87.0.0/16
 else
@@ -422,7 +441,7 @@ EOF
     allocation=("${cpu_ids[@]:host_cpus+index*slot_cpus:slot_cpus}")
     cpuset=$(IFS=,; printf '%s' "${allocation[*]}")
     docker run -d --name "$name" --label buildpool.slot-engine=true \
-      --privileged --network host --cgroupns private --restart unless-stopped \
+      "${engine_options[@]}" --cgroupns private \
       --cpus "$slot_cpus" --cpuset-cpus "$cpuset" \
       --memory "${slot_memory}m" --memory-swap "${slot_memory}m" \
       --env "_EXPERIMENTAL_DAGGER_ENGINE_NAME=buildpool-slot-$number-c$slot_cpus-m$slot_memory" \
