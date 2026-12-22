@@ -359,6 +359,16 @@ async fn cancel(
     )))
 }
 
+/// Refuses a poll that reaches a stopping controller. An empty answer would be
+/// final, but an earlier try of the same poll may have leased a job. The agent
+/// repeats an unanswered poll until the next controller answers it.
+fn stopping() -> ApiError {
+    ApiError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "controller is stopping".into(),
+    )
+}
+
 async fn poll(
     State(app): State<App>,
     Extension(id): Principal,
@@ -391,7 +401,7 @@ async fn poll(
         .run(move |db| {
             let limit = state.max_in_flight.lock().map_err(|_| unavailable())?;
             if state.shutdown.is_cancelled() {
-                return Ok(Json(None));
+                return Err(stopping());
             }
             let admission = Admission {
                 limit: limit.get(),

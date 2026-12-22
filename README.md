@@ -426,8 +426,12 @@ controller restarts again before the agent renews, the 30 seconds continue from
 the first start. A reboot begins them again. The slots are freed earlier when
 the leased instance is found gone or a Spot interruption notice arrives for it.
 
-A stopping controller assigns nothing, but keeps answering agents and ending
-expired leases until its own jobs have ended.
+A stopping controller assigns nothing, but keeps renewing and completing leases
+and ending expired ones until its own jobs have ended. It answers a poll for
+work with status 503. The agent then repeats that poll until the new process
+answers, so it also gets a job whose first answer was lost. A v0.13.0 agent
+exits after two failed polls, as in any outage, and its supervisor must restart
+it.
 
 v0.13.0 and older free every leased slot when they start, even while an agent
 still runs its job. Pause and wait for `safe_to_stop` before rolling back to

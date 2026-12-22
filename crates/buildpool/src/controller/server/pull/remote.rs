@@ -1,6 +1,9 @@
 //! Claims of AWS identities: the controller leases an EC2 slot and the agent
 //! drives its engine.
-use super::super::{ApiResult, StateData, unavailable};
+use super::{
+    super::{ApiResult, StateData, unavailable},
+    stopping,
+};
 use crate::{
     Pool,
     controller::{
@@ -23,7 +26,7 @@ pub(super) fn claim(
     caller_gone: CancellationToken,
 ) -> ApiResult<Option<Lease>> {
     if app.shutdown.is_cancelled() {
-        return Ok(None);
+        return Err(stopping());
     }
     // The oldest ticket's own market and age decide the offers, so a ticket
     // that waited past a fleet's fallback delay is offered On-Demand capacity.
@@ -38,7 +41,7 @@ pub(super) fn claim(
     let mut lease = {
         let limit = app.max_in_flight.lock().map_err(|_| unavailable())?;
         if app.shutdown.is_cancelled() {
-            return Ok(None);
+            return Err(stopping());
         }
         let waiting = waiting
             .as_ref()

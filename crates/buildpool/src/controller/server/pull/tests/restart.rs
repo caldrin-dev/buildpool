@@ -139,6 +139,23 @@ async fn a_stopping_controller_still_ends_expired_leases() {
 }
 
 #[tokio::test]
+async fn a_stopping_controller_leaves_polls_to_its_successor() {
+    for placement in [Placement::Local, Placement::Aws] {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_state(dir.path());
+        app.shutdown.cancel();
+        let request = Poll {
+            remote: placement == Placement::Aws,
+            ..poll("3")
+        };
+        let identity = Extension(super::stall::identity(placement));
+        let answer = super::super::poll(State(app), identity, Json(request)).await;
+        let ApiError(status, _) = answer.err().unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+}
+
+#[tokio::test]
 async fn a_lease_is_renewed_while_the_controller_stops_and_by_its_successor() {
     let dir = tempfile::tempdir().unwrap();
     let (url, admin, token, stop, controller) = start(dir.path()).await;
@@ -157,13 +174,19 @@ async fn a_lease_is_renewed_while_the_controller_stops_and_by_its_successor() {
         "a submitter sees its job go on"
     );
     submitter.submit(&ticket("5")).await.unwrap();
-    assert!(worker.poll(&poll("6")).await.unwrap().is_none());
+    // An agent that lost the answer to its poll must not take this one for it.
+    for session in ["3", "6"] {
+        let error = worker.poll(&poll(session)).await.unwrap_err();
+        assert!(crate::controller::pull::unanswered(&error), "{error:#}");
+    }
     held.write_all(b"{}").await.unwrap();
     timeout(LIMIT, controller).await.unwrap().unwrap().unwrap();
     assert!(worker.renew(&lease).await.is_err());
 
     let (url, _, _, stop, controller) = start(dir.path()).await;
     let (worker, submitter) = (client(&url, "a"), client(&url, "b"));
+    let recovered = worker.poll(&poll("3")).await.unwrap();
+    assert_eq!(recovered.as_ref(), Some(&lease));
     assert!(worker.renew(&lease).await.unwrap());
     // Another agent process cannot take the slot from the running job.
     assert!(worker.poll(&poll("7")).await.unwrap().is_none());

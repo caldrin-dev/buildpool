@@ -11,7 +11,7 @@ use std::{num::NonZeroUsize, time::Duration};
 
 const LIMIT: Duration = Duration::from_secs(5);
 
-fn identity(placement: Placement) -> Arc<Identity> {
+pub(super) fn identity(placement: Placement) -> Arc<Identity> {
     let mut identity = policy().workers.remove(0);
     identity.name = format!("pull:{}", identity.name);
     identity.placement = placement;

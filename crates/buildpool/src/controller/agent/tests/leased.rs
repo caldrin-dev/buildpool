@@ -432,6 +432,41 @@ async fn a_finished_job_is_reported_if_the_agent_stops_while_its_session_closes(
 }
 
 #[tokio::test]
+async fn a_finished_job_whose_lease_is_lost_while_its_session_closes_is_refused() -> Result<()> {
+    let closing = ": >\"${0%/*}/closing\"\nexec sleep 60";
+    let mut scene = Scene::working(Run::Exits(17), closing).await?;
+    // Only the lost lease ends the wait for the session within the test's time.
+    let pool = &mut scene.pool;
+    pool.limit_closing(Duration::from_millis(100), Duration::from_secs(600));
+    let marker = scene.root.join("closing");
+    let stop = CancellationToken::new();
+    let signal = stop.clone();
+    let completed = Arc::new(Mutex::new(Vec::new()));
+    let received = completed.clone();
+    let served = scene.serve(&stop, move |call, number| match call {
+        Call::Poll if number == 0 => Ok(true),
+        // The agent goes on to its next poll.
+        Call::Poll => {
+            signal.cancel();
+            Ok(false)
+        }
+        Call::Renew => Ok(!marker.exists()),
+        Call::Complete(completion) => {
+            received.lock().unwrap().push(completion.exit_code);
+            Ok(false)
+        }
+    });
+    served.await?;
+    // The command did end, and only the controller knows that it is too late.
+    assert_eq!(*completed.lock().unwrap(), [Some(17)]);
+    assert!(!spool::acknowledged(scene.pending.dir()));
+    // The slot is free for the next job.
+    let pool = &scene.pool;
+    assert!(pool.reserve_local(local(pool)?, 1)?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_agent_whose_credential_is_denied_ends() -> Result<()> {
     let scene = Scene::working(Run::Fails, "exit 0").await?;
     let denied = Err(StatusCode::UNAUTHORIZED);
