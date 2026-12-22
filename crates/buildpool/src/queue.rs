@@ -2,7 +2,7 @@ use crate::{Attempt, Provider, controller::Database, dagger::LogTarget, history,
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
+    fs,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -47,7 +47,7 @@ enum Storage {
     Files {
         root: std::path::PathBuf,
         dir: TempDir,
-        _alive: File,
+        _alive: slots::FileLock,
     },
     Sqlite {
         database: Database,

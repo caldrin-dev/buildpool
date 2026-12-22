@@ -20,18 +20,47 @@ pub struct Slot {
     _lease: Lease,
 }
 
-// A concurrent fork can retain both file descriptions until exec. Explicitly
-// unlock when the executor and receipt handler have both released ownership.
-pub(crate) struct LocalLocks(File, File);
+/// An advisory file lock that ends when this value is dropped.
+///
+/// The lock belongs to the open file description, which a child process shares
+/// from fork until exec. Closing our descriptor is therefore not enough: a
+/// child started by another thread would keep the lock a little longer.
+pub(crate) struct FileLock(File);
 
-impl Drop for LocalLocks {
+impl FileLock {
+    /// Locks an open file exclusively, without waiting.
+    pub(crate) fn acquire(file: File) -> Result<Self, TryLockError> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+
+    /// Locks an open file exclusively, waiting for the current holder.
+    pub(crate) fn wait(file: File) -> std::io::Result<Self> {
+        file.lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for FileLock {
     fn drop(&mut self) {
-        for file in [&self.0, &self.1] {
-            if let Err(error) = file.unlock() {
-                eprintln!("buildpool: releasing local worker lock failed: {error}");
-            }
+        if let Err(error) = self.0.unlock() {
+            eprintln!("buildpool: releasing file lock failed: {error}");
         }
     }
+}
+
+#[cfg(test)]
+impl FileLock {
+    /// The descriptor a child process holds between fork and exec.
+    pub(crate) fn inherited_by_child(&self) -> File {
+        self.0.try_clone().unwrap()
+    }
+}
+
+/// Held until the executor and receipt handler have both released ownership.
+pub(crate) struct LocalLocks {
+    _slot: FileLock,
+    _gate: FileLock,
 }
 
 impl Slot {
@@ -83,7 +112,7 @@ impl Drop for Lease {
 }
 
 pub(crate) enum Exclusive {
-    File { _guard: File },
+    File { _guard: FileLock },
     Sqlite { database: Database, name: String },
 }
 
@@ -112,7 +141,7 @@ impl Slots {
     pub(crate) fn exclusive(&self, name: &str) -> Result<Option<Exclusive>> {
         match self {
             Self::Files(dir) => Ok(lock(&dir.join(format!("{name}.gate")), false)?
-                .map(|file| Exclusive::File { _guard: file })),
+                .map(|guard| Exclusive::File { _guard: guard })),
             Self::Sqlite(database) => Ok(database.gate(name)?.then(|| Exclusive::Sqlite {
                 database: database.clone(),
                 name: name.into(),
@@ -258,7 +287,7 @@ impl Slots {
                     if excluded.contains(&number) {
                         continue;
                     }
-                    if let Some(file) = lock(&slot_path(dir, worker, number), false)? {
+                    if let Some(slot) = lock(&slot_path(dir, worker, number), false)? {
                         if self.quarantine_path(worker, number)?.try_exists()? {
                             continue;
                         }
@@ -273,7 +302,10 @@ impl Slots {
                             worker: worker.clone(),
                             number,
                             _lease: Lease::Files {
-                                locks: Arc::new(LocalLocks(file, gate)),
+                                locks: Arc::new(LocalLocks {
+                                    _slot: slot,
+                                    _gate: gate,
+                                }),
                                 activity,
                             },
                         }));
@@ -405,14 +437,14 @@ pub(crate) fn open(path: &Path) -> Result<File> {
         .with_context(|| format!("opening {}", path.display()))
 }
 
-pub(crate) fn lock(path: &Path, shared: bool) -> Result<Option<File>> {
+pub(crate) fn lock(path: &Path, shared: bool) -> Result<Option<FileLock>> {
     let file = open(path)?;
     match if shared {
         file.try_lock_shared()
     } else {
         file.try_lock()
     } {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(FileLock(file))),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(error)) => {
             Err(error).with_context(|| format!("locking {}", path.display()))
@@ -451,14 +483,19 @@ mod tests {
         // bp-0jo.3: fork inherits these descriptions until exec. An unrelated
         // child must not delay slot reuse after the last intentional holder.
         let receipt = first.hold_until_receipt().unwrap();
-        let _inherited_slot = receipt.0.try_clone().unwrap();
-        let _inherited_gate = receipt.1.try_clone().unwrap();
+        let _inherited_slot = receipt._slot.inherited_by_child();
+        let _inherited_gate = receipt._gate.inherited_by_child();
         drop(first);
         assert!(second_pool.try_acquire(&worker).unwrap().is_none());
         drop(receipt);
         assert_eq!(second_pool.try_acquire(&worker).unwrap().unwrap().number, 1);
         drop(second);
         let gate = first_pool.exclusive(&worker.name).unwrap().unwrap();
+        // bp-cjn: the same holds for the gate that maintenance takes.
+        let Exclusive::File { _guard: guard } = &gate else {
+            panic!("a file pool returned a database gate");
+        };
+        let _inherited_exclusive = guard.inherited_by_child();
         first_pool.mark_retiring(&worker.name).unwrap();
         drop(gate);
         assert!(second_pool.try_acquire(&worker).unwrap().is_none());

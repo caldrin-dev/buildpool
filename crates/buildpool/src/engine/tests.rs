@@ -275,9 +275,7 @@ async fn a_held_tart_slot_leaves_the_other_slot_to_the_scheduler() {
     let held = |slot: u16| {
         let path = home.join(format!("buildpool-slots/buildpool-golden-gate-{slot}.lock"));
         std::fs::write(&path, &clone).unwrap();
-        let lock = std::fs::File::open(path).unwrap();
-        lock.lock().unwrap();
-        lock
+        crate::slots::lock(&path, false).unwrap().unwrap()
     };
     let acquire = |wait| pool.acquire(&macos, &ticket, 1, wait, Duration::from_secs(60), false);
 
