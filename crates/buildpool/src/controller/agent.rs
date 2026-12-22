@@ -4,8 +4,8 @@ use super::{
     pull::{Completion, LEASE_MS, Lease, LocalTicket, Poll, PullClient},
 };
 use crate::{
-    ContainerSource, JobResult, Pool, Provider, Worker, engine::Placement, queue::Ticket,
-    slots::Slot,
+    ContainerSource, JobResult, Pool, Provider, Worker, egress::LEASED_SETUP, ended::timing_of,
+    engine::Placement, queue::Ticket, slots::Slot,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -33,6 +33,9 @@ mod tests;
 pub use durable::{KeyConflict, PullJob, RETENTION, submit_durable};
 pub(crate) use logs::append_log;
 pub use report::{PullOutcome, PullReport, PullStatus};
+
+/// How often an agent renews the lease of the job it runs.
+const RENEWAL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { LEASE_MS / 6 });
 
 fn random_id() -> Result<String> {
     let mut bytes = [0_u8; 32];
@@ -112,7 +115,14 @@ fn admit(pool: &Pool, submission: Submission) -> Result<(Submission, String, u64
         options.timeout <= Duration::from_secs(86_400),
         "local timeout exceeds one day"
     );
-    let budget = options.wait_for_slot + options.timeout + Duration::from_secs(60);
+    // A job may get its AWS slot at its queue deadline and then wait for the
+    // engine to start, before its own timeout begins.
+    let setup = if worker.leases_aws() {
+        LEASED_SETUP
+    } else {
+        Duration::ZERO
+    };
+    let budget = options.wait_for_slot + setup + options.timeout + Duration::from_secs(60);
     pool.prepare_for(&mut submission.job, options, worker.leases_aws())?;
     Ok((submission, platform, wait_ms, budget))
 }
@@ -346,7 +356,7 @@ async fn assigned(
     };
     let monitor = async {
         loop {
-            sleep(Duration::from_millis(LEASE_MS / 6)).await;
+            sleep(RENEWAL).await;
             let start = crate::queue::now_ms();
             let previous = last.load(Ordering::Relaxed);
             if !fresh(previous)
@@ -360,7 +370,7 @@ async fn assigned(
             last.store(start, Ordering::Relaxed);
         }
     };
-    let result = {
+    let ended = {
         tokio::pin!(run);
         // macOS monotonic timers may pause during sleep. Fence execution
         // on the first poll after a wall-clock jump in either direction.
@@ -374,18 +384,27 @@ async fn assigned(
             biased;
             () = monitor => {
                 cancellation.cancel();
-                let _ = run.await;
-                None
+                run.await.ok()
             }
-            result = guarded => result.ok().filter(|_| !cancellation.is_cancelled()),
+            result = guarded => result.ok(),
         }
     };
+    // An attempt without a result still reports what it spent, such as the
+    // wait for a leased engine that never started.
+    let timing = match &ended {
+        Some(Ok(result)) => Some(&result.timing),
+        Some(Err(error)) => timing_of(error),
+        None => None,
+    }
+    .cloned()
+    .unwrap_or_default();
+    let result = ended.filter(|_| !cancellation.is_cancelled());
     let staged = result.is_some();
     let result = result.and_then(Result::ok);
     let completion = Completion {
         lease,
         exit_code: result.as_ref().map(|result| result.exit_code),
-        timing: result.map(|result| result.timing).unwrap_or_default(),
+        timing,
     };
     let accepted = match client.complete(&completion).await {
         Ok(accepted) => accepted,
