@@ -184,12 +184,15 @@ impl<R: Resolve, C: Connect> Proxy<R, C> {
         let peers = Arc::new(PeerCounts::default());
         let peer_log = RefusalLog::new();
         let total_log = RefusalLog::new();
+        let accept_log = RefusalLog::new();
         loop {
             let (stream, peer) = match listener.accept().await {
                 Ok(accepted) => accepted,
                 Err(error) => {
                     // Usually out of file descriptors: back off instead of spinning.
-                    eprintln!("buildpool-egress: accept failed: {}", error.kind());
+                    if accept_log.due() {
+                        eprintln!("buildpool-egress: accept failed: {}", error.kind());
+                    }
                     sleep(Duration::from_millis(50)).await;
                     continue;
                 }

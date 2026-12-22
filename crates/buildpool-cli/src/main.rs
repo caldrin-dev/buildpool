@@ -16,6 +16,7 @@ use std::{
 
 mod ci;
 mod logs;
+mod manage;
 mod output;
 use output::{print_job_timings, print_json, print_result};
 mod pull;
@@ -374,6 +375,7 @@ async fn run(cli: Cli) -> Result<u8> {
             return logs::run(&logs::Source::Controller(&remote()?), options).await;
         }
         Action::Worker { slot } => {
+            buildpool::log::timestamps();
             controller::agent::serve(
                 &pull::client(cli.server.as_deref(), "BUILDPOOL_WORKER_TOKEN")?,
                 &local()?,
@@ -392,6 +394,7 @@ async fn run(cli: Cli) -> Result<u8> {
             startup_pause_file,
             pull_policy,
         } => {
+            buildpool::log::timestamps();
             let initial_config = match std::fs::read_to_string(&cli.config) {
                 Ok(config) => config,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
@@ -580,20 +583,8 @@ async fn run(cli: Cli) -> Result<u8> {
                 );
                 return Ok(0);
             }
-            let mut interval = tokio::time::interval(Duration::from_secs(interval_seconds));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let interrupt = tokio::signal::ctrl_c();
-            tokio::pin!(interrupt);
-            loop {
-                tokio::select! {
-                    signal = &mut interrupt => { signal?; return Ok(0); }
-                    _ = interval.tick() => {
-                        if let Err(error) = pool.reconcile().await {
-                            eprintln!("buildpool: AWS reconciliation failed: {error:#}");
-                        }
-                    }
-                }
-            }
+            manage::run(&pool, Duration::from_secs(interval_seconds)).await?;
+            Ok(0)
         }
         Action::Stats {
             since_seconds,
@@ -800,7 +791,7 @@ fn main() -> ExitCode {
     match runtime.and_then(|runtime| runtime.block_on(run(Cli::parse()))) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("buildpool: {error:#}");
+            buildpool::log_line!("buildpool: {error:#}");
             ExitCode::from(125)
         }
     }

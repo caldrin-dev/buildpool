@@ -2,6 +2,7 @@
 use super::{App, StateData, observer, prepare};
 use crate::{
     controller::{Database, database::Claimed},
+    log::Failures,
     queue::{Ticket, now_ms},
 };
 use anyhow::{Context, Result};
@@ -56,14 +57,13 @@ const TICK: Duration = Duration::from_millis(250);
 pub(super) async fn expire_while_stopping(state: &App, stop: &CancellationToken) {
     state.shutdown.cancelled().await;
     let mut tick = tokio::time::interval(TICK);
+    let mut expiry = Failures::new("buildpool: expiring pull leases", "failed");
     loop {
         tokio::select! {
             _ = stop.cancelled() => return,
             _ = tick.tick() => {}
         }
-        if let Err(error) = state.database.run(|db| db.expire_pull(now_ms)).await {
-            eprintln!("buildpool: expiring pull leases failed: {error:#}");
-        }
+        expiry.report(&state.database.run(|db| db.expire_pull(now_ms)).await);
     }
 }
 
@@ -140,18 +140,18 @@ async fn execute(
 async fn reconcile(state: App, database: &Database) {
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut expiry = Failures::new("buildpool: expiring queued Spot jobs", "failed");
+    let mut reconciliation = Failures::new("buildpool: controller reconciliation", "failed");
     loop {
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = tick.tick() => {}
         }
-        if let Err(error) = database.expire_queued_spot(now_ms()) {
-            eprintln!("buildpool: expiring queued Spot jobs failed: {error:#}");
-        }
+        expiry.report(&database.expire_queued_spot(now_ms()));
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             result = async { state.pool.read().await.reconcile().await } =>
-                if let Err(error) = result { eprintln!("buildpool: controller reconciliation failed: {error:#}"); }
+                reconciliation.report(&result),
         }
     }
 }

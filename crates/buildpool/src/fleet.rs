@@ -584,10 +584,10 @@ pub(crate) async fn refresh(
 /// so a queue that stays unreadable does not log on every pass.
 fn log_changed_problems(previous: &[String], current: &[String]) {
     for problem in changed_problems(previous, current) {
-        eprintln!("buildpool: controller reconciliation failed for {problem}");
+        crate::log_line!("buildpool: controller reconciliation failed for {problem}");
     }
     if current.is_empty() && !previous.is_empty() {
-        eprintln!("buildpool: every interruption queue is readable again");
+        crate::log_line!("buildpool: every interruption queue is readable again");
     }
 }
 
