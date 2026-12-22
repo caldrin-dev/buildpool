@@ -56,6 +56,21 @@ fn fixture() -> Result<tempfile::TempDir> {
 }
 
 #[test]
+fn a_snapshot_nobody_waits_for_is_abandoned() -> Result<()> {
+    let tmp = fixture()?;
+    let root = tmp.path().canonicalize()?;
+    let spool = spool::root(&root)?;
+    let stop = CancellationToken::new();
+    stop.cancel();
+    let platform = "linux/arm64".into();
+    let staged = spool::Pending::stage(&spool, submission(&root), platform, 60_000, false, &stop);
+    let error = staged.err().context("went on")?;
+    assert_eq!(error.to_string(), "the submission was interrupted");
+    assert!(spool::entries(&spool)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn local_authorization_binds_snapshot_and_job_once() -> Result<()> {
     let tmp = fixture()?;
     let root = tmp.path().canonicalize()?;

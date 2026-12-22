@@ -80,7 +80,7 @@ async fn an_undelivered_cancellation_names_a_keyed_job_that_may_run() -> Result<
 }
 
 #[test]
-fn an_interruption_while_the_source_is_copied_ends_the_submission_and_the_copy() -> Result<()> {
+fn an_interruption_while_the_source_is_copied_ends_the_submission() -> Result<()> {
     // The copy cannot end before the interruption: another task holds the only
     // thread it may run on.
     let runtime = tokio::runtime::Builder::new_current_thread()
