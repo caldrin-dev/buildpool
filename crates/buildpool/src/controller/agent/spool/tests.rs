@@ -1,6 +1,33 @@
 use super::*;
 use std::os::unix::process::ExitStatusExt;
 
+/// Runs `script`, which says "ready", and ends it. Returns what else it said.
+fn ended(script: &str, limit: Duration) -> Result<String> {
+    let mut copy = Command::new("sh")
+        .args(["-c", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut said = copy.stdout.take().context("piped")?;
+    let mut ready = [0; 6];
+    said.read_exact(&mut ready)?;
+    end(&mut copy, limit)?;
+    assert!(copy.try_wait()?.is_some());
+    let mut rest = String::new();
+    said.read_to_string(&mut rest)?;
+    Ok(rest)
+}
+
+#[test]
+fn an_unwanted_copy_may_stop_its_children_before_it_is_killed() -> Result<()> {
+    let wait = "echo ready; while :; do sleep 0.01; done";
+    let willing = format!("trap 'echo cleaned; exit' TERM; {wait}");
+    assert_eq!(ended(&willing, Duration::from_secs(120))?, "cleaned\n");
+    let deaf = format!("trap '' TERM; {wait}");
+    assert_eq!(ended(&deaf, Duration::from_millis(20))?, "");
+    Ok(())
+}
+
 #[test]
 fn a_failed_snapshot_reports_rsyncs_status_and_error() -> Result<()> {
     let tmp = tempfile::tempdir()?;

@@ -8,6 +8,7 @@ use crate::{
     egress::LEASED_SETUP,
     ended::{Unclosed, timing_of},
     engine::Placement,
+    log::Failures,
     queue::Ticket,
     slots::{FileLock, Slot},
 };
@@ -267,6 +268,7 @@ pub(super) async fn serve_on(
     let stopping = CancellationToken::new();
     let mut gate = engine_gate::EngineGate::new(worker);
     let mut cleanup = Instant::now();
+    let mut reaping = Failures::new("buildpool: removing old local jobs", "failed");
     let mut outage = outage::Outage::new();
     // A poll that got no answer may have leased a job. Repeating that same
     // poll recovers the lease, and a new one could not.
@@ -274,8 +276,10 @@ pub(super) async fn serve_on(
     tokio::pin!(shutdown);
     loop {
         if Instant::now() >= cleanup {
-            let paths = [root.clone(), durable.clone()];
-            spawn_blocking(move || paths.iter().try_for_each(|path| spool::reap(path))).await??;
+            let (root, durable) = (root.clone(), durable.clone());
+            let reaped =
+                spawn_blocking(move || spool::reap(&root).and(durable::reap(&durable))).await?;
+            reaping.report(&reaped);
             cleanup = Instant::now() + Duration::from_secs(60);
         }
         let next = async {

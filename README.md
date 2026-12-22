@@ -272,9 +272,9 @@ no job that ran when the controller went away can still end with a result.
 - A detached or keyed job stays as it is. `jobs watch --pull --json` reports
   `status` `unknown` and `outcome` `infrastructure`. Watch the job again, or
   submit it again with the same key. If the job number never reached this Mac and
-  the job ended without being started, because no agent waits longer than 30
-  seconds for that number, the same key starts a new job. A job that was
-  cancelled keeps its key.
+  the job ended without being started, for example because no agent waits longer
+  than 30 seconds for that number or because its queue deadline passed, the same
+  key starts a new job. A job that was cancelled keeps its key.
 
 Interrupting `run --pull` stops the wait for the job at once, also during an
 outage. The command then goes on trying to deliver the cancellation until the 60

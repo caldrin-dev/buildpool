@@ -514,6 +514,28 @@ fn only_abandoned_spools_are_reclaimed() -> Result<()> {
     Ok(())
 }
 
+/// A removal that was cut short may already have removed the lock files.
+#[test]
+fn what_is_left_of_a_spool_without_its_lock_files_is_reclaimed() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = spool::root(tmp.path())?;
+    let [neither, executed, fresh] = ["a", "b", "c"].map(|name| root.join(name.repeat(64)));
+    for dir in [&neither, &executed, &fresh] {
+        fs::create_dir_all(dir.join("source"))?;
+    }
+    let executing = FileLock::acquire(File::create_new(executed.join("executing"))?)?;
+    for dir in [&neither, &executed] {
+        File::open(dir)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+    }
+    spool::reap(&root)?;
+    assert!(!neither.exists());
+    assert!(executed.exists() && fresh.exists());
+    drop(executing);
+    spool::reap(&root)?;
+    assert!(!executed.exists() && fresh.exists());
+    Ok(())
+}
+
 /// A loopback controller that answers every poll with "no work" and counts them.
 async fn counting_controller() -> Result<(PullClient, Arc<AtomicU64>)> {
     use tokio::{

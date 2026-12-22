@@ -240,17 +240,6 @@ impl PullJob {
         accepted.with_context(|| format!("job {} was not cancelled and may still run", self.id))
     }
 
-    /// Whether the job ended by itself before any agent started it. Its command
-    /// cannot run any more then: an agent records that it takes a job, and
-    /// starts it only if the controller confirms its lease after that.
-    async fn never_ran(&self, link: &Link<'_>) -> bool {
-        // The caller learns the state of the job from its own requests if it
-        // cannot be read here.
-        let status = link.status(&self.ticket).await;
-        status.is_ok_and(|status| matches!(status.as_str(), "failed" | "interrupted"))
-            && !spool::consumed(&self.dir)
-    }
-
     /// The same page contract as the controller's job log endpoint. A page is
     /// complete once the job is terminal and no executor still writes.
     pub async fn logs(&self, client: &PullClient, after: i64) -> Result<LogPage> {
@@ -392,33 +381,59 @@ struct Request<'a> {
 struct Entry {
     dir: PathBuf,
     key: Option<Key>,
-    /// Another call with the same key made the entry.
-    replayed: bool,
 }
 
 impl Request<'_> {
     /// Submits the job of the request's entry and binds its number. `sent` is
     /// the entry whose ticket the controller may have seen.
     async fn submit(&self, link: &Link<'_>, sent: &Mutex<Option<PathBuf>>) -> Result<PullJob> {
-        let submit = async |dir: PathBuf| {
-            *sent.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir.clone());
-            number(link, dir).await
-        };
-        let Entry { dir, key, replayed } = self.entry().await?;
-        let numbered = spool::bound(&dir)?.is_some();
-        let job = submit(dir).await?;
-        // An agent gives up on a job whose number does not arrive in time. If
-        // that happened before anyone learned the number, the key must not
-        // stay with a job that ended without a run.
-        if let Some(key) = key
-            && !numbered
-            && (replayed || link.faltered())
-            && job.never_ran(link).await
-        {
-            key.release(&job.ticket.handle)?;
-            return submit(self.entry().await?.dir).await;
+        // A second entry only follows one whose job can never run any more.
+        for last in [false, true] {
+            let entry = self.entry().await?;
+            *sent.lock().unwrap_or_else(PoisonError::into_inner) = Some(entry.dir.clone());
+            if let Some(job) = self.number(link, entry, last).await? {
+                return Ok(job);
+            }
+            taken(sent);
         }
-        Ok(job)
+        bail!("the number of the job arrived too late, and the job will not run; submit it again")
+    }
+
+    /// Submit an entry's ticket (idempotent by handle) and bind its number,
+    /// without which no agent starts the job. `None` if it must stay without
+    /// one, because the entry expired or its key was given to another.
+    async fn number(&self, link: &Link<'_>, entry: Entry, last: bool) -> Result<Option<PullJob>> {
+        let Entry { dir, key } = entry;
+        if let Some(id) = spool::bound(&dir)? {
+            return PullJob::at(id, dir).map(Some);
+        }
+        let ticket = spool::ticket(&dir)?;
+        let id = link.submit(&ticket).await?;
+        // An agent gives up on a job whose number does not arrive in time. The
+        // key must not stay with a job that ended before anyone here learned
+        // its number. Whoever waits for the job reports a failure to ask.
+        let ended = key.is_some()
+            && !last
+            && link
+                .status(&ticket)
+                .await
+                .is_ok_and(|status| matches!(status.as_str(), "failed" | "interrupted"));
+        let keys = KeysLock::wait(&spool::durable_root(self.state)?).await?;
+        if !spool::replayable(&dir) {
+            return Ok(None);
+        }
+        if let Some(key) = &key {
+            if !key.names(&keys, &ticket.handle)? {
+                return Ok(None);
+            }
+            if ended && spool::bound(&dir)?.is_none() {
+                key.release(&keys, &ticket.handle)?;
+                return Ok(None);
+            }
+        }
+        spool::bind(&dir, ticket.wait_ms, id)?;
+        drop(keys);
+        PullJob::at(id, dir).map(Some)
     }
 
     /// The durable entry of a submission: the one its key names, or a new one.
@@ -438,13 +453,9 @@ impl Request<'_> {
             .map(|key| Key::new(&root, &scope, key, &submission))
             .transpose()?;
         if let Some(named) = &key
-            && let Some(handle) = named.replay()?
+            && let Some(dir) = named.replay(&KeysLock::wait(&root).await?)?
         {
-            return Ok(Entry {
-                dir: root.join(handle),
-                key,
-                replayed: true,
-            });
+            return Ok(Entry { dir, key });
         }
         let (submission, platform, wait_ms, budget) = super::admit(self.pool, submission)?;
         let keep_until = now_ms().saturating_add(u64::try_from((budget + RETENTION).as_millis())?);
@@ -461,24 +472,14 @@ impl Request<'_> {
             Ok::<_, anyhow::Error>(pending)
         })
         .await??;
-        let handle = pending.ticket.handle.clone();
-        let mut entry = Entry {
-            dir: pending.release(),
-            key,
-            replayed: false,
-        };
-        if let Some(key) = &entry.key {
-            match key.claim(&handle) {
-                Ok(None) => {}
-                Ok(Some(winner)) => {
-                    fs::remove_dir_all(&entry.dir)?;
-                    entry.dir = root.join(winner);
-                    entry.replayed = true;
-                }
-                Err(error) => return Err(discard(&entry.dir, error)),
-            }
+        // Until the key names the entry, it goes with `pending`.
+        let mut winner = None;
+        if let Some(key) = &key {
+            let keys = KeysLock::wait(&root).await?;
+            winner = key.claim(&keys, &pending.ticket.handle)?;
         }
-        Ok(entry)
+        let dir = winner.unwrap_or_else(|| pending.release());
+        Ok(Entry { dir, key })
     }
 }
 
@@ -489,18 +490,41 @@ fn discard(dir: &Path, error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// Submit a staged ticket (idempotent by handle) and bind its number.
-async fn number(link: &Link<'_>, dir: PathBuf) -> Result<PullJob> {
-    let ticket = spool::ticket(&dir)?;
-    let id = match spool::bound(&dir)? {
-        Some(id) => id,
-        None => {
-            let id = link.submit(&ticket).await?;
-            spool::bind(&dir, ticket.wait_ms, id)?;
-            id
+/// How often a submitter tries to lock the keys while another process does.
+const LOCK_POLL: Duration = Duration::from_millis(10);
+
+/// The lock on all keys of a spool. Whoever decides which entry a key names,
+/// binds the number of an entry or removes one holds it, and reads what the
+/// decision depends on only then. It ends with the process that holds it.
+struct KeysLock {
+    _lock: FileLock,
+}
+
+impl KeysLock {
+    /// `None` while another process holds the lock.
+    fn acquire(root: &Path) -> Result<Option<Self>> {
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join("keys.lock"))?;
+        match FileLock::acquire(file) {
+            Ok(lock) => Ok(Some(Self { _lock: lock })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error.into()),
         }
-    };
-    PullJob::at(id, dir)
+    }
+
+    /// Waits for the lock without blocking the task, which also has to notice
+    /// an interruption.
+    async fn wait(root: &Path) -> Result<Self> {
+        loop {
+            if let Some(lock) = Self::acquire(root)? {
+                return Ok(lock);
+            }
+            sleep(LOCK_POLL).await;
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -555,37 +579,46 @@ impl Key {
         Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
-    /// The handle a previous identical submission staged, if it is retained.
-    fn replay(&self) -> Result<Option<String>> {
+    fn names(&self, _keys: &KeysLock, handle: &str) -> Result<bool> {
+        Ok(self.record()?.is_some_and(|record| record.handle == handle))
+    }
+
+    /// The entry of a previous identical submission, if its job may still run
+    /// or has ended within its retention. Frees the key of any other entry.
+    fn replay(&self, keys: &KeysLock) -> Result<Option<PathBuf>> {
         let Some(record) = self.record()? else {
             return Ok(None);
         };
         if record.fingerprint != self.fingerprint {
             return Err(KeyConflict.into());
         }
+        ensure!(
+            crate::controller::pull::identifier(&record.handle),
+            "invalid idempotency key record"
+        );
         let dir = self.root.join(&record.handle);
-        if crate::controller::pull::identifier(&record.handle) && spool::retained(&dir) {
-            return Ok(Some(record.handle));
+        if spool::replayable(&dir) {
+            return Ok(Some(dir));
         }
-        // The entry has passed its retention and the reaper owns it.
-        self.release(&record.handle)?;
+        self.release(keys, &record.handle)?;
         Ok(None)
     }
 
-    /// Free the key if it still names `handle`. A concurrent submitter may have
-    /// freed and claimed it since the caller looked, and its claim must stay,
-    /// or one key could start two jobs. A claim never replaces a record, so it
-    /// is enough that removals exclude each other.
-    fn release(&self, handle: &str) -> Result<()> {
-        let _removing = FileLock::wait(removals(&self.root)?)?;
-        if self.record()?.is_some_and(|record| record.handle == handle) {
-            fs::remove_file(&self.path)?;
-        }
-        Ok(())
+    /// Free the key, which names `handle`. No agent starts that job from then
+    /// on, whatever its controller or the clock says later. A crash in between
+    /// leaves an entry that is not [`spool::replayable`], and the next
+    /// submitter frees the key.
+    fn release(&self, _keys: &KeysLock, handle: &str) -> Result<()> {
+        spool::forbid(&self.root.join(handle))?;
+        Ok(fs::remove_file(&self.path)?)
     }
 
-    /// Bind the key to `handle`, or return the handle a concurrent caller bound.
-    fn claim(&self, handle: &str) -> Result<Option<String>> {
+    /// Give the key to the entry `handle`, or return the entry a concurrent
+    /// caller gave it to.
+    fn claim(&self, keys: &KeysLock, handle: &str) -> Result<Option<PathBuf>> {
+        if let Some(winner) = self.replay(keys)? {
+            return Ok(Some(winner));
+        }
         let record = Record {
             handle: handle.into(),
             fingerprint: self.fingerprint.clone(),
@@ -594,49 +627,40 @@ impl Key {
         let mut file = NamedTempFile::new_in(dir)?;
         serde_json::to_writer(file.as_file_mut(), &record)?;
         file.as_file().sync_all()?;
-        match file.persist_noclobber(&self.path) {
-            Ok(_) => {
-                File::open(dir)?.sync_all()?;
-                Ok(None)
-            }
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => self
-                .replay()?
-                .context("idempotency key released concurrently")
-                .map(Some),
-            Err(error) => Err(error.error.into()),
-        }
+        // A v0.13.0 submitter does not take the lock and may claim the key now.
+        file.persist_noclobber(&self.path)
+            .context("claiming the idempotency key; submit again")?;
+        File::open(dir)?.sync_all()?;
+        Ok(None)
     }
 }
 
-/// The file that whoever removes a key record locks, from reading the record
-/// until it is gone. The lock ends with the process that holds it.
-fn removals(root: &Path) -> io::Result<File> {
-    File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(root.join("keys.lock"))
+/// Remove the expired entries of a durable spool, and then the key records
+/// without an entry. While a submitter holds the lock this leaves them for the
+/// next round, so that one that was stopped then cannot hold up the agent.
+pub(super) fn reap(root: &Path) -> Result<()> {
+    let Some(_keys) = KeysLock::acquire(root)? else {
+        return Ok(());
+    };
+    spool::reap(root).and(reap_keys(root))
 }
 
-/// Drop key records whose entry the reaper has removed. This leaves them for
-/// the next round while a submitter releases a key, so that a submitter that
-/// was stopped then cannot hold up the agent.
-pub(super) fn reap_keys(root: &Path) -> Result<()> {
+fn reap_keys(root: &Path) -> Result<()> {
     let entries = match fs::read_dir(root.join("keys")) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    let _removing = match FileLock::acquire(removals(root)?) {
-        Ok(lock) => lock,
-        Err(TryLockError::WouldBlock) => return Ok(()),
-        Err(TryLockError::Error(error)) => return Err(error.into()),
-    };
     for entry in entries {
         let path = entry?.path();
-        let handle = fs::read(&path)
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            // The record may name a job that still runs.
+            Err(error) => return Err(error.into()),
+        };
+        let handle = serde_json::from_slice::<Record>(&bytes)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
             .map(|record| record.handle);
         let live = handle.is_some_and(|handle| {
             crate::controller::pull::identifier(&handle) && root.join(handle).is_dir()

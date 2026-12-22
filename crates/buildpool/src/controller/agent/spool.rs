@@ -11,9 +11,9 @@ use std::{
     io::{self, Read, Seek, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::{NamedTempFile, TempDir};
 use tokio_util::sync::CancellationToken;
@@ -61,6 +61,12 @@ pub(super) fn retained(dir: &Path) -> bool {
         let now = now_ms();
         now <= value.keep_until_ms && (now <= value.bind_by_ms || dir.join("job").is_file())
     })
+}
+
+/// Whether a submitter with the entry's key gets its job. An unbound entry is
+/// only marked as consumed by [`forbid`]. Decide on this under the key lock.
+pub(super) fn replayable(dir: &Path) -> bool {
+    retained(dir) && (dir.join("job").is_file() || !dir.join("consumed").is_file())
 }
 
 /// Detached and keyed entries live in this subdirectory of the spool. Agents
@@ -166,6 +172,29 @@ pub(super) fn locate(root: &Path, durable: &Path, handle: &str) -> PathBuf {
 /// How often staging looks whether its copy has ended or is not wanted any more.
 const COPY_POLL: Duration = Duration::from_millis(10);
 
+/// How long an unwanted copy may take to end by itself.
+const COPY_STOP: Duration = Duration::from_secs(2);
+
+/// Ends a copy. GNU rsync copies in child processes, which it stops on SIGTERM
+/// but cannot on SIGKILL, so that one only follows after `limit`.
+fn end(copy: &mut Child, limit: Duration) -> Result<()> {
+    let id = libc::pid_t::try_from(copy.id())?;
+    // The ID belongs to our child until it has been waited for.
+    unsafe {
+        libc::kill(id, libc::SIGTERM);
+    }
+    let asked = Instant::now();
+    while copy.try_wait()?.is_none() {
+        if asked.elapsed() >= limit {
+            copy.kill()?;
+            copy.wait()?;
+            break;
+        }
+        thread::sleep(COPY_POLL);
+    }
+    Ok(())
+}
+
 /// Fails once the submitter no longer waits for its snapshot.
 fn wanted(stop: &CancellationToken) -> Result<()> {
     ensure!(!stop.is_cancelled(), "the submission was interrupted");
@@ -208,8 +237,7 @@ fn copy_tree(
             break status;
         }
         if let Err(error) = wanted(stop) {
-            copy.kill()?;
-            copy.wait()?;
+            end(&mut copy, COPY_STOP)?;
             return Err(error);
         }
         thread::sleep(COPY_POLL);
@@ -484,9 +512,13 @@ pub(super) fn acknowledged(dir: &Path) -> bool {
     dir.join("accepted").is_file()
 }
 
-/// Whether an agent took the job to start it.
-pub(super) fn consumed(dir: &Path) -> bool {
-    dir.join("consumed").is_file()
+/// Mark the entry as consumed, so that no agent starts its job from now on. An
+/// agent that took the job before, or an entry that is gone, is no error.
+pub(super) fn forbid(dir: &Path) -> Result<()> {
+    match save(dir, "consumed", b"") {
+        Err(_) if dir.join("consumed").is_file() || !dir.try_exists()? => Ok(()),
+        saved => saved,
+    }
 }
 
 /// Whether the executor recorded how the job ended, either a command result
@@ -607,8 +639,16 @@ pub(super) fn alive(dir: &Path) -> bool {
 }
 
 /// A hard-killed submitter cannot run TempDir cleanup. Only remove our
-/// private directories after the submitter and executor locks are both free.
+/// private directories after the submitter and executor locks are both free. A
+/// removal that was cut short may have left the entry without either lock file.
+/// An entry that cannot be removed does not keep the others.
 pub(super) fn reap(root: &Path) -> Result<()> {
+    let free = |lock: &Path| match File::open(lock) {
+        Ok(file) => FileLock::acquire(file).ok().map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    };
+    let mut reaped = Ok(());
     for dir in entries(root)? {
         let Ok(meta) = dir.symlink_metadata() else {
             continue;
@@ -619,20 +659,17 @@ pub(super) fn reap(root: &Path) -> Result<()> {
         {
             continue;
         }
-        let Ok(owner) = File::open(dir.join("alive")) else {
+        let Some(_owner) = free(&dir.join("alive")) else {
             continue;
         };
-        let Ok(_owner) = FileLock::acquire(owner) else {
+        let Some(_active) = free(&dir.join("executing")) else {
             continue;
         };
-        let Ok(active) = File::open(dir.join("executing")) else {
-            continue;
-        };
-        if let Ok(_active) = FileLock::acquire(active) {
-            fs::remove_dir_all(dir)?;
+        if let Err(error) = fs::remove_dir_all(&dir) {
+            reaped = Err(error).with_context(|| format!("removing {}", dir.display()));
         }
     }
-    super::durable::reap_keys(root)
+    reaped
 }
 
 pub(super) fn consume(dir: &Path, ticket: &LocalTicket, id: i64) -> Result<Manifest> {

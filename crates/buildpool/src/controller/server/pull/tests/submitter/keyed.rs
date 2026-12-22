@@ -84,6 +84,67 @@ async fn a_key_is_free_again_if_its_job_ended_unstarted_before_anyone_knew_its_n
     assert_eq!(scene.detach(Some("key-1")).await.unwrap().id(), 2);
 }
 
+/// The time for a job number runs out while one submitter still asks for it, in
+/// an outage or on a Mac that slept, and another one gives the key to a new job.
+#[tokio::test]
+async fn a_number_that_arrives_after_its_key_moved_on_is_not_bound() {
+    let scene = Scene::new().await;
+    scene.ready().await;
+    scene.finish.cancel();
+    let root = scene.state().join("local-jobs/durable");
+    let second = async {
+        scene.front.fails("/v1/local/submit", 1).await;
+        let names = fs::read_dir(&root).unwrap();
+        let handle = names
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .find(|name| identifier(name))
+            .unwrap();
+        let expired = root.join(&handle);
+        let path = expired.join("durable");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        record["bind_by_ms"] = 0.into();
+        fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let moved = async {
+            // While the key moves there is no record for a moment.
+            until(|| {
+                let record = only_record(&root);
+                record.is_some_and(|record| !record.contains(&handle))
+            })
+            .await;
+            scene.start().await
+        };
+        let (job, controller) = tokio::join!(scene.detach(Some("key-1")), moved);
+        (job.unwrap(), controller, expired)
+    };
+    let both = async { tokio::join!(scene.detach(Some("key-1")), second) };
+    let (first, (job, controller, expired)) = timeout(HANG, both).await.unwrap();
+    // Both submitters have the job that the key names now.
+    assert_eq!(first.unwrap().id(), job.id());
+
+    let stop = CancellationToken::new();
+    let ended = async {
+        assert_eq!(job.report(&scene.submitter).await.exit_code, Some(17));
+        let done = |jobs: Vec<(i64, String)>| jobs.iter().all(|(_, status)| status == "failed");
+        until(|| done(controller.jobs())).await;
+        stop.cancel();
+    };
+    timeout(HANG, async { tokio::join!(ended, scene.serve(&stop)) })
+        .await
+        .unwrap();
+    assert_eq!(controller.jobs().len(), 2);
+    for never in ["job", "result"] {
+        assert!(!expired.join(never).exists(), "{never}");
+    }
+}
+
+/// The record of the one key, if there is one.
+fn only_record(root: &Path) -> Option<String> {
+    let mut records = fs::read_dir(root.join("keys")).unwrap();
+    let path = records.next()?.unwrap().path();
+    fs::read_to_string(path).ok()
+}
+
 #[tokio::test]
 async fn a_refused_credential_and_an_unknown_job_end_a_submitter_at_once() {
     let scene = Scene::new().await;

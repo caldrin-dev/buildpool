@@ -30,14 +30,9 @@ pub(super) const OUTAGE_LIMIT: Duration = Duration::from_millis(2 * LEASE_MS);
 const FIRST_PAUSE: Duration = Duration::from_millis(250);
 pub(super) const LONGEST_PAUSE: Duration = Duration::from_secs(1);
 
-/// How long an interrupted submission may still take to reach the controller
-/// before it is cancelled a second time.
-const LATE_SUBMISSION: Duration = Duration::from_secs(1);
-
 struct Silence {
     /// When the first request of the current outage failed.
     since: Option<Instant>,
-    faltered: bool,
     log: Sink,
 }
 
@@ -52,11 +47,7 @@ impl<'a> Link<'a> {
     }
 
     fn with_sink(client: &'a PullClient, log: Sink) -> Self {
-        let silence = Mutex::new(Silence {
-            since: None,
-            faltered: false,
-            log,
-        });
+        let silence = Mutex::new(Silence { since: None, log });
         Self { client, silence }
     }
 
@@ -78,12 +69,6 @@ impl<'a> Link<'a> {
         self.ask(|| self.client.cancel(ticket)).await
     }
 
-    /// Whether any request so far got no answer at first.
-    pub(super) fn faltered(&self) -> bool {
-        let silence = self.silence.lock().unwrap_or_else(PoisonError::into_inner);
-        silence.faltered
-    }
-
     /// Cancels the job of an interrupted submitter. If the controller stays
     /// away, a foreground job and one that is not bound to its number end all
     /// the same, because no agent starts such a job, or keeps it going, without
@@ -94,16 +79,10 @@ impl<'a> Link<'a> {
         ticket: &LocalTicket,
         outlives: impl FnOnce() -> Result<Option<i64>>,
     ) -> Result<()> {
-        let mut answer = self.cancel(ticket).await;
-        if answer.as_ref().is_err_and(not_found) {
-            // The submission that the interruption cut short may still be on
-            // its way, and the controller would then keep the job.
-            sleep(LATE_SUBMISSION).await;
-            answer = self.cancel(ticket).await;
-        }
-        let error = match answer {
+        let error = match self.cancel(ticket).await {
             Ok(_) => return Ok(()),
-            // The submission never reached the controller.
+            // The submission never reached the controller. If it is still on
+            // its way, no agent starts its job without the submitter.
             Err(error) if not_found(&error) => return Ok(()),
             Err(error) => error,
         };
@@ -159,7 +138,6 @@ impl<'a> Link<'a> {
             return since.elapsed();
         }
         silence.since = Some(Instant::now());
-        silence.faltered = true;
         (silence.log)(&format!(
             "buildpool: the controller does not answer, retrying: {error:#}"
         ));
