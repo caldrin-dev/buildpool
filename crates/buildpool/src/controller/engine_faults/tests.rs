@@ -86,7 +86,8 @@ impl Scene {
         let poll = Poll {
             session: format!("s{number}"),
             nonce: "n".into(),
-            slot: 1,
+            // Two agent slots in turn, so that two jobs may overlap.
+            slot: if number.is_multiple_of(2) { 1 } else { 2 },
             platform: PLATFORM.into(),
             remote: true,
         };
