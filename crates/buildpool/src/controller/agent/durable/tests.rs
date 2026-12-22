@@ -44,6 +44,123 @@ async fn a_key_replays_the_same_job_without_resubmitting() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_undelivered_cancellation_names_a_keyed_job_that_may_run() -> Result<()> {
+    let c = controller("running").await?;
+    let away = PullClient::new("http://127.0.0.1:9", &"f".repeat(64))?;
+    let root = spool::durable_root(&c.root)?;
+    let before = now_ms();
+    // Another submitter with the same key learns the number in the outage.
+    let interrupted = async {
+        let dir = loop {
+            let staged = spool::entries(&root).expect("the spool is readable").pop();
+            match staged.filter(|dir| dir.join("durable").is_file()) {
+                Some(dir) => break dir,
+                None => sleep(Duration::from_millis(1)).await,
+            }
+        };
+        sleep(Duration::from_secs(5)).await;
+        // One whole outage and the requests at both of its ends fit in.
+        let bytes = fs::read(dir.join("durable")).expect("a durable entry");
+        let record: serde_json::Value = serde_json::from_slice(&bytes).expect("a record");
+        let wait = spool::ticket(&dir).expect("a ticket").wait_ms;
+        assert!(record["bind_by_ms"].as_u64() >= Some(before + wait + 70_000));
+        spool::bind(&dir, wait, 7).expect("the entry had no number");
+    };
+    let key = "damwick:check-1";
+    let submitted = submit_keyed(&away, &c.pool, &c.root, c.submission(), key, interrupted);
+    let told = "job 7 was not cancelled and may still run: \
+                the controller did not answer for 60 seconds";
+    let error = submitted.await.err().context("cancelled")?;
+    assert!(format!("{error:#}").starts_with(told), "{error:#}");
+    let job = PullJob::open(&away, &c.root, 7)?;
+    let error = job.cancel(&away).await.err().context("cancelled")?;
+    assert!(format!("{error:#}").starts_with(told), "{error:#}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_that_lost_its_key_is_never_started() -> Result<()> {
+    let c = controller("failed").await?;
+    let client = c.client('f')?;
+    let root = spool::durable_root(&c.root)?;
+    // The controller ends the first job before anyone here learned its number.
+    let job = submit_durable(&client, &c.pool, &c.root, c.submission(), KEY, true).await?;
+    assert_eq!(job.id(), 22);
+    let mut entries = spool::entries(&root)?;
+    entries.retain(|dir| *dir != job.dir);
+    let [lost] = &entries[..] else {
+        bail!("expected one other entry: {entries:?}");
+    };
+    // A controller restored from a backup leases that job again, and a
+    // v0.13.0 submitter binds its number whoever has the key.
+    let ticket = spool::ticket(lost)?;
+    spool::bind(lost, ticket.wait_ms, 21)?;
+    assert!(spool::alive(lost));
+    assert!(spool::consume(lost, &ticket, 21).is_err());
+    // A job that an agent took keeps its key, however it ended.
+    spool::consume(&job.dir, &spool::ticket(&job.dir)?, 22)?;
+    let again = submit_durable(&client, &c.pool, &c.root, c.submission(), KEY, true).await?;
+    assert_eq!((again.id(), c.submits.load(Ordering::SeqCst)), (22, 2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_key_whose_release_was_cut_short_is_released_by_the_next_submitter() -> Result<()> {
+    let c = controller("running").await?;
+    let client = c.client('f')?;
+    let first = submit_durable(&client, &c.pool, &c.root, c.submission(), KEY, true).await?;
+    // The submitter was killed after the first of its two steps.
+    fs::remove_file(first.dir.join("job"))?;
+    spool::forbid(&first.dir)?;
+    let second = submit_durable(&client, &c.pool, &c.root, c.submission(), KEY, true).await?;
+    assert_eq!(second.id(), 22);
+    assert_eq!(spool::bound(&first.dir)?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_interruption_ends_the_wait_for_another_process_with_the_lock() -> Result<()> {
+    let c = controller("running").await?;
+    let client = c.client('f')?;
+    let root = spool::durable_root(&c.root)?;
+    let _other = KeysLock::acquire(&root)?.context("locked")?;
+    let shutdown = tokio::task::yield_now();
+    let submitted = submit_keyed(&client, &c.pool, &c.root, c.submission(), "key-1", shutdown);
+    assert!(submitted.await?.is_none());
+    assert_eq!(c.submits.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+fn an_interruption_while_the_source_is_copied_ends_the_submission() -> Result<()> {
+    // The copy cannot end before the interruption: another task holds the only
+    // thread it may run on.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?;
+    runtime.block_on(async {
+        let c = controller("running").await?;
+        let client = c.client('f')?;
+        let (thread, held) = std::sync::mpsc::channel::<()>();
+        let holder = spawn_blocking(move || held.recv());
+        let submission = c.submission();
+        let shutdown = tokio::task::yield_now();
+        let submitted = submit_keyed(&client, &c.pool, &c.root, submission, "key-1", shutdown);
+        // The bound only turns a hang into a failure.
+        let submitted = tokio::time::timeout(Duration::from_secs(120), submitted).await;
+        assert!(submitted.context("waited for the copy")??.is_none());
+        drop(thread);
+        assert!(holder.await?.is_err());
+        // The thread is free again once the copy has ended.
+        spawn_blocking(|| ()).await?;
+        assert_eq!(c.submits.load(Ordering::SeqCst), 0);
+        assert!(spool::entries(&spool::durable_root(&c.root)?)?.is_empty());
+        Ok(())
+    })
+}
+
 #[tokio::test]
 async fn a_key_conflict_is_a_typed_error() -> Result<()> {
     let c = controller("running").await?;
@@ -137,8 +254,14 @@ async fn open_explains_foreground_and_expired_entries() -> Result<()> {
     let c = controller("running").await?;
     let client = c.client('f')?;
     let root = spool::root(&c.root)?;
-    let foreground =
-        spool::Pending::stage(&root, c.submission(), "linux/arm64".into(), 60_000, false)?;
+    let foreground = spool::Pending::stage(
+        &root,
+        c.submission(),
+        "linux/arm64".into(),
+        60_000,
+        false,
+        &CancellationToken::new(),
+    )?;
     foreground.bind(5)?;
     let error = PullJob::open(&client, &c.root, 5).err().context("opened")?;
     assert!(format!("{error:#}").contains("foreground"));
@@ -165,9 +288,18 @@ async fn an_expired_key_submits_anew_and_its_record_is_reaped() -> Result<()> {
     for record in fs::read_dir(root.join("keys"))? {
         File::open(record?.path())?.set_modified(old)?;
     }
-    spool::reap(&root)?;
+    reap(&root)?;
     assert!(!first.dir.exists() && second.dir.exists());
     assert_eq!(fs::read_dir(root.join("keys"))?.count(), 1);
+    // The reaper does not wait for a submitter that releases a key, and does
+    // not remove a record that it may be about to replace.
+    fs::remove_dir_all(&second.dir)?;
+    let releasing = KeysLock::acquire(&root)?.context("locked")?;
+    reap(&root)?;
+    assert_eq!(fs::read_dir(root.join("keys"))?.count(), 1);
+    drop(releasing);
+    reap(&root)?;
+    assert_eq!(fs::read_dir(root.join("keys"))?.count(), 0);
     Ok(())
 }
 
@@ -192,14 +324,14 @@ async fn retained_entries_survive_their_submitter_but_unbound_ones_are_reaped() 
     let job = submit_durable(&client, &c.pool, &c.root, c.submission(), None, true).await?;
     File::open(&job.dir)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
     assert!(spool::alive(&job.dir));
-    spool::reap(&root)?;
+    reap(&root)?;
     assert!(job.dir.exists());
     // Staged, persisted, but never numbered: the submitter died first.
     fs::remove_file(job.dir.join("job"))?;
     assert!(spool::retained(&job.dir));
     set_durable(&job.dir, "bind_by_ms", 0)?;
     File::open(&job.dir)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
-    spool::reap(&root)?;
+    reap(&root)?;
     assert!(!job.dir.exists());
     Ok(())
 }

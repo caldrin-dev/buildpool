@@ -8,8 +8,11 @@ use buildpool::{
         pull::PullClient,
     },
 };
-use std::path::Path;
-use tokio::signal::unix::{SignalKind, signal};
+use std::{path::Path, pin::pin, sync::OnceLock, time::Duration};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    time::timeout,
+};
 
 pub(super) fn client(url: Option<&str>, name: &str) -> Result<PullClient> {
     let server = url.context("pass --server or set BUILDPOOL_SERVER")?;
@@ -32,6 +35,38 @@ pub(super) fn shutdown() -> Result<impl Future<Output = ()>> {
     })
 }
 
+/// How long a cancellation may take before the user learns how to skip it.
+const CANCEL_NOTICE: Duration = Duration::from_secs(2);
+
+/// The first interruption, which cancels the job, and one after the notice, for
+/// a user who does not wait until the controller has answered the cancellation.
+fn interruptions() -> Result<(impl Future<Output = ()>, impl Future<Output = ()>)> {
+    let first = shutdown()?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let second = async move {
+        let mut next = async || {
+            tokio::select! {
+                _ = interrupt.recv() => (),
+                _ = terminate.recv() => (),
+            }
+        };
+        next().await;
+        // One interruption may arrive twice, from the terminal and from a
+        // parent process. That must not cut the cancellation short.
+        let repeated = async {
+            loop {
+                next().await;
+            }
+        };
+        let _: Result<(), _> = timeout(CANCEL_NOTICE, repeated).await;
+        // The job may also have ended by itself, and its result be on its way.
+        eprintln!("buildpool: still waiting for the job to end; interrupt again to leave at once");
+        next().await;
+    };
+    Ok((first, second))
+}
+
 /// How `run --pull` hands the job over, matching the controller's `run`.
 pub(super) struct Run<'a> {
     pub(super) detach: bool,
@@ -46,29 +81,58 @@ pub(super) async fn run(
     submission: Submission,
     how: Run<'_>,
 ) -> Result<u8> {
-    if !how.detach && how.key.is_none() {
-        // The process owns the job: it ends when this process ends.
-        let result = agent::submit(client, pool, how.state, submission, shutdown()?).await?;
-        return result.map_or(Ok(130), |result| print_result(result, how.timings));
-    }
-    let submit = |detached| {
-        agent::submit_durable(
-            client,
-            pool,
-            how.state,
-            submission,
-            how.key.as_deref(),
-            detached,
-        )
-    };
     if how.detach {
-        println!("{}", submit(true).await?.id());
+        let key = how.key.as_deref();
+        let job = agent::submit_durable(client, pool, how.state, submission, key, true).await?;
+        println!("{}", job.id());
         return Ok(0);
     }
     // Listen before submitting, so an interrupt during submission still
     // cancels the job this process owns.
-    let stop = shutdown()?;
-    let job = submit(false).await?;
+    let (stop, leave) = interruptions()?;
+    let number = OnceLock::new();
+    let ended = async {
+        match &how.key {
+            // The process owns the job: it ends when this process ends.
+            None => agent::submit(client, pool, how.state, submission, stop)
+                .await?
+                .map_or(Ok(130), |result| print_result(result, how.timings)),
+            Some(key) => keyed(client, pool, submission, (key, &number), &how, stop).await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = leave => {
+            // Only a job with a key may go on without this process.
+            let job = match (number.get(), &how.key) {
+                (Some(id), _) => format!("; job {id} may still run"),
+                (None, Some(key)) => format!("; the job with key {key} may still run"),
+                (None, None) => String::new(),
+            };
+            eprintln!("buildpool: left before the end of the job was confirmed{job}");
+            Ok(130)
+        }
+        code = ended => code,
+    }
+}
+
+/// Submit under a key and wait for the job, which outlives this process. Its
+/// number is set once it is known.
+async fn keyed(
+    client: &PullClient,
+    pool: &Pool,
+    submission: Submission,
+    (key, number): (&str, &OnceLock<i64>),
+    how: &Run<'_>,
+    stop: impl Future<Output = ()>,
+) -> Result<u8> {
+    let mut stop = pin!(stop);
+    let submitted =
+        agent::submit_keyed(client, pool, how.state, submission, key, stop.as_mut()).await?;
+    let Some(job) = submitted else {
+        return Ok(130);
+    };
+    number.get_or_init(|| job.id());
     tokio::select! {
         biased;
         () = stop => {
@@ -121,10 +185,19 @@ fn exit_code(report: &PullReport) -> Result<u8> {
 pub(super) async fn cancel(client: &PullClient, state: &Path, id: i64) -> Result<()> {
     let job = PullJob::open(client, state, id)?;
     let accepted = job.cancel(client).await?;
+    let status = job.status(client).await.with_context(|| {
+        if accepted {
+            format!(
+                "the controller accepted the cancellation of job {id}, but its state is unknown"
+            )
+        } else {
+            format!("the controller did not cancel job {id}, and its state is unknown")
+        }
+    })?;
     print_json(&serde_json::json!({
         "id": id,
         "accepted": accepted,
-        "status": job.status(client).await?,
+        "status": status,
     }))
 }
 

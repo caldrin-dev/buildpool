@@ -5,6 +5,7 @@ use crate::controller::{pull::PullClient, server::tests::test_state};
 mod egress;
 mod restart;
 mod stall;
+mod submitter;
 
 fn policy() -> PullListener {
     PullListener {
