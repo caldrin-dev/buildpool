@@ -175,12 +175,22 @@ read_role = "arn:aws:iam::123456789012:role/blob-reader"
     let finished = state.database.direct().job(view.id).unwrap().unwrap();
     assert_eq!(finished.status, "failed");
     assert!(finished.started_ms.is_none());
-    let timings = state.database.direct().timings(view.id).unwrap().unwrap();
+    let (status, body) = send_to(
+        state.clone(),
+        reqwest::Method::GET,
+        &format!("/v1/jobs/{}/timings", view.id),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let timings: crate::controller::protocol::JobTimings = serde_json::from_str(&body).unwrap();
     assert_eq!(timings.controller_queue_ms, Some(900_000));
     assert_eq!(timings.attempts.len(), 1);
     assert_eq!(
         timings.attempts[0].attempt.outcome,
         crate::Outcome::QueueDeadline
     );
+    // The whole life of an expired job was spent in the queue.
+    assert_eq!(timings.attempts[0].attempt.timing.queue_ms, 900_000);
     assert_eq!(timings.attempts[0].attempt.timing.total_ms, 900_000);
 }
