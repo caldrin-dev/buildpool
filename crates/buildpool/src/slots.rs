@@ -27,6 +27,20 @@ pub struct Slot {
 /// child started by another thread would keep the lock a little longer.
 pub(crate) struct FileLock(File);
 
+impl FileLock {
+    /// Locks an open file exclusively, without waiting.
+    pub(crate) fn acquire(file: File) -> Result<Self, TryLockError> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+
+    /// Locks an open file exclusively, waiting for the current holder.
+    pub(crate) fn wait(file: File) -> std::io::Result<Self> {
+        file.lock()?;
+        Ok(Self(file))
+    }
+}
+
 impl Drop for FileLock {
     fn drop(&mut self) {
         if let Err(error) = self.0.unlock() {
