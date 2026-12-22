@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use std::{process::Stdio, time::Duration};
+use std::process::Stdio;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
@@ -56,12 +56,15 @@ async fn bare_upgrade_displays_an_eligible_candidate_without_mutating_noninterac
         .env("BUILDPOOL_UPGRADE_TOKEN", "test-upgrade-bearer")
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    let ((), response) = tokio::time::timeout(Duration::from_secs(1), async {
-        tokio::join!(coordinator, command.output())
-    })
-    .await
-    .unwrap();
-    let response = response.unwrap();
+    // The coordinator answers one request. A command that exits without it, or
+    // that sends another, fails here however long the process takes to start.
+    let mut upgrade = std::pin::pin!(command.output());
+    tokio::select! {
+        biased;
+        () = coordinator => {}
+        early = &mut upgrade => panic!("exited before it was answered: {early:?}"),
+    }
+    let response = upgrade.await.unwrap();
     assert!(response.status.success(), "{:?}", response.stderr);
     assert_eq!(
         serde_json::from_slice::<Value>(&response.stdout).unwrap(),

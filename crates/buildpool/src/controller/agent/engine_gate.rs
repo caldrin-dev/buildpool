@@ -162,7 +162,7 @@ mod tests {
         assert_eq!(lines.lock().unwrap().len(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_silent_listener_is_down_within_the_probe_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("engine.sock");
@@ -172,7 +172,13 @@ mod tests {
         gate.probe = Duration::from_millis(200);
         let started = Instant::now();
         assert!(!gate.ready().await);
-        assert!(started.elapsed() < Duration::from_secs(1));
+        // The paused clock moves only to the timer that ends the probe, to the
+        // millisecond Tokio's timers round up to.
+        let waited = started.elapsed();
+        assert!(
+            (gate.probe..=gate.probe + Duration::from_millis(1)).contains(&waited),
+            "{waited:?}"
+        );
         assert!(lines.lock().unwrap()[0].contains("no answer within"));
     }
 

@@ -3,6 +3,10 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -23,26 +27,24 @@ fn gateway(args: &[&str], replies: Vec<Value>) -> (i32, Vec<Value>, Vec<Value>) 
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", server.local_addr().unwrap());
     server.set_nonblocking(true).unwrap();
+    let exited = Arc::new(AtomicBool::new(false));
+    let command_exited = exited.clone();
     let worker = std::thread::spawn(move || {
         let mut requests = Vec::new();
         for reply in replies {
-            let start = std::time::Instant::now();
             let mut socket = loop {
+                // Read before accepting, so that a request sent just before
+                // the command exited is still found.
+                let last = command_exited.load(Ordering::SeqCst);
                 match server.accept() {
                     Ok((socket, _)) => break socket,
-                    Err(err)
-                        if err.kind() == std::io::ErrorKind::WouldBlock
-                            && start.elapsed() < Duration::from_secs(8) =>
-                    {
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && !last => {
                         std::thread::sleep(Duration::from_millis(10))
                     }
                     Err(err) => panic!("CI gateway accept failed: {err}"),
                 }
             };
             socket.set_nonblocking(false).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
             let mut input = BufReader::new(&socket);
             let mut size = 0;
             let mut authorized = false;
@@ -90,6 +92,7 @@ fn gateway(args: &[&str], replies: Vec<Value>) -> (i32, Vec<Value>, Vec<Value>) 
         .args(["--repo", "owner/repo", "--json"])
         .output()
         .unwrap();
+    exited.store(true, Ordering::SeqCst);
     let lines = String::from_utf8(output.stdout)
         .unwrap()
         .lines()

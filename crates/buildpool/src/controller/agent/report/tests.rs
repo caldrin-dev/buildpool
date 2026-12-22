@@ -146,10 +146,12 @@ async fn a_self_fenced_attempt_without_a_receipt_is_interrupted() -> Result<()> 
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_controller_side_end_reports_its_own_outcome_at_once() -> Result<()> {
-    // No worker ran the job, so there is no local result or receipt.
-    let started = std::time::Instant::now();
+    // No worker ran the job, so there is no local result or receipt. The
+    // clock stands still: a report that waits for either never comes.
+    let _clock = crate::frozen_clock::FrozenClock::new();
+    let started = tokio::time::Instant::now();
     let report = end_with(
         serde_json::json!({
             "status": "failed", "outcome": "queue-deadline",
@@ -176,7 +178,7 @@ async fn a_controller_side_end_reports_its_own_outcome_at_once() -> Result<()> {
     assert_eq!(report.outcome, PullOutcome::Infrastructure);
     assert_eq!(report.error.as_deref(), Some("could not sign egress"));
     // Neither waited for a completion receipt that cannot come.
-    assert!(started.elapsed() < std::time::Duration::from_secs(6));
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
     Ok(())
 }
 

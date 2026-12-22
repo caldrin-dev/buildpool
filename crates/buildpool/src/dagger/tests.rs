@@ -70,8 +70,11 @@ async fn session_http_matches_dagger_wire_format_and_keeps_errors() {
     server.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn job_logs_redact_across_chunks_and_recover_exec_failure_after_broken_stream() {
+    // Live logs are dropped when the stream takes 2 s to open, which a busy
+    // machine can take even on loopback.
+    let _clock = crate::frozen_clock::FrozenClock::new();
     use crate::{
         Network, Networks,
         controller::{Database, pull::LocalTicket},
