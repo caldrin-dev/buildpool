@@ -33,6 +33,9 @@ pub(super) use restart::{LEASED, restart, since_boot_ms};
 pub(crate) struct Admission {
     /// The most jobs the controller runs at once.
     pub(crate) limit: usize,
+    /// The controller leases no more jobs. A repeated poll still gets the lease whose answer
+    /// was lost: an empty answer is final, and the job would end interrupted without running.
+    pub(crate) stopping: bool,
     /// Cancelled once nobody waits for the poll's answer. A job claimed for such a poll would
     /// hold its slot until the lease expired and then end interrupted, so the poll does nothing.
     pub(crate) caller_gone: CancellationToken,
@@ -44,6 +47,7 @@ impl Admission {
     pub(crate) fn open(limit: usize) -> Self {
         Self {
             limit,
+            stopping: false,
             caller_gone: CancellationToken::new(),
         }
     }
@@ -226,6 +230,9 @@ impl Database {
             )?;
             if seen {
                 return Ok((replay(tx, worker, poll, lease_now)?, false));
+            }
+            if admission.stopping {
+                return Ok((None, false));
             }
             if !admission_available(tx, admission.limit)? || blocked(tx, worker, poll.slot)? {
                 return Ok((None, false));

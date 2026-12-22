@@ -1,4 +1,4 @@
-use super::{ApiError, ApiResult, App, authentication_required, not_found, unavailable};
+use super::{ApiError, ApiResult, App, StateData, authentication_required, not_found, unavailable};
 use crate::{
     config::valid_name,
     controller::{
@@ -17,7 +17,12 @@ use axum::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, net::SocketAddr, num::NonZeroU16, sync::Arc};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    num::{NonZeroU16, NonZeroUsize},
+    sync::Arc,
+};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -359,14 +364,15 @@ async fn cancel(
     )))
 }
 
-/// Refuses a poll that reaches a stopping controller. An empty answer would be
-/// final, but an earlier try of the same poll may have leased a job. The agent
-/// repeats an unanswered poll until the next controller answers it.
-fn stopping() -> ApiError {
-    ApiError(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "controller is stopping".into(),
-    )
+/// `limit` is the locked `max_in_flight`. Hold it until the claim is over: an
+/// earlier try of the same poll has then either leased its job, or sees the
+/// stop and leases none.
+fn admission(app: &StateData, limit: &NonZeroUsize, caller_gone: CancellationToken) -> Admission {
+    Admission {
+        limit: limit.get(),
+        stopping: app.shutdown.is_cancelled(),
+        caller_gone,
+    }
 }
 
 async fn poll(
@@ -400,13 +406,7 @@ async fn poll(
     app.database
         .run(move |db| {
             let limit = state.max_in_flight.lock().map_err(|_| unavailable())?;
-            if state.shutdown.is_cancelled() {
-                return Err(stopping());
-            }
-            let admission = Admission {
-                limit: limit.get(),
-                caller_gone,
-            };
+            let admission = admission(&state, &limit, caller_gone);
             Ok(Json(db.claim_pull(
                 &id.name,
                 &poll,

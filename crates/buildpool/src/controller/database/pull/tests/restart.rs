@@ -5,6 +5,7 @@ use std::{os::unix::fs::MetadataExt, path::Path};
 
 mod clock;
 mod repeated;
+mod stopping;
 
 const EC2: &str = "ec2-i-0123456789abcdef0";
 
@@ -43,8 +44,17 @@ fn claim(db: &Database, place: Place, agent: u16, now: u64) -> Option<Lease> {
 }
 
 fn claim_at(db: &Database, place: Place, agent: u16, clock: impl Clock) -> Option<Lease> {
+    claim_with(db, place, agent, Admission::open(8), clock)
+}
+
+fn claim_with(
+    db: &Database,
+    place: Place,
+    agent: u16,
+    admission: Admission,
+    clock: impl Clock,
+) -> Option<Lease> {
     let session = format!("session-{agent}");
-    let admission = Admission::open(8);
     match place {
         Local => db
             .claim_pull(WORKER, &poll(&session), admission, clock)

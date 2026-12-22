@@ -262,6 +262,9 @@ impl Database {
                 // replay after the EC2 slot was lost fails its first renewal.
                 return Ok((replay(tx, worker, poll, lease_now)?, false));
             }
+            if admission.stopping {
+                return Ok((None, false));
+            }
             if !admission_available(tx, admission.limit)? || blocked(tx, worker, poll.slot)? {
                 return Ok((None, false));
             }

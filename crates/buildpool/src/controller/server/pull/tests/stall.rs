@@ -50,7 +50,7 @@ fn claim(state: &App, slot: u16) -> Lease {
         .unwrap()
 }
 
-fn status(state: &App, job: i64) -> String {
+pub(super) fn status(state: &App, job: i64) -> String {
     state.database.direct().job(job).unwrap().unwrap().status
 }
 
@@ -215,7 +215,7 @@ async fn abandon(state: &App, identity: Arc<Identity>, request: Poll) {
     wait_for_idle(state).await;
 }
 
-async fn answer(state: &App, identity: Arc<Identity>, request: Poll) -> Option<Lease> {
+pub(super) async fn answer(state: &App, identity: Arc<Identity>, request: Poll) -> Option<Lease> {
     let answer = poll(State(state.clone()), Extension(identity), Json(request)).await;
     let Ok(Json(lease)) = answer else {
         panic!("the poll failed");
