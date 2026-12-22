@@ -1,8 +1,8 @@
 import sqlite3
+import unittest
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 
 from studio_capacity import report, simulate
 

@@ -1,11 +1,11 @@
 """Estimate Studio capacity from a read-only Buildpool worktree database."""
 
 import argparse
+import json
+import sqlite3
 from bisect import bisect_right
 from contextlib import closing
-import json
 from pathlib import Path
-import sqlite3
 
 
 def simulate(intervals, slots):
@@ -78,7 +78,7 @@ def report(path, slots):
         elif platform == "linux/amd64":
             port.append(interval)
     return {
-        "jobs": [dict(platform=p, count=n, first_ms=a, last_ms=b) for p, n, a, b in mix],
+        "jobs": [{"platform": p, "count": n, "first_ms": a, "last_ms": b} for p, n, a, b in mix],
         "slots": slots, "missing_or_invalid_timings": unknown,
         "aws_arm64_only": simulate(local + native, slots),
         "if_all_aws_amd64_also_portable": simulate(local + native + port, slots),

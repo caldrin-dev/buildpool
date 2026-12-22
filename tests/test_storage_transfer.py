@@ -1,16 +1,15 @@
-from contextlib import redirect_stdout
 import importlib.util
 import io
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
-
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / "crates/buildpool/src/dagger/storage_transfer.py"
@@ -107,9 +106,11 @@ class StorageTransferTest(unittest.TestCase):
 
     def test_redirect_is_not_a_successful_artifact_upload(self):
         reply = subprocess.CompletedProcess(["curl"], 0, stdout=b"302")
-        with patch.object(transfer.subprocess, "run", return_value=reply):
-            with self.assertRaises(subprocess.CalledProcessError) as failure:
-                curl_transfer("https://example.invalid/artifact", "--upload-file", "artifact")
+        with (
+            patch.object(transfer.subprocess, "run", return_value=reply),
+            self.assertRaises(subprocess.CalledProcessError) as failure,
+        ):
+            curl_transfer("https://example.invalid/artifact", "--upload-file", "artifact")
         self.assertEqual(failure.exception.stdout, b"302")
 
 

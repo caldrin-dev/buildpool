@@ -306,7 +306,7 @@ withdraw_slot_forwards() {
   systemctl is-active --quiet tailscaled.service || return 0
   status=$(tailscale serve status --json)
   if [[ -f "$previous" ]]; then
-    count= public_base= engine_base=
+    count='' public_base='' engine_base=''
     count=$(awk -F= '$1 == "BUILDPOOL_TAILSCALE_SLOT_COUNT" {print $2}' "$previous")
     public_base=$(awk -F= '$1 == "BUILDPOOL_TAILSCALE_SLOT_PORT" {print $2}' "$previous")
     engine_base=$(awk -F= '$1 == "BUILDPOOL_TAILSCALE_ENGINE_PORT" {print $2}' "$previous")
