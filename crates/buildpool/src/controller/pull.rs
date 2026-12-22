@@ -99,9 +99,10 @@ pub struct Completion {
     pub lease: Lease,
     pub exit_code: Option<u8>,
     pub timing: crate::Timing,
-    /// Why the job's whole wait for its leased AWS engine was in vain. Sent as the query parameter `engine`, never in the body: a controller
-    /// older than this would reject a body with a field it does not know, and
-    /// ignores the parameter.
+    /// Why the job's whole wait for its leased AWS engine was in vain. Sent as
+    /// the query parameter `engine`, never in the body: a controller older than
+    /// this would reject a body with a field it does not know, and ignores the
+    /// parameter.
     #[serde(skip)]
     pub engine: Option<super::EngineFault>,
 }

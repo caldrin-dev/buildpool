@@ -3,9 +3,9 @@
 //! The controller has no route to a leased engine, so it learns this only from
 //! the agent that leased it, which reports an engine that did not answer during
 //! its whole setup wait. That worker takes no new lease for [`COOLDOWN_MS`], or
-//! until an operator resumes it from a maintenance pause. Nothing here stops or replaces an instance: its
-//! slots count as occupied meanwhile, so scaling, demand and idle stop act as
-//! they do for a busy worker.
+//! until an operator resumes it from a maintenance pause. Nothing here stops or
+//! replaces an instance: its slots count as occupied meanwhile, so scaling,
+//! demand and idle stop act as they do for a busy worker.
 //!
 //! An agent whose own network is broken finds every engine dead. What limits
 //! the damage is written down at [`report`].
@@ -135,9 +135,9 @@ pub(super) fn report(
         fault.name()
     );
     let works: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM jobs WHERE result IS NOT NULL
-             AND finished_ms>=(SELECT started_ms FROM jobs WHERE id=?1)
-             AND json_extract(result,'$.worker')=?2)",
+        "SELECT EXISTS(SELECT 1 FROM jobs
+             WHERE finished_ms>=(SELECT started_ms FROM jobs WHERE id=?1)
+             AND CASE WHEN json_valid(result) THEN json_extract(result,'$.worker')=?2 END)",
         params![job, worker],
         |row| row.get(0),
     )?;
@@ -187,8 +187,8 @@ fn unproven(
              WHERE reporter=?1 AND worker<>?2 AND fault=?3 AND at_ms>?4
              AND NOT EXISTS(SELECT 1 FROM jobs JOIN pull_jobs p ON p.job_id=jobs.id
                  WHERE p.worker=?1 AND p.remote IS NOT NULL
-                 AND jobs.result IS NOT NULL AND jobs.started_ms>silent.at_ms
-                 AND json_extract(jobs.result,'$.worker')<>?2)
+                 AND jobs.started_ms>silent.at_ms AND CASE WHEN json_valid(jobs.result)
+                     THEN json_extract(jobs.result,'$.worker')<>?2 END)
              LIMIT 1",
             params![reporter, worker, EngineFault::Unanswered.name(), since(now)],
             |row| row.get(0),

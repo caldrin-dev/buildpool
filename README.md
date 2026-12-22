@@ -218,7 +218,8 @@ interruption or an expired lease loses its timing.
 
 After the full 10 minutes the agent also reports the dead engine, and the
 controller gives that worker no new lease for 15 minutes. Other jobs use another
-worker, scale a fleet out or wait in the queue. The pause ends early once a job
+worker, scale a fleet out or wait in the queue, where a job whose `--wait-seconds`
+run out first ends with outcome `queue_deadline`. The pause ends early once a job
 that was already running there finishes. After a pause that ran out, the worker
 gets a job only when no other worker has a free slot, until a job finishes there
 or a day has passed. `buildpool maintenance worker-status WORKER` lists the
