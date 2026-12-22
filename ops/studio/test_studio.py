@@ -1,14 +1,14 @@
-from contextlib import closing, redirect_stdout
 import importlib.util
 import io
 import json
 import plistlib
+import sqlite3
 import subprocess
 import sys
-from pathlib import Path
-import sqlite3
 import tempfile
 import unittest
+from contextlib import closing, redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 import install
@@ -76,11 +76,11 @@ class Studio(unittest.TestCase):
         (source / "main").write_text("hello")
         stage = self.root / "input"
         stage.mkdir()
-        job = dict(source=str(source), caches={"target": "/workspace/target"},
-                   argv=["true"], env={}, output=None)
+        job = {"source": str(source), "caches": {"target": "/workspace/target"},
+               "argv": ["true"], "env": {}, "output": None}
         tree = tart.snapshot(job, stage, [".env"])
         self.assertFalse((tree / ".env").exists())
-        request = dict(job=job, slot=1, worktree=str(source), scoped=["target"])
+        request = {"job": job, "slot": 1, "worktree": str(source), "scoped": ["target"]}
         with patch.object(tart, "HOME", self.root):
             def cache():
                 return tart.mounts("buildpool-golden-gate", request, tree)
@@ -112,9 +112,9 @@ class Studio(unittest.TestCase):
         (source / "tree").mkdir(parents=True)
         (share / "result").mkdir()
         value = "literal $HOME & * ' space"
-        req = dict(argv=[sys.executable, "-c",
+        req = {"argv": [sys.executable, "-c",
                          "import sys, os;print(sys.argv[1]);print(os.environ['ARG']);sys.exit(17)", value],
-                   env={"ARG": value}, mounts=[], output=None)
+               "env": {"ARG": value}, "mounts": [], "output": None}
         (source / "command.json").write_text(json.dumps(req))
         code = tart.GUEST.replace("/Volumes/My Shared Files", str(share))
         output = subprocess.check_output([sys.executable, "-I", "-c", code],
@@ -145,8 +145,8 @@ class Studio(unittest.TestCase):
         """services.install() against launchd and directories of this test only; its exit code and output."""
         out = io.StringIO()
         self.assertFalse(self.root.is_relative_to(Path.home()), "a test must never install into the real home")
-        paths = dict(BASE=self.root, ROOT=self.root / "operations", AGENTS=self.root / "agents",
-                     LOG=self.root / "logs", BACKUPS=self.backups, DB=self.database)
+        paths = {"BASE": self.root, "ROOT": self.root / "operations", "AGENTS": self.root / "agents",
+                 "LOG": self.root / "logs", "BACKUPS": self.backups, "DB": self.database}
         with patch.multiple(services, **paths), patch.object(services.pull_agents, "ROOT", self.root / "ohio"), \
                 patch.object(services.pull_agents, "WRAPPER", self.root / "bin/buildpool-ohio"), \
                 launchd.patched(), redirect_stdout(out):
@@ -154,7 +154,7 @@ class Studio(unittest.TestCase):
             controller = services.AGENTS / "dev.buildpool.controller.plist"
             if not controller.exists():
                 # An installed controller; test_retired_controller.py covers a Studio without one.
-                controller.write_bytes(plistlib.dumps(dict(Label=controller.stem, ProgramArguments=["x"])))
+                controller.write_bytes(plistlib.dumps({"Label": controller.stem, "ProgramArguments": ["x"]}))
             return services.install(), out.getvalue()
 
     def test_install_refreshes_the_worker_scripts_below_the_patched_base(self):
@@ -167,8 +167,8 @@ class Studio(unittest.TestCase):
         """An installed controller with that run-controller.sh; its LaunchAgent."""
         plist = self.root / "agents/dev.buildpool.controller.plist"
         plist.parent.mkdir(exist_ok=True)
-        plist.write_bytes(plistlib.dumps(dict(Label=plist.stem, EnvironmentVariables=environ or {},
-                                              ProgramArguments=[str(self.root / "run-controller.sh")])))
+        plist.write_bytes(plistlib.dumps({"Label": plist.stem, "EnvironmentVariables": environ or {},
+                                          "ProgramArguments": [str(self.root / "run-controller.sh")]}))
         (self.root / "workspace-root").unlink(missing_ok=True)
         (self.root / "run-controller.sh").write_text(script)
         return plist
@@ -243,7 +243,8 @@ class Studio(unittest.TestCase):
         copy.write_text(script.replace("/usr/bin/security", f'"{security}"'))
 
         def start():
-            return subprocess.run(["/bin/bash", str(copy)], capture_output=True, text=True, env={"HOME": str(self.root)})
+            return subprocess.run(["/bin/bash", str(copy)], capture_output=True, text=True,
+                                  env={"HOME": str(self.root)}, check=False)
 
         self.assertNotEqual(start().returncode, 0, "no recorded root")
         (base / "workspace-root").write_text(str(trees))
@@ -316,7 +317,7 @@ class Studio(unittest.TestCase):
     def test_the_installed_copy_runs_without_the_checkout(self):
         self.assertEqual(self.installed(Launchd())[0], 0)
         result = subprocess.run([sys.executable, "-B", "-c", "import services"], cwd=self.root / "operations",
-                                capture_output=True, text=True, env={"HOME": str(self.root)})
+                                capture_output=True, text=True, env={"HOME": str(self.root)}, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_an_old_python_is_refused_with_the_command_to_use(self):
@@ -327,7 +328,7 @@ class Studio(unittest.TestCase):
             code = (f"import runpy, sys; sys.version_info = (3, 9, 6); sys.argv[1:] = {arguments!r}; sys.modules['tomllib'] = None; "
                     f"runpy.run_path({str(script)!r}, run_name='__main__')")
             result = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True,
-                                    env={"HOME": str(self.root)})
+                                    env={"HOME": str(self.root)}, check=False)
             self.assertEqual(result.returncode, 1)
             self.assertIn("uv run --no-project --python 3.13 python ops/studio/" + name + shown + "\n", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
@@ -339,13 +340,12 @@ class Studio(unittest.TestCase):
             self.database_fixture()
             services.backup(self.database, self.backups)
             services.recent()
-            with patch.object(services.time, "time", return_value=10**12):
-                with self.assertRaises(RuntimeError):
-                    services.recent()
+            with patch.object(services.time, "time", return_value=10**12), self.assertRaises(RuntimeError):
+                services.recent()
 
     def test_console_only_shares_matching_worker_check_results(self):
-        workers = [dict(provider="mac", id="studio", platform="linux/arm64", state="unknown"),
-                   dict(provider="mac", id="studio-macos", platform="darwin/arm64", state="unknown")]
+        workers = [{"provider": "mac", "id": "studio", "platform": "linux/arm64", "state": "unknown"},
+                   {"provider": "mac", "id": "studio-macos", "platform": "darwin/arm64", "state": "unknown"}]
         workers.extend([dict(workers[0], state="stopped"), dict(workers[0], id="different")])
         snapshot = {"workers": workers}
         with patch.object(services, "ROOT", self.root):
@@ -385,8 +385,8 @@ slot_resources = { cpus = 6, memory_mib = 12288 }';
         self.assertNotIn("private", json.dumps(resources))
         worker = {"id": "ec2-i-1", "provider": "aws"}
         with patch.object(services, "ROOT", self.root):
-            (self.root / "health.json").write_text(json.dumps(dict(
-                controller_id=identity, resources=resources, checks={}, observed_at=int(services.time.time()))))
+            (self.root / "health.json").write_text(json.dumps({
+                "controller_id": identity, "resources": resources, "checks": {}, "observed_at": int(services.time.time())}))
             services.add_worker_checks({"controller_id": "cd", "workers": [worker]})
             self.assertNotIn("slot_profile", worker)
             services.add_worker_checks({"controller_id": "ab", "workers": [worker]})

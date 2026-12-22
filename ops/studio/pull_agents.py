@@ -3,11 +3,8 @@
 Install never stops a running agent because of an error: it stops an agent's
 slots only when its worker.toml is gone or no longer configures them. Health
 fails whenever an enrolled agent (one with a worker.toml) is not running."""
-from contextlib import closing, contextmanager
-from functools import partial
 import hashlib
 import os
-from pathlib import Path
 import plistlib
 import pwd
 import re
@@ -18,6 +15,9 @@ import stat
 import subprocess
 import time
 import tomllib
+from contextlib import closing, contextmanager
+from functools import partial
+from pathlib import Path
 from urllib.parse import urlsplit
 from xml.parsers.expat import ExpatError
 
@@ -63,7 +63,7 @@ PROFILES = {
     "aws": ("aws", "dev.buildpool.ohio.aws", "aws", "linux/", 99),
 }
 # The cleanup of a cancelled job needs more than launchd's default.
-LAUNCHD = dict(ExitTimeOut=60, ThrottleInterval=20)
+LAUNCHD = {"ExitTimeOut": 60, "ThrottleInterval": 20}
 # The Linux agent's slots share one engine. One LaunchAgent, not a slot, starts
 # its Colima profile and owns the forward to ROOT/engine.sock.
 ENGINE = "pull-linux-engine"
@@ -94,7 +94,7 @@ def keychain_item(service):
     try:
         code = subprocess.run(
             ["/usr/bin/security", "find-generic-password", "-s", service, "-a", user, str(KEYCHAIN)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15).returncode
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False).returncode
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"Keychain lookup of {service} timed out") from exc
     if code == NOT_FOUND:
@@ -112,14 +112,14 @@ def worker(name, root=ROOT):
         raise ValueError("configure exactly one [[workers]] table")
     item = workers[0]
     if not isinstance(item, dict):
-        raise ValueError("the worker must be a table")
+        raise ValueError("the worker must be a table")  # noqa: TRY004 - bad file contents
     slots = item.get("slots")
     if item.get("provider") != provider or not str(item.get("platform", "")).startswith(platform):
         raise ValueError(f"expected a {provider} worker for {platform}*")
     if type(slots) is not int or not 1 <= slots <= most:
         raise ValueError(f"invalid slot count: the {name} agent runs 1 to {most} slots")
     if not isinstance(item.get("name"), str):
-        raise ValueError("worker has no name")
+        raise ValueError("worker has no name")  # noqa: TRY004 - bad file contents
     if name == "linux" and item.get("engine") != f"unix://{root}/engine.sock":
         # The engine agent forwards the guest's engine to that socket; the worker gates its leasing on `engine`.
         raise ValueError(f'the engine must be "unix://{root}/engine.sock", the socket the engine agent forwards')
@@ -137,7 +137,7 @@ def egress_key(name, root=ROOT):
     if egress is None:
         return None
     if not isinstance(egress, dict):
-        raise ValueError("[egress] must be a table")
+        raise ValueError("[egress] must be a table")  # noqa: TRY004 - bad file contents
     unknown = sorted(set(egress) - {"signing_key", "proxy"})
     if unknown:
         raise ValueError("[egress] has unknown keys " + ", ".join(unknown) + "; it takes signing_key and proxy")
@@ -175,8 +175,9 @@ def proxy(value):
 def studio_workers(database, wanted):
     """Names of the Studio controller's workers for which wanted(worker) holds.
 
-    None without a database; ValueError when it cannot be read."""
-    if not database.exists():
+    None without a database, which the caller passes as None once the controller
+    is retired; ValueError when it cannot be read."""
+    if database is None or not database.exists():
         return None
     try:
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
@@ -275,11 +276,12 @@ def digest(*parts):
 
 
 def engine_extra(scripts):
-    return dict(EnvironmentVariables=dict(PATH=ENGINE_PATH, COLIMA_HOME=str(COLIMA_HOME), BUILDPOOL_SCRIPTS=scripts))
+    return {"EnvironmentVariables": {"PATH": ENGINE_PATH, "COLIMA_HOME": str(COLIMA_HOME),
+                                     "BUILDPOOL_SCRIPTS": scripts}}
 
 
 def slot_extra(scripts):
-    return dict(LAUNCHD, EnvironmentVariables=dict(BUILDPOOL_SCRIPTS=scripts))
+    return dict(LAUNCHD, EnvironmentVariables={"BUILDPOOL_SCRIPTS": scripts})
 
 
 def plan(database, root=ROOT, has_item=keychain_item):
@@ -323,7 +325,7 @@ def read_plist(path):
     except (ExpatError, ValueError, AttributeError, TypeError, LookupError) as exc:
         raise ValueError(f"{path} is not a valid plist ({exc}); move it away first") from exc
     if not isinstance(value, dict):
-        raise ValueError(f"{path} is not a plist with a dictionary; move it away first")
+        raise ValueError(f"{path} is not a plist with a dictionary; move it away first")  # noqa: TRY004 - bad file contents
     return value
 
 
@@ -359,7 +361,7 @@ def domain():
 
 def loaded(label):
     """Whether launchd has label loaded; raise when launchctl cannot tell."""
-    out = subprocess.run(["launchctl", "print", f"{domain()}/{label}"], capture_output=True, timeout=10)
+    out = subprocess.run(["launchctl", "print", f"{domain()}/{label}"], capture_output=True, timeout=10, check=False)
     if out.returncode in (0, NOT_LOADED):
         return out.returncode == 0
     raise RuntimeError(f"launchctl print {label} failed with exit {out.returncode}")
@@ -383,7 +385,7 @@ def stop(label, plist):
     wait = exit_timeout(plist) + STOP_MARGIN
     deadline = time.monotonic() + wait
     out = subprocess.run(["launchctl", "bootout", f"{domain()}/{label}"], capture_output=True, text=True,
-                         timeout=wait)
+                         timeout=wait, check=False)
     while loaded(label):
         if time.monotonic() >= deadline:
             raise RuntimeError(f"{label} is still loaded {wait}s after launchctl bootout (exit "
@@ -462,7 +464,7 @@ def restore(agents, plist, kept):
     try:
         write(plist, kept.read_bytes(), 0o600)
         back = subprocess.run(["launchctl", "bootstrap", domain(), str(plist)], capture_output=True, text=True,
-                              timeout=30)
+                              timeout=30, check=False)
     except ERRORS as exc:
         return f"restoring {HAND_MADE} failed too: {exc}"
     if back.returncode:
@@ -641,7 +643,7 @@ def install(agent, agents, database, source, has_item=keychain_item):
 
 
 def running(label):
-    out = subprocess.run(["launchctl", "list", label], capture_output=True, text=True, timeout=10)
+    out = subprocess.run(["launchctl", "list", label], capture_output=True, text=True, timeout=10, check=False)
     if out.returncode != 0 or not re.search(r'"PID" = \d+;', out.stdout):
         raise RuntimeError(f"{label} is not running")
 

@@ -2,19 +2,20 @@
 import shlex
 import sys
 
-if sys.version_info < (3, 11):
+# An older interpreter must reach this message, so the check stays below the linter's minimum version.
+if sys.version_info < (3, 11):  # noqa: UP036
     sys.exit("install.py needs Python 3.11 or later, and this is " + sys.version.split()[0]
              + ". Run it with: uv run --no-project --python 3.13 python "
              + shlex.join(["ops/studio/install.py", *sys.argv[1:]]))
 
 import argparse
-from contextlib import closing
 import os
-from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
 import tomllib
+from contextlib import closing
+from pathlib import Path
 
 import services
 
