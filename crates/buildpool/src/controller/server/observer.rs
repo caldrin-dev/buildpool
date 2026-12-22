@@ -63,12 +63,9 @@ pub(super) fn router(state: App) -> Router<App> {
         .route_layer(middleware::from_fn_with_state(state, authorize))
 }
 
-pub(super) async fn collect(state: App) {
+pub(super) async fn collect(state: App, database: &Database) {
     if let Some(access) = &state.observer {
-        access
-            .telemetry
-            .run(state.database.clone(), state.shutdown.clone())
-            .await;
+        access.telemetry.run(database, state.shutdown.clone()).await;
     }
 }
 
@@ -115,22 +112,25 @@ async fn snapshot(
     let access = state.observer.as_ref().ok_or_else(unavailable)?;
     let controller_id = access.controller_id.clone();
     let workers = access.telemetry.workers();
-    let snapshot = tokio::task::spawn_blocking(move || {
+    let read = move |database: &Database| {
         let observed_at_ms = timestamp_ms(now_ms());
         let workers = workers
             .into_iter()
             .map(|worker| Worker::from_provider(worker, observed_at_ms))
             .collect();
-        state.database.observer_snapshot(
+        database.observer_snapshot(
             controller_id,
             observed_at_ms,
             range.from_ms,
             range.to_ms,
             workers,
         )
-    })
-    .await
-    .context("reading observer snapshot")??;
+    };
+    let snapshot = state
+        .database
+        .run(read)
+        .await
+        .context("reading observer snapshot")?;
     Ok(([(CACHE_CONTROL, "no-store")], Json(snapshot)))
 }
 

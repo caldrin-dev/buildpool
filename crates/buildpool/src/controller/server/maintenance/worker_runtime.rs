@@ -37,7 +37,8 @@ async fn status(
     validate_worker(&worker)?;
     state
         .database
-        .worker_runtime_rollout(&worker, generation)?
+        .run(move |db| db.worker_runtime_rollout(&worker, generation))
+        .await?
         .map(Json)
         .ok_or_else(|| {
             ApiError(
@@ -62,14 +63,17 @@ async fn begin(
             "worker rollout must change the runtime identity".into(),
         ));
     }
+    let name = worker.clone();
     let recorded = state
         .database
-        .worker_runtime_rollout(&worker, generation)?
+        .run(move |db| db.worker_runtime_rollout(&name, generation))
+        .await?
         .is_some();
     require_known_worker(&state, &worker, recorded).await?;
     state
         .database
-        .begin_worker_runtime_rollout(&worker, generation, &plan, now_ms())?
+        .run(move |db| db.begin_worker_runtime_rollout(&worker, generation, &plan, now_ms()))
+        .await?
         .map(Json)
         .ok_or_else(conflict)
 }
@@ -84,7 +88,8 @@ async fn finish(
     validate_digest(&observation.observed_runtime_sha256)?;
     state
         .database
-        .finish_worker_runtime_rollout(&worker, generation, &observation)?
+        .run(move |db| db.finish_worker_runtime_rollout(&worker, generation, &observation))
+        .await?
         .map(Json)
         .ok_or_else(conflict)
 }
@@ -105,7 +110,8 @@ async fn verify_drain(
     }
     state
         .database
-        .verify_worker_runtime_drain(&worker, generation, &verification)?
+        .run(move |db| db.verify_worker_runtime_drain(&worker, generation, &verification))
+        .await?
         .map(Json)
         .ok_or_else(conflict)
 }
