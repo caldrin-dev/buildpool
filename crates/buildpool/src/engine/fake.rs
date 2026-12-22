@@ -40,6 +40,12 @@ pub(crate) enum Run {
     Endless(CancellationToken),
     /// Its command ends with this exit code. An exported output is empty.
     Exits(u8),
+    /// It cancels `running` and ends with `exit` once `finish` is cancelled.
+    Held {
+        running: CancellationToken,
+        finish: CancellationToken,
+        exit: u8,
+    },
 }
 
 /// What an engine answers to `query` for a job whose command ends with `exit`:
@@ -105,6 +111,15 @@ pub(crate) async fn session_api(run: Run) -> u16 {
                         std::future::pending().await
                     }
                     Run::Exits(exit) => answered(query, exit),
+                    Run::Held {
+                        running,
+                        finish,
+                        exit,
+                    } => {
+                        running.cancel();
+                        finish.cancelled().await;
+                        answered(query, exit)
+                    }
                 }
             };
             Json(json!({ "data": data }))

@@ -8,8 +8,11 @@ use buildpool::{
         pull::PullClient,
     },
 };
-use std::path::Path;
-use tokio::signal::unix::{SignalKind, signal};
+use std::{path::Path, pin::pin, time::Duration};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    time::timeout,
+};
 
 pub(super) fn client(url: Option<&str>, name: &str) -> Result<PullClient> {
     let server = url.context("pass --server or set BUILDPOOL_SERVER")?;
@@ -32,6 +35,37 @@ pub(super) fn shutdown() -> Result<impl Future<Output = ()>> {
     })
 }
 
+/// How long a cancellation may take before the user learns how to skip it.
+const CANCEL_NOTICE: Duration = Duration::from_secs(2);
+
+/// The first interruption, which cancels the job, and one after the notice, for
+/// a user who does not wait until the controller has answered the cancellation.
+fn interruptions() -> Result<(impl Future<Output = ()>, impl Future<Output = ()>)> {
+    let first = shutdown()?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let second = async move {
+        let mut next = async || {
+            tokio::select! {
+                _ = interrupt.recv() => (),
+                _ = terminate.recv() => (),
+            }
+        };
+        next().await;
+        // One interruption may arrive twice, from the terminal and from a
+        // parent process. That must not cut the cancellation short.
+        let repeated = async {
+            loop {
+                next().await;
+            }
+        };
+        let _: Result<(), _> = timeout(CANCEL_NOTICE, repeated).await;
+        eprintln!("buildpool: still cancelling the job; interrupt again to leave at once");
+        next().await;
+    };
+    Ok((first, second))
+}
+
 /// How `run --pull` hands the job over, matching the controller's `run`.
 pub(super) struct Run<'a> {
     pub(super) detach: bool,
@@ -46,35 +80,58 @@ pub(super) async fn run(
     submission: Submission,
     how: Run<'_>,
 ) -> Result<u8> {
-    if !how.detach && how.key.is_none() {
-        // The process owns the job: it ends when this process ends.
-        let result = agent::submit(client, pool, how.state, submission, shutdown()?).await?;
-        return result.map_or(Ok(130), |result| print_result(result, how.timings));
-    }
-    let submit = |detached| {
-        agent::submit_durable(
-            client,
-            pool,
-            how.state,
-            submission,
-            how.key.as_deref(),
-            detached,
-        )
-    };
     if how.detach {
-        println!("{}", submit(true).await?.id());
+        let key = how.key.as_deref();
+        let job = agent::submit_durable(client, pool, how.state, submission, key, true).await?;
+        println!("{}", job.id());
         return Ok(0);
     }
     // Listen before submitting, so an interrupt during submission still
     // cancels the job this process owns.
-    let stop = shutdown()?;
-    let job = submit(false).await?;
+    let (stop, leave) = interruptions()?;
+    let ended = async {
+        match &how.key {
+            // The process owns the job: it ends when this process ends.
+            None => agent::submit(client, pool, how.state, submission, stop)
+                .await?
+                .map_or(Ok(130), |result| print_result(result, how.timings)),
+            Some(key) => keyed(client, pool, submission, key, &how, stop).await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = leave => {
+            eprintln!("buildpool: left before the controller confirmed the cancellation");
+            Ok(130)
+        }
+        code = ended => code,
+    }
+}
+
+/// Submit under a key and wait for the job, which outlives this process.
+async fn keyed(
+    client: &PullClient,
+    pool: &Pool,
+    submission: Submission,
+    key: &str,
+    how: &Run<'_>,
+    stop: impl Future<Output = ()>,
+) -> Result<u8> {
+    let mut stop = pin!(stop);
+    let submitted =
+        agent::submit_keyed(client, pool, how.state, submission, key, stop.as_mut()).await?;
+    let Some(job) = submitted else {
+        return Ok(130);
+    };
     tokio::select! {
         biased;
         () = stop => {
             // A replay of a key first submitted detached only watches it.
             if !job.detached() {
-                job.cancel(client).await?;
+                let id = job.id();
+                job.cancel(client).await.with_context(|| {
+                    format!("job {id} was not cancelled and may still run")
+                })?;
             }
             Ok(130)
         }

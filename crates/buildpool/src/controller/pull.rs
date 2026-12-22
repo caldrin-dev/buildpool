@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 /// Worker must stop before this interval has elapsed since its last acknowledged request began.
 pub const LEASE_MS: u64 = 30_000;
 
+/// How long one pull request may wait for its answer.
+pub(crate) const REQUEST_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LocalTicket {
@@ -204,6 +207,14 @@ pub(crate) fn denied(error: &anyhow::Error) -> bool {
         })
 }
 
+/// Whether the controller does not know the job a request names.
+#[cfg(feature = "engine")]
+pub(crate) fn not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<Refused>()
+        .is_some_and(|Refused(status)| *status == reqwest::StatusCode::NOT_FOUND)
+}
+
 /// A controller that rejects a ticket asking for egress (400 from a release
 /// that does not know the field, 422 from one without a signer) gets an
 /// explanation. Other failures, such as an outage, read as they are.
@@ -252,7 +263,7 @@ impl PullClient {
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(5))
+            .timeout(REQUEST_LIMIT)
             .build()?;
         Ok(Self {
             base,

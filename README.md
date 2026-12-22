@@ -246,6 +246,30 @@ that Mac. Detached and keyed jobs, with their key and local result, are kept for
 time budget plus 24 hours from submission, after which the key is forgotten. Logs stay in the submitter's state
 directory.
 
+#### Controller outages
+
+`run --pull`, `jobs watch --pull`, `jobs cancel --pull` and
+`logs --pull --follow` keep going while the controller does not answer or replies
+with a 5xx status. They ask again after 250 ms and then up to once a second, and
+print one line on stderr when the controller stops answering and one when it is
+back. A submission is repeated with the same ticket, so it never starts a second
+job. A 4xx reply still ends the command at once.
+
+They give up after 60 seconds without an answer, twice the lease period. By then
+no job that ran when the controller went away can still end with a result.
+
+- A foreground job without a key ends with its submitter, with exit code 125: no
+  agent starts it, or keeps it running, once the submitter is gone.
+- A detached or keyed job stays as it is. `jobs watch --pull --json` reports
+  `status` `unknown` and `outcome` `infrastructure`. Watch the job again, or
+  submit it again with the same key.
+
+Interrupting `run --pull` stops the wait for the job at once, also during an
+outage. The command then goes on trying to deliver the cancellation until the 60
+seconds are over. After 2 seconds it says so, and a further interruption ends it
+immediately with exit code 130. A keyed job whose cancellation was not delivered
+may still run: the command names it and exits with 125 if it gave up by itself.
+
 ### Pull job outcome
 
 `buildpool jobs watch --pull --json ID` waits like `watch --pull`, then prints
@@ -352,8 +376,9 @@ new process in time can renew its lease or report its result. The agent or a
 foreground `run --pull` can still give up while the controller is away, and
 either one then ends its job. An agent stops its job 20 seconds after it sent the
 last accepted renewal; a v0.13.0 agent stops it at the first renewal that fails.
-A v0.13.0 foreground submitter cancels its job after two failed status requests
-in a row. To let every job finish, drain first.
+A foreground submitter gives up after 60 seconds without an answer (see
+[Controller outages](#controller-outages)); a v0.13.0 one cancels its job after
+two failed status requests in a row. To let every job finish, drain first.
 
 The new process holds the slots of a job until its agent reports the end or the
 lease expires. That is 30 seconds from its start, whatever the clock says, or

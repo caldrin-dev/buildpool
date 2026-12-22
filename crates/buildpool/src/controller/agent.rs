@@ -1,7 +1,7 @@
 //! Outbound Studio worker and paired foreground submitter.
 use super::{
     Submission,
-    pull::{Completion, Lease, LocalTicket, Poll, PullClient, unanswered},
+    pull::{Completion, LEASE_MS, Lease, LocalTicket, Poll, PullClient, REQUEST_LIMIT, unanswered},
 };
 use crate::{
     ContainerSource, JobResult, Pool, Provider, Worker,
@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 mod durable;
 mod engine_gate;
 mod hold;
+mod link;
 mod logs;
 mod outage;
 mod remote;
@@ -36,7 +37,8 @@ mod spool;
 #[cfg(test)]
 mod tests;
 
-pub use durable::{KeyConflict, PullJob, RETENTION, submit_durable};
+pub use durable::{KeyConflict, PullJob, RETENTION, submit_durable, submit_keyed};
+use link::Link;
 pub(crate) use logs::append_log;
 pub use report::{PullOutcome, PullReport, PullStatus};
 
@@ -51,6 +53,17 @@ const TERMS: hold::Terms = if cfg!(test) {
 } else {
     hold::TERMS
 };
+
+/// How long a leased job may wait for its submitter to learn the job's number.
+/// The answer to the submission may be lost in an outage that this agent's
+/// lease survives, and the submitter then asks again.
+const BINDING_LIMIT: Duration = Duration::from_millis(LEASE_MS);
+const _: () = assert!(
+    BINDING_LIMIT.as_millis()
+        >= (hold::TERMS.lease.as_millis() - hold::TERMS.margin.as_millis())
+            + REQUEST_LIMIT.as_millis()
+            + link::LONGEST_PAUSE.as_millis()
+);
 
 fn random_id() -> Result<String> {
     let mut bytes = [0_u8; 32];
@@ -144,6 +157,11 @@ fn admit(pool: &Pool, submission: Submission) -> Result<(Submission, String, u64
 
 /// Queue one locally authorized job. The caller owns the only copy of the
 /// output destination and publishes it only after accepted completion.
+///
+/// `shutdown` ends the wait at once and cancels the job. While the controller
+/// is away this goes on trying to deliver that, for as long as it would have
+/// waited for the job. Dropping the future stops that too, and the job ends
+/// without its submitter.
 pub async fn submit(
     client: &PullClient,
     pool: &Pool,
@@ -163,34 +181,30 @@ pub async fn submit(
         pending = stage => pending??,
     };
     let ticket = &pending.ticket;
+    let link = Link::new(client);
     // Set once the controller reported a terminal state: nothing is left to cancel.
     let ended = AtomicBool::new(false);
     let wait = async {
-        let id = match client.submit(ticket).await {
-            Ok(id) => id,
-            Err(_) => client.submit(ticket).await?,
-        };
+        let id = link.submit(ticket).await?;
         pending.bind(id)?;
         use durable::{JobInterrupted, Settled};
-        Ok(
-            match durable::settle(client, ticket, pending.dir()).await? {
-                Settled::Cancelled => None,
-                Settled::Finished(succeeded) => Some(succeeded),
-                Settled::Interrupted(reason) => {
-                    ended.store(true, Ordering::Relaxed);
-                    return Err(JobInterrupted(reason).into());
-                }
-                Settled::Unfinished(unfinished) => {
-                    ended.store(true, Ordering::Relaxed);
-                    return Err(unfinished.error);
-                }
-            },
-        )
+        Ok(match durable::settle(&link, ticket, pending.dir()).await? {
+            Settled::Cancelled => None,
+            Settled::Finished(succeeded) => Some(succeeded),
+            Settled::Interrupted(reason) => {
+                ended.store(true, Ordering::Relaxed);
+                return Err(JobInterrupted(reason).into());
+            }
+            Settled::Unfinished(unfinished) => {
+                ended.store(true, Ordering::Relaxed);
+                return Err(unfinished.error);
+            }
+        })
     };
     let outcome = tokio::select! {
         biased;
         () = &mut shutdown => {
-            client.cancel(ticket).await?;
+            link.withdraw(ticket).await?;
             return Ok(None);
         }
         outcome = timeout(budget, wait) => outcome.context("local controller deadline elapsed").and_then(|result| result),
@@ -202,7 +216,14 @@ pub async fn submit(
         Ok(None) => Ok(None),
         Err(error) => {
             if !ended.load(Ordering::Relaxed) {
-                let _ = client.cancel(ticket).await;
+                // The error says why the job ends. An interruption leaves the
+                // cancellation to the agent, which stops a job on its own once
+                // the submitter is gone.
+                tokio::select! {
+                    biased;
+                    () = &mut shutdown => {}
+                    _ = link.cancel(ticket) => {}
+                }
             }
             Err(error)
         }
@@ -333,7 +354,7 @@ async fn assigned(
         ensure!(confirmed().await, "lease withdrawn");
         // Submission and poll may race. Never trust a controller-supplied job
         // number until the originating process has bound its local ticket.
-        timeout(Duration::from_secs(12), async {
+        timeout(BINDING_LIMIT, async {
             while !dir.join("job").is_file() && spool::alive(&dir) {
                 sleep(Duration::from_millis(25)).await;
             }

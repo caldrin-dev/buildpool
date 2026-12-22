@@ -1,7 +1,7 @@
 //! Detached and keyed pull submissions. A durable entry outlives its
 //! submitting process, so any local process of the same user can later watch,
 //! read logs from or cancel the job by number. Ohio still sees only the ticket.
-use super::{LocalTicket, PullClient, Submission, logs, random_id, spool};
+use super::{Link, LocalTicket, PullClient, Submission, logs, random_id, spool};
 use crate::{
     JobResult, Outcome, Pool,
     controller::{
@@ -86,34 +86,26 @@ pub(super) struct Unfinished {
 
 /// Wait until the controller reports a terminal state, and for a job whose
 /// command ran until the executor's local receipt is present.
-pub(super) async fn settle(
-    client: &PullClient,
-    ticket: &LocalTicket,
-    dir: &Path,
-) -> Result<Settled> {
-    settle_timed(client, ticket, dir)
+pub(super) async fn settle(link: &Link<'_>, ticket: &LocalTicket, dir: &Path) -> Result<Settled> {
+    settle_timed(link, ticket, dir)
         .await
         .map(|(settled, _)| settled)
 }
 
 /// [`settle`], also returning the timing the controller sent with the
 /// terminal status reply.
-pub(super) async fn settle_timed(
-    client: &PullClient,
+async fn settle_timed(
+    link: &Link<'_>,
     ticket: &LocalTicket,
     dir: &Path,
 ) -> Result<(Settled, Option<PullTiming>)> {
     loop {
-        let reply = match client.local_status(ticket).await {
-            Ok(reply) => reply,
-            Err(_) => client.local_status(ticket).await?,
-        };
         let LocalStatus {
             status,
             outcome,
             error,
             timing,
-        } = reply;
+        } = link.local_status(ticket).await?;
         match status.as_str() {
             "queued" | "scheduling" | "running" | "cancelling" => {
                 sleep(Duration::from_millis(250)).await
@@ -237,15 +229,25 @@ impl PullJob {
         client.status(&self.ticket).await
     }
 
-    /// Request cancellation; true once the controller has accepted it.
+    /// Request cancellation; true once the controller has accepted it. A
+    /// request without an answer is repeated through a short outage.
     pub async fn cancel(&self, client: &PullClient) -> Result<bool> {
-        client.cancel(&self.ticket).await
+        Link::new(client).cancel(&self.ticket).await
     }
 
     /// The same page contract as the controller's job log endpoint. A page is
     /// complete once the job is terminal and no executor still writes.
     pub async fn logs(&self, client: &PullClient, after: i64) -> Result<LogPage> {
-        let status = self.status(client).await?;
+        self.page(self.status(client).await?, after)
+    }
+
+    /// The next [`logs`](Self::logs) page for a reader that follows the job,
+    /// also through a short outage of the controller.
+    pub async fn follow(&self, client: &PullClient, after: i64) -> Result<LogPage> {
+        self.page(Link::new(client).status(&self.ticket).await?, after)
+    }
+
+    fn page(&self, status: String, after: i64) -> Result<LogPage> {
         let terminal = matches!(
             status.as_str(),
             "succeeded" | "failed" | "cancelled" | "interrupted"
@@ -260,8 +262,10 @@ impl PullJob {
     }
 
     /// Wait for the job, then publish its output once. `None` means cancelled.
+    /// This fails if the controller stays away for too long, and the job then
+    /// stays as it is: whoever waits for it may ask again.
     pub async fn wait(&self, client: &PullClient) -> Result<Option<JobResult>> {
-        match settle(client, &self.ticket, &self.dir).await? {
+        match settle(&Link::new(client), &self.ticket, &self.dir).await? {
             Settled::Cancelled => Ok(None),
             Settled::Interrupted(reason) => Err(JobInterrupted(reason).into()),
             Settled::Finished(succeeded) => self.collect(succeeded).await.map(Some),
@@ -273,7 +277,7 @@ impl PullJob {
         &self,
         client: &PullClient,
     ) -> Result<(Settled, Option<PullTiming>)> {
-        settle_timed(client, &self.ticket, &self.dir).await
+        settle_timed(&Link::new(client), &self.ticket, &self.dir).await
     }
 
     pub(super) async fn collect(&self, succeeded: bool) -> Result<JobResult> {
@@ -296,6 +300,51 @@ pub async fn submit_durable(
     key: Option<&str>,
     detached: bool,
 ) -> Result<PullJob> {
+    let dir = entry(client, pool, state, submission, key, detached).await?;
+    match number(&Link::new(client), dir.clone()).await {
+        // Without a key, nothing can find this entry again.
+        Err(error) if key.is_none() => Err(discard(&dir, error)),
+        numbered => numbered,
+    }
+}
+
+/// Submit a keyed job for a caller that stays to wait for it. `None` once
+/// `shutdown` ended the submission: the job is then cancelled, unless it was
+/// first submitted detached.
+pub async fn submit_keyed(
+    client: &PullClient,
+    pool: &Pool,
+    state: &Path,
+    submission: Submission,
+    key: &str,
+    shutdown: impl Future<Output = ()>,
+) -> Result<Option<PullJob>> {
+    let dir = entry(client, pool, state, submission, Some(key), false).await?;
+    let ticket = spool::ticket(&dir)?;
+    let handed_over = spool::durable(&dir).is_some_and(|value| value.detached);
+    let link = Link::new(client);
+    tokio::select! {
+        biased;
+        () = shutdown => {
+            // No agent runs the job: its number was never bound.
+            if !handed_over {
+                link.withdraw(&ticket).await?;
+            }
+            Ok(None)
+        }
+        job = number(&link, dir) => job.map(Some),
+    }
+}
+
+/// The durable entry of a submission: the one its key names, or a new one.
+async fn entry(
+    client: &PullClient,
+    pool: &Pool,
+    state: &Path,
+    submission: Submission,
+    key: Option<&str>,
+    detached: bool,
+) -> Result<PathBuf> {
     let spool = spool::root(state)?;
     ensure!(
         spool::durable_supported(&spool),
@@ -312,7 +361,7 @@ pub async fn submit_durable(
     if let Some(key) = &key
         && let Some(handle) = key.replay()?
     {
-        return number(client, &root, &handle).await;
+        return Ok(root.join(handle));
     }
     let (submission, platform, wait_ms, budget) = super::admit(pool, submission)?;
     let keep_until = now_ms().saturating_add(u64::try_from((budget + RETENTION).as_millis())?);
@@ -331,16 +380,12 @@ pub async fn submit_durable(
             Ok(None) => {}
             Ok(Some(winner)) => {
                 fs::remove_dir_all(&dir)?;
-                return number(client, &root, &winner).await;
+                return Ok(root.join(winner));
             }
             Err(error) => return Err(discard(&dir, error)),
         }
     }
-    match number(client, &root, &handle).await {
-        // Without a key, nothing can find this entry again.
-        Err(error) if key.is_none() => Err(discard(&dir, error)),
-        numbered => numbered,
-    }
+    Ok(dir)
 }
 
 fn discard(dir: &Path, error: anyhow::Error) -> anyhow::Error {
@@ -351,16 +396,12 @@ fn discard(dir: &Path, error: anyhow::Error) -> anyhow::Error {
 }
 
 /// Submit a staged ticket (idempotent by handle) and bind its number.
-async fn number(client: &PullClient, root: &Path, handle: &str) -> Result<PullJob> {
-    let dir = root.join(handle);
+async fn number(link: &Link<'_>, dir: PathBuf) -> Result<PullJob> {
     let ticket = spool::ticket(&dir)?;
     let id = match spool::bound(&dir)? {
         Some(id) => id,
         None => {
-            let id = match client.submit(&ticket).await {
-                Ok(id) => id,
-                Err(_) => client.submit(&ticket).await?,
-            };
+            let id = link.submit(&ticket).await?;
             spool::bind(&dir, ticket.wait_ms, id)?;
             id
         }
