@@ -203,12 +203,12 @@ fn followed_output_is_printed_during_an_outage_and_only_once() {
         let root = scene(&format!("follow-{json}"));
         let (back, away) = mpsc::channel();
         let server = controller(vec![
-            Answer::At("/v1/local/submit", "7"),
-            Answer::At("/v1/local/status", "\"running\""),
+            Answer::At("POST /v1/local/submit", "7"),
+            Answer::At("POST /v1/local/status", "\"running\""),
             Answer::Away(away),
-            Answer::At("/v1/local/status", "\"running\""),
+            Answer::At("POST /v1/local/status", "\"running\""),
             Answer::Broken,
-            Answer::At("/v1/local/status", "\"succeeded\""),
+            Answer::At("POST /v1/local/status", "\"succeeded\""),
         ]);
         let logs = detached(&root, &server);
         write_output(&logs, 0..3);
@@ -260,6 +260,56 @@ fn followed_output_is_printed_before_the_command_gives_up() {
         assert_eq!(lines, numbered(expected), "{name}");
         let told = String::from_utf8_lossy(&output.stderr);
         assert!(told.contains("does not know this job"), "{told}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// `logs --failed` that does not follow reads page by page. If it fails between
+/// two of them, the last lines it read are not the last lines of the job.
+#[test]
+fn a_partly_read_log_has_no_last_lines() {
+    let root = scene("partly-read");
+    let server = controller(vec![
+        Answer::Json("7"),
+        Answer::Json("\"failed\""),
+        Answer::Unknown,
+    ]);
+    write_output(&detached(&root, &server), 0..150);
+    let mut logs = buildpool(&root, &server);
+    let output = logs.args(["logs", "--pull", "--failed", "7"]).output();
+    let output = output.unwrap();
+    assert_eq!(output.status.code(), Some(125), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// If the output cannot be read either, the error still begins with why the
+/// command gave up. A read error alone is told once.
+#[test]
+fn an_unreadable_output_does_not_hide_the_answer_of_the_controller() {
+    const UNREADABLE: &str = "Is a directory";
+    for (name, answer, expected) in [
+        (
+            "refused",
+            Answer::Unknown,
+            "buildpool: the controller does not know this job",
+        ),
+        (
+            "answered",
+            Answer::Json("\"running\""),
+            "buildpool: Is a directory",
+        ),
+    ] {
+        let root = scene(&format!("unreadable-{name}"));
+        let server = controller(vec![Answer::Json("7"), answer]);
+        fs::create_dir(detached(&root, &server)).unwrap();
+        let mut follow = buildpool(&root, &server);
+        follow.args(["logs", "--pull", "--follow", "7"]);
+        let output = follow.output().unwrap();
+        assert_eq!(output.status.code(), Some(125), "{output:?}");
+        let told = String::from_utf8_lossy(&output.stderr);
+        assert!(told.starts_with(expected), "{told}");
+        assert_eq!(told.matches(UNREADABLE).count(), 1, "{told}");
         fs::remove_dir_all(&root).unwrap();
     }
 }

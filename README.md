@@ -282,10 +282,13 @@ back. A submission is repeated with the same ticket, so it never starts a second
 job. A 4xx reply still ends the command at once.
 
 They give up after 60 seconds without an answer, twice the lease period. By then
-no job that ran when the controller went away can still end with a result.
+no job that ran when the controller went away can still end with a result. The 60
+seconds count from the start of the first request that got no answer, so they are
+the same whether the controller refuses connections or never replies.
 
 - A foreground job without a key ends with its submitter, with exit code 125: no
-  agent starts it, or keeps it running, once the submitter is gone.
+  agent starts it, or keeps it running, once the submitter is gone. Before the
+  command exits, it tries once more to cancel the job, for up to 5 seconds.
 - A detached or keyed job stays as it is. `jobs watch --pull --json` reports
   `status` `unknown` and `outcome` `infrastructure`. Watch the job again, or
   submit it again with the same key. If the job number never reached this Mac and

@@ -12,7 +12,7 @@ fn client() -> PullClient {
     PullClient::new("http://127.0.0.1:9", &"f".repeat(64)).unwrap()
 }
 
-fn recorded(client: &PullClient) -> (Link<'_>, Lines) {
+fn recorded<C>(client: &C) -> (Link<'_, C>, Lines) {
     let lines = Lines::default();
     let sink = lines.clone();
     let log = Box::new(move |line: &str| sink.lock().unwrap().push(line.into()));
@@ -25,6 +25,45 @@ async fn reply(status: StatusCode) -> Result<()> {
     } else {
         Err(Refused(status).into())
     }
+}
+
+/// Asks a controller that accepts connections and never replies, first until
+/// `link` gives up, and then once more.
+async fn hang<C, T: std::fmt::Debug>(link: &Link<'_, C>, request: impl AsyncFn() -> Result<T>) {
+    let started = Instant::now();
+    let error = request().await.unwrap_err();
+    assert_eq!(started.elapsed().as_secs(), OUTAGE_LIMIT.as_secs());
+    assert!(unanswered(&error), "{error:#}");
+    assert!(link.left().is_zero());
+    let again = Instant::now();
+    let error = request().await.unwrap_err();
+    assert_eq!(again.elapsed().as_secs(), REQUEST_LIMIT.as_secs());
+    assert!(unanswered(&error), "{error:#}");
+}
+
+/// The time that a request waits in vain counts, for each client with its own
+/// limit for one request.
+#[tokio::test(start_paused = true)]
+async fn a_controller_that_never_replies_gets_no_longer_than_the_limit() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+
+    let client = Client::new(&url, "token".into()).unwrap();
+    let (link, lines) = recorded(&client);
+    hang(&link, async || link.job(5).await).await;
+    assert_eq!(lines.lock().unwrap().len(), 1);
+
+    let client = PullClient::new(&url, &"f".repeat(64)).unwrap();
+    let (link, lines) = recorded(&client);
+    let ticket = LocalTicket {
+        handle: "a".repeat(64),
+        digest: "b".repeat(64),
+        platform: "linux/arm64".into(),
+        wait_ms: 1,
+        egress: None,
+    };
+    hang(&link, async || link.status(&ticket).await).await;
+    assert_eq!(lines.lock().unwrap().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

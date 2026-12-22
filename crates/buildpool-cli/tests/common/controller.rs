@@ -10,7 +10,8 @@ use std::{
 /// How a controller treats one request.
 pub enum Answer {
     Json(&'static str),
-    /// JSON for a request with this path, which must be the next one.
+    /// JSON for this request, such as `GET /v1/jobs/5`, which must be the next
+    /// one.
     At(&'static str, &'static str),
     Unknown,
     Broken,
@@ -20,25 +21,53 @@ pub enum Answer {
     Away(Receiver<()>),
 }
 
-/// Reads one request and returns its path.
-fn read_request(stream: &TcpStream) -> String {
-    let mut request = BufReader::new(stream);
+#[derive(Debug, Default, PartialEq)]
+struct Request {
+    /// The method and the path.
+    line: String,
+    idempotency_key: Option<String>,
+    body: Vec<u8>,
+}
+
+fn read_request(stream: &TcpStream) -> Request {
+    let mut stream = BufReader::new(stream);
     let mut first = String::new();
-    request.read_line(&mut first).unwrap();
-    let mut length = 0;
+    stream.read_line(&mut first).unwrap();
+    let (line, _version) = first.rsplit_once(' ').unwrap();
+    let mut request = Request {
+        line: line.to_owned(),
+        ..Request::default()
+    };
     loop {
         let mut line = String::new();
-        request.read_line(&mut line).unwrap();
+        stream.read_line(&mut line).unwrap();
         let line = line.trim().to_ascii_lowercase();
         if let Some(value) = line.strip_prefix("content-length:") {
-            length = value.trim().parse().unwrap();
+            request.body.resize(value.trim().parse().unwrap(), 0);
+        }
+        if let Some(value) = line.strip_prefix("idempotency-key:") {
+            request.idempotency_key = Some(value.trim().to_owned());
         }
         if line.is_empty() {
             break;
         }
     }
-    request.read_exact(&mut vec![0; length]).unwrap();
-    first.split(' ').nth(1).unwrap_or_default().to_owned()
+    stream.read_exact(&mut request.body).unwrap();
+    request
+}
+
+/// Accepts the next request. One like the request before it repeats that one,
+/// so it has the same key and content. A submission has a key.
+fn accept(listener: &TcpListener, last: &mut Request) -> TcpStream {
+    let (stream, _) = listener.accept().unwrap();
+    let request = read_request(&stream);
+    if request.line == last.line {
+        assert_eq!(request, *last);
+    }
+    let keyed = request.line.starts_with("POST /v1/submissions/");
+    assert_eq!(request.idempotency_key.is_some(), keyed, "{request:?}");
+    *last = request;
+    stream
 }
 
 /// A controller that gives one answer per connection, and then is gone.
@@ -47,30 +76,25 @@ pub fn controller(answers: Vec<Answer>) -> String {
     let url = format!("http://{}", listener.local_addr().unwrap());
     thread::spawn(move || {
         let mut kept = None;
+        let mut request = Request::default();
         for answer in answers {
-            let (stream, path) = kept.take().unwrap_or_else(|| {
-                let (stream, _) = listener.accept().unwrap();
-                let path = read_request(&stream);
-                (stream, path)
-            });
+            let kept_stream = kept.take();
+            let mut stream = kept_stream.unwrap_or_else(|| accept(&listener, &mut request));
             let (status, body) = match answer {
                 Answer::Json(body) => ("200 OK", body),
                 Answer::At(expected, body) => {
-                    assert_eq!(path, expected);
+                    assert_eq!(request.line, expected);
                     ("200 OK", body)
                 }
                 Answer::Unknown => ("404 Not Found", ""),
                 Answer::Broken => ("500 Internal Server Error", ""),
                 Answer::Lost => continue,
                 Answer::Away(back) => {
-                    let mut request = (stream, path);
                     while back.try_recv() == Err(TryRecvError::Empty) {
-                        drop(request);
-                        let (stream, _) = listener.accept().unwrap();
-                        let path = read_request(&stream);
-                        request = (stream, path);
+                        drop(stream);
+                        stream = accept(&listener, &mut request);
                     }
-                    kept = Some(request);
+                    kept = Some(stream);
                     continue;
                 }
             };
@@ -79,7 +103,7 @@ pub fn controller(answers: Vec<Answer>) -> String {
                 "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\n\
                  Content-Length: {size}\r\n\r\n{body}"
             );
-            (&stream).write_all(reply.as_bytes()).unwrap();
+            stream.write_all(reply.as_bytes()).unwrap();
         }
     });
     url

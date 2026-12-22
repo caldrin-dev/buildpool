@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use buildpool::controller::{
     Client, LogEntry, LogPage,
     agent::{Link, PullJob},
@@ -160,10 +160,20 @@ async fn follow(client: &PullClient, job: &PullJob, printer: &mut Printer) -> Re
             page.entries.retain(|entry| entry.cursor > printer.cursor);
             Ok(page)
         }
-        Err(error) => {
-            printer.print_written(job)?;
-            Err(error)
-        }
+        // All the output so far is here, so its last lines are known even if
+        // the job goes on.
+        Err(error) => match printer
+            .print_written(job)
+            .and_then(|()| printer.print_tail())
+        {
+            Ok(()) => Err(error),
+            // The page of a job that did get its answer is read here too, and
+            // then both are the same error.
+            Err(unread) if unread.to_string() == error.to_string() => Err(error),
+            Err(unread) => Err(anyhow!(
+                "{error:#}; the output of the job could not be printed to its end: {unread:#}"
+            )),
+        },
     }
 }
 
@@ -175,13 +185,7 @@ pub(super) async fn run(source: &Source<'_>, options: Options) -> Result<u8> {
         tail: VecDeque::new(),
     };
     loop {
-        let page = match source.page(&options, &mut printer).await {
-            Ok(page) => page,
-            Err(error) => {
-                printer.print_tail()?;
-                return Err(error);
-            }
-        };
+        let page = source.page(&options, &mut printer).await?;
         let more = page.entries.len() == 64;
         printer.print(page.entries)?;
         if page.complete {

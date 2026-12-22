@@ -6,7 +6,7 @@
 //! itself wait as long, so an outage looks the same to every caller.
 use super::super::{
     Client, JobView, LogPage, Submission,
-    pull::{LEASE_MS, LocalStatus, LocalTicket, PullClient, not_found, unanswered},
+    pull::{LEASE_MS, LocalStatus, LocalTicket, PullClient, REQUEST_LIMIT, not_found, unanswered},
 };
 use super::engine_gate::Sink;
 use crate::JobResult;
@@ -15,18 +15,20 @@ use std::{
     sync::{Mutex, PoisonError},
     time::Duration,
 };
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 
 #[cfg(test)]
 mod tests;
 
-/// How long the controller may stay away before a submitter gives up.
+/// How long the controller may stay away before a submitter gives up, from the
+/// start of the first request that got no answer.
 ///
 /// An agent that gets no answer has stopped its job, and stopped reporting its
 /// end, one lease period after its last accepted renewal. The second period
 /// covers what the submitter cannot see: that renewal may have been accepted
-/// after the submitter's first failed request, and the agent's last report may
-/// still wait for its answer. After that, no job that ran when the outage
+/// while the submitter's first failed request was open, which is
+/// [`REQUEST_LIMIT`] at most for a pull job, and the agent's last report may
+/// wait as long for its answer. After that, no job that ran when the outage
 /// began can still end with a result.
 pub(super) const OUTAGE_LIMIT: Duration = Duration::from_millis(2 * LEASE_MS);
 
@@ -36,7 +38,7 @@ const FIRST_PAUSE: Duration = Duration::from_millis(250);
 pub(super) const LONGEST_PAUSE: Duration = Duration::from_secs(1);
 
 struct Silence {
-    /// When the first request of the current outage failed.
+    /// When the first request that failed in the current outage began.
     since: Option<Instant>,
     log: Sink,
 }
@@ -142,23 +144,30 @@ impl<'a, C> Link<'a, C> {
     }
 
     /// Repeats `request` until the controller answers it, if only to refuse
-    /// it, or has been away for [`OUTAGE_LIMIT`]. An outage counts across
-    /// requests, so once it is over the limit each one is tried only once.
+    /// it, or has been away for [`OUTAGE_LIMIT`]. No request is left open for
+    /// longer than that. An outage counts across requests, so once it is over
+    /// the limit each one is tried only once, for [`REQUEST_LIMIT`].
     async fn ask<T, F>(&self, request: impl Fn() -> F) -> Result<T>
     where
         F: Future<Output = Result<T>>,
     {
         let mut pause = FIRST_PAUSE;
         loop {
-            let error = match request().await {
-                Err(error) if unanswered(&error) => error,
-                answer => {
+            let started = Instant::now();
+            let left = self.left();
+            let limit = if left.is_zero() { REQUEST_LIMIT } else { left };
+            let answer = timeout(limit, request()).await;
+            let error = match answer.context("waiting for its reply") {
+                Ok(Err(error)) if unanswered(&error) => error,
+                Ok(answer) => {
                     self.answered();
                     return answer;
                 }
+                Err(cut_short) => cut_short,
             };
-            let left = OUTAGE_LIMIT.saturating_sub(self.failed(&error));
-            if left.is_zero() {
+            self.failed(started, &error);
+            sleep(pause.min(self.left())).await;
+            if self.left().is_zero() {
                 return Err(error).with_context(|| {
                     format!(
                         "the controller did not answer for {} seconds",
@@ -166,23 +175,27 @@ impl<'a, C> Link<'a, C> {
                     )
                 });
             }
-            sleep(pause.min(left)).await;
             pause = LONGEST_PAUSE.min(pause * 2);
         }
     }
 
-    /// Notes a request without an answer and returns how long the outage has
-    /// lasted.
-    fn failed(&self, error: &anyhow::Error) -> Duration {
+    /// How long the current outage, or one that begins now, may still last.
+    fn left(&self) -> Duration {
+        let silence = self.silence.lock().unwrap_or_else(PoisonError::into_inner);
+        let lasted = silence.since.map(|since| since.elapsed());
+        OUTAGE_LIMIT.saturating_sub(lasted.unwrap_or_default())
+    }
+
+    /// Notes that a request which `started` then got no answer.
+    fn failed(&self, started: Instant, error: &anyhow::Error) {
         let mut silence = self.silence.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(since) = silence.since {
-            return since.elapsed();
+        if silence.since.is_some() {
+            return;
         }
-        silence.since = Some(Instant::now());
+        silence.since = Some(started);
         (silence.log)(&format!(
             "buildpool: the controller does not answer, retrying: {error:#}"
         ));
-        Duration::ZERO
     }
 
     fn answered(&self) {

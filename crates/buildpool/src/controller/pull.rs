@@ -190,10 +190,14 @@ impl std::error::Error for Refused {}
 
 /// Whether a failed request says nothing about what it asked: the controller
 /// could not be reached, its reply was lost, or it (or the proxy in front of
-/// it) failed. A lease it no longer holds is `false`, not an error, and a
-/// request it rejects gets a 4xx status.
+/// it) failed. A request that was cut short because the time for it was over
+/// counts too. A lease the controller no longer holds is `false`, not an
+/// error, and a request it rejects gets a 4xx status.
 #[cfg(feature = "engine")]
 pub(crate) fn unanswered(error: &anyhow::Error) -> bool {
+    if error.is::<tokio::time::error::Elapsed>() {
+        return true;
+    }
     let status = match error.downcast_ref::<Refused>() {
         Some(Refused(status)) => Some(*status),
         None => error.downcast_ref::<HttpError>().map(|error| error.status),
