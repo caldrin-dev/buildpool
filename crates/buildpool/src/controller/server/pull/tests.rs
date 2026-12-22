@@ -6,6 +6,7 @@ mod egress;
 mod engine_fault;
 mod restart;
 mod stall;
+mod submitter;
 
 fn policy() -> PullListener {
     PullListener {

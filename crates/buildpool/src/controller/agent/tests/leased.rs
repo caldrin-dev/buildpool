@@ -107,8 +107,14 @@ impl Scene {
         let mut pool = Pool::new(Config::parse(LEASING)?, &root, dagger(&root))?;
         pool.dial_leased_engines(engine.trim_start_matches("tcp://").into());
         let base = spool::root(&root)?;
-        let pending =
-            spool::Pending::stage(&base, submission(&root), "linux/amd64".into(), 60_000, true)?;
+        let pending = spool::Pending::stage(
+            &base,
+            submission(&root),
+            "linux/amd64".into(),
+            60_000,
+            true,
+            &CancellationToken::new(),
+        )?;
         pending.bind(13)?;
         Ok(Self {
             _tmp: tmp,

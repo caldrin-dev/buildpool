@@ -5,8 +5,10 @@
 //! accepted. The agent counts from before it sent that renewal, so a slow
 //! answer never makes the lease look longer than it is, and stops
 //! `Terms::margin` earlier.
-use super::super::pull::{Completion, LEASE_MS, Lease, Poll, PullClient, denied, unanswered};
-use super::pause;
+use super::super::pull::{
+    Completion, LEASE_MS, Lease, Poll, PullClient, REQUEST_LIMIT, denied, unanswered,
+};
+use super::{link::LONGEST_PAUSE, pause};
 use crate::{engine::SESSION_STOP, queue::now_ms};
 use anyhow::Result;
 use std::{
@@ -23,7 +25,7 @@ mod tests;
 
 /// The timing of a lease.
 #[derive(Clone, Copy)]
-pub(super) struct Terms {
+pub(in crate::controller) struct Terms {
     /// How often an agent renews the lease of the job it runs.
     pub renewal: Duration,
     /// The pause after a request that got no answer.
@@ -33,6 +35,10 @@ pub(super) struct Terms {
     /// What is left of the lease when the agent gives up on it, to stop the
     /// job in.
     pub margin: Duration,
+    /// How long a leased job may wait for its submitter to learn the job's
+    /// number. The answer to the submission may be lost in an outage that this
+    /// lease survives, and the submitter then asks again.
+    pub binding: Duration,
 }
 
 pub(super) const TERMS: Terms = Terms {
@@ -40,9 +46,14 @@ pub(super) const TERMS: Terms = Terms {
     retry: Duration::from_secs(1),
     lease: Duration::from_millis(LEASE_MS),
     margin: Duration::from_secs(10),
+    binding: Duration::from_millis(LEASE_MS),
 };
 // Stopping a job's engine session may take all of its own limit.
 const _: () = assert!(TERMS.margin.as_millis() >= 2 * SESSION_STOP.as_millis());
+const _: () = assert!(
+    TERMS.binding.as_millis()
+        >= TERMS.limit().as_millis() + REQUEST_LIMIT.as_millis() + LONGEST_PAUSE.as_millis()
+);
 
 impl Terms {
     /// How long a job may run past the start of its last accepted renewal.
@@ -175,7 +186,7 @@ impl<H: Holder> Hold<H> {
             }
             let sent = self.holder.now();
             let Some(left) = self.left() else {
-                eprintln!("buildpool: could not renew a lease in time, stopping its job");
+                crate::log_line!("buildpool: could not renew a lease in time, stopping its job");
                 return false;
             };
             match timeout(left, self.holder.renew()).await {
@@ -189,12 +200,14 @@ impl<H: Holder> Hold<H> {
                 }
                 Ok(Err(error)) if unanswered(&error) => {
                     if !reported {
-                        eprintln!("buildpool: renewing a lease failed, retrying: {error:#}");
+                        crate::log_line!("buildpool: renewing a lease failed, retrying: {error:#}");
                         reported = true;
                     }
                 }
                 Ok(Err(error)) => {
-                    eprintln!("buildpool: the controller refused to renew a lease: {error:#}");
+                    crate::log_line!(
+                        "buildpool: the controller refused to renew a lease: {error:#}"
+                    );
                     return false;
                 }
                 Ok(Ok(_)) => return false,
@@ -264,11 +277,11 @@ impl<H: Holder> Hold<H> {
             let left = self.terms.lease.saturating_sub(passed);
             let last = left.is_zero() || stopping.is_cancelled();
             if !unanswered(&error) || (repeated && last) {
-                eprintln!("buildpool: could not report a finished job: {error:#}");
+                crate::log_line!("buildpool: could not report a finished job: {error:#}");
                 return Ok(false);
             }
             if !repeated {
-                eprintln!("buildpool: reporting a finished job failed, retrying: {error:#}");
+                crate::log_line!("buildpool: reporting a finished job failed, retrying: {error:#}");
                 repeated = true;
             }
             pause(self.terms.retry.min(left), stopping).await;

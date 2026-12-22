@@ -1,5 +1,5 @@
 //! Private local authorization. The controller never supplies a path or command.
-use super::{LocalTicket, Submission, random_id};
+use super::{LocalTicket, REQUEST_LIMIT, Submission, link::OUTAGE_LIMIT, random_id};
 use crate::{
     ContainerSource, JobResult, Outcome, queue::now_ms, slots::FileLock, source_files::filters,
 };
@@ -8,15 +8,23 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, TryLockError},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
-    process::{Command, ExitStatus},
+    process::{Child, Command, ExitStatus, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 use tempfile::{NamedTempFile, TempDir};
+use tokio_util::sync::CancellationToken;
 
 const MAX_RESULT: u64 = 16 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 1024 * 1024;
+
+/// How long an entry stays unbound at most, beyond its job's queue deadline.
+/// A submission may be repeated for a whole outage. That time counts from the
+/// end of its first request, and the last one may start just before it is over.
+const BINDING_GRACE: Duration = OUTAGE_LIMIT.saturating_add(REQUEST_LIMIT.saturating_mul(2));
 
 pub(super) struct Pending {
     pub ticket: LocalTicket,
@@ -53,6 +61,12 @@ pub(super) fn retained(dir: &Path) -> bool {
         let now = now_ms();
         now <= value.keep_until_ms && (now <= value.bind_by_ms || dir.join("job").is_file())
     })
+}
+
+/// Whether a submitter with the entry's key gets its job. An unbound entry is
+/// only marked as consumed by [`forbid`]. Decide on this under the key lock.
+pub(super) fn replayable(dir: &Path) -> bool {
+    retained(dir) && (dir.join("job").is_file() || !dir.join("consumed").is_file())
 }
 
 /// Detached and keyed entries live in this subdirectory of the spool. Agents
@@ -155,12 +169,45 @@ pub(super) fn locate(root: &Path, durable: &Path, handle: &str) -> PathBuf {
     }
 }
 
-/// Copies `source` to `target`. What rsync says about a copy that succeeds,
-/// such as a file it skipped, goes to `notice`.
+/// How often staging looks whether its copy has ended or is not wanted any more.
+const COPY_POLL: Duration = Duration::from_millis(10);
+
+/// How long an unwanted copy may take to end by itself.
+const COPY_STOP: Duration = Duration::from_secs(2);
+
+/// Ends a copy. GNU rsync copies in child processes, which it stops on SIGTERM
+/// but cannot on SIGKILL, so that one only follows after `limit`.
+fn end(copy: &mut Child, limit: Duration) -> Result<()> {
+    let id = libc::pid_t::try_from(copy.id())?;
+    // The ID belongs to our child until it has been waited for.
+    unsafe {
+        libc::kill(id, libc::SIGTERM);
+    }
+    let asked = Instant::now();
+    while copy.try_wait()?.is_none() {
+        if asked.elapsed() >= limit {
+            copy.kill()?;
+            copy.wait()?;
+            break;
+        }
+        thread::sleep(COPY_POLL);
+    }
+    Ok(())
+}
+
+/// Fails once the submitter no longer waits for its snapshot.
+fn wanted(stop: &CancellationToken) -> Result<()> {
+    ensure!(!stop.is_cancelled(), "the submission was interrupted");
+    Ok(())
+}
+
+/// Copies `source` to `target`, until `stop` is cancelled. What rsync says
+/// about a copy that succeeds, such as a file it skipped, goes to `notice`.
 fn copy_tree(
     source: &Path,
     target: &Path,
     rules: &[String],
+    stop: &CancellationToken,
     notice: impl FnOnce(String),
 ) -> Result<()> {
     ensure!(
@@ -171,20 +218,39 @@ fn copy_tree(
     let mut path = source.as_os_str().to_owned();
     path.push("/");
     fs::create_dir(target)?;
-    let output = Command::new("rsync")
+    // Files, because a full pipe would stop rsync while this waits for its end.
+    let (stdout, stderr) = (tempfile::tempfile()?, tempfile::tempfile()?);
+    let mut copy = Command::new("rsync")
         .env_clear()
         .args(["--recursive", "--links", "--perms", "--times"])
         .args(rules.iter().map(|r| format!("--exclude={r}")))
         .arg("--")
         .arg(path)
         .arg(target)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()
         .context("running rsync")?;
+    let status = loop {
+        if let Some(status) = copy.try_wait()? {
+            break status;
+        }
+        if let Err(error) = wanted(stop) {
+            end(&mut copy, COPY_STOP)?;
+            return Err(error);
+        }
+        thread::sleep(COPY_POLL);
+    };
     // Errors go to stderr, but openrsync names a skipped file on stdout, which
     // is not this process's to write to. Errors come first, to survive the cut.
-    let said = [output.stderr, output.stdout].concat();
-    if !output.status.success() {
-        bail!(snapshot_failure(output.status, &said));
+    let mut said = Vec::new();
+    for mut output in [stderr, stdout] {
+        output.rewind()?;
+        output.read_to_end(&mut said)?;
+    }
+    if !status.success() {
+        bail!(snapshot_failure(status, &said));
     }
     if let Some(said) = excerpt(&said) {
         notice(format!("copying a job snapshot, rsync said: {said}"));
@@ -223,7 +289,7 @@ fn snapshot_failure(status: ExitStatus, output: &[u8]) -> String {
 #[cfg(test)]
 mod tests;
 
-fn digest(directory: &Path, manifest: &[u8]) -> Result<String> {
+fn digest(directory: &Path, manifest: &[u8], stop: &CancellationToken) -> Result<String> {
     let mut hash = Sha256::new();
     hash.update((manifest.len() as u64).to_le_bytes());
     hash.update(manifest);
@@ -233,6 +299,7 @@ fn digest(directory: &Path, manifest: &[u8]) -> Result<String> {
     }
     let mut count = 0;
     while let Some(path) = entries.pop() {
+        wanted(stop)?;
         count += 1;
         ensure!(count <= 65_536, "snapshot entry limit exceeded");
         let relative = path.strip_prefix(directory)?;
@@ -253,6 +320,7 @@ fn digest(directory: &Path, manifest: &[u8]) -> Result<String> {
             let mut buffer = [0; 16_384];
             let mut bytes = 0;
             loop {
+                wanted(stop)?;
                 let n = file.read(&mut buffer)?;
                 if n == 0 {
                     break;
@@ -295,12 +363,15 @@ fn save(directory: &Path, name: &str, bytes: &[u8]) -> Result<()> {
 }
 
 impl Pending {
+    /// Copies the job's source into a new entry. Once `stop` is cancelled this
+    /// ends the copy, removes the entry and fails.
     pub fn stage(
         root: &Path,
         mut submission: Submission,
         platform: String,
         wait_ms: u64,
         leased: bool,
+        stop: &CancellationToken,
     ) -> Result<Self> {
         // An agent leasing AWS slots asks its controller to sign the job's egress.
         let egress = if leased {
@@ -325,11 +396,11 @@ impl Pending {
             .context("cannot safely snapshot these source filters or tree size")?;
         job.source = dir.join("source");
         let notice = |said| eprintln!("{said}");
-        copy_tree(&worktree, &job.source, &rules, notice)?;
+        copy_tree(&worktree, &job.source, &rules, stop, notice)?;
         if let ContainerSource::DockerContext(path) = &mut job.container {
             ensure!(!path.starts_with(base), "cannot submit local job state");
             let context = dir.join("context");
-            copy_tree(path, &context, &filters::private_rules(), notice)?;
+            copy_tree(path, &context, &filters::private_rules(), stop, notice)?;
             *path = context;
         }
         let destination = job
@@ -347,7 +418,7 @@ impl Pending {
         );
         let ticket = LocalTicket {
             handle,
-            digest: digest(dir, &bytes)?,
+            digest: digest(dir, &bytes, stop)?,
             platform,
             wait_ms,
             egress,
@@ -377,7 +448,7 @@ impl Pending {
             keep_until_ms,
             bind_by_ms: now_ms()
                 .saturating_add(self.ticket.wait_ms)
-                .saturating_add(60_000),
+                .saturating_add(u64::try_from(BINDING_GRACE.as_millis())?),
             scope,
             detached,
             destination: self.destination.clone(),
@@ -439,6 +510,15 @@ pub(super) fn ticket(dir: &Path) -> Result<LocalTicket> {
 
 pub(super) fn acknowledged(dir: &Path) -> bool {
     dir.join("accepted").is_file()
+}
+
+/// Mark the entry as consumed, so that no agent starts its job from now on. An
+/// agent that took the job before, or an entry that is gone, is no error.
+pub(super) fn forbid(dir: &Path) -> Result<()> {
+    match save(dir, "consumed", b"") {
+        Err(_) if dir.join("consumed").is_file() || !dir.try_exists()? => Ok(()),
+        saved => saved,
+    }
 }
 
 /// Whether the executor recorded how the job ended, either a command result
@@ -559,8 +639,16 @@ pub(super) fn alive(dir: &Path) -> bool {
 }
 
 /// A hard-killed submitter cannot run TempDir cleanup. Only remove our
-/// private directories after the submitter and executor locks are both free.
+/// private directories after the submitter and executor locks are both free. A
+/// removal that was cut short may have left the entry without either lock file.
+/// An entry that cannot be removed does not keep the others.
 pub(super) fn reap(root: &Path) -> Result<()> {
+    let free = |lock: &Path| match File::open(lock) {
+        Ok(file) => FileLock::acquire(file).ok().map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    };
+    let mut reaped = Ok(());
     for dir in entries(root)? {
         let Ok(meta) = dir.symlink_metadata() else {
             continue;
@@ -571,20 +659,17 @@ pub(super) fn reap(root: &Path) -> Result<()> {
         {
             continue;
         }
-        let Ok(owner) = File::open(dir.join("alive")) else {
+        let Some(_owner) = free(&dir.join("alive")) else {
             continue;
         };
-        let Ok(_owner) = FileLock::acquire(owner) else {
+        let Some(_active) = free(&dir.join("executing")) else {
             continue;
         };
-        let Ok(active) = File::open(dir.join("executing")) else {
-            continue;
-        };
-        if let Ok(_active) = FileLock::acquire(active) {
-            fs::remove_dir_all(dir)?;
+        if let Err(error) = fs::remove_dir_all(&dir) {
+            reaped = Err(error).with_context(|| format!("removing {}", dir.display()));
         }
     }
-    super::durable::reap_keys(root)
+    reaped
 }
 
 pub(super) fn consume(dir: &Path, ticket: &LocalTicket, id: i64) -> Result<Manifest> {
@@ -597,7 +682,7 @@ pub(super) fn consume(dir: &Path, ticket: &LocalTicket, id: i64) -> Result<Manif
     let bytes = bounded(&dir.join("manifest"), MAX_MANIFEST)?;
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
     ensure!(
-        digest(dir, &bytes)? == expected.digest,
+        digest(dir, &bytes, &CancellationToken::new())? == expected.digest,
         "snapshot or command changed"
     );
     ensure!(

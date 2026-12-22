@@ -12,7 +12,7 @@ pub(super) fn valid_submission_key(key: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-:".contains(&byte))
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Submission {
     pub job: Job,
