@@ -12,7 +12,6 @@ from unittest.mock import patch
 
 import pull_agents
 import services
-import slot_locks
 
 HERE = Path(__file__).resolve().parent
 ENGINE = "dev.buildpool." + pull_agents.ENGINE
@@ -83,7 +82,9 @@ class Launchd:
         return stack
 
 
-class PullAgents(unittest.TestCase):
+class PullCase(unittest.TestCase):
+    """Pull agents in a temporary directory, with a fake launchd and an engine that answers. No tests of its own."""
+
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
@@ -103,6 +104,9 @@ class PullAgents(unittest.TestCase):
         colima = patch.object(pull_agents, "COLIMA_HOME", self.colima_home)
         colima.start()
         self.addCleanup(colima.stop)
+        answers = patch.object(pull_agents, "answers", lambda _: True)
+        answers.start()
+        self.addCleanup(answers.stop)
 
     def loaded(self):
         """The loaded labels other than the Linux engine agent, whose own tests check it."""
@@ -155,6 +159,28 @@ class PullAgents(unittest.TestCase):
             db.commit()
         return database
 
+    def restarted(self):
+        """The labels the last install booted out."""
+        return [c[-1].rsplit("/", 1)[-1] for c in self.launchd.calls if c[1] == "bootout"]
+
+    def busy(self, state, name):
+        """Hold a slot's lock as the worker of a running job does."""
+        state.mkdir(exist_ok=True)
+        file = open(state / f"{name}.lock", "w")
+        self.addCleanup(file.close)
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return file
+
+    def scripts(self, **changed):
+        """A copy of the scripts install reads, with a line added to those in changed."""
+        source = self.work / "source"
+        source.mkdir(exist_ok=True)
+        for name in ("pull-agent.sh", "guest-dns.sh", "pull-engine-check.sh"):
+            (source / name).write_bytes((HERE / name).read_bytes() + changed.get(name[:5], "").encode())
+        return patch(f"{__name__}.HERE", source)
+
+
+class PullAgents(PullCase):
     def plan(self, database, items):
         return pull_agents.plan(database, self.root, lambda service: items(service.split(".")[-2]))
 
@@ -321,12 +347,13 @@ class PullAgents(unittest.TestCase):
         self.configure("linux", LINUX.format(slots=1))
         self.assertEqual(self.install(), 0)
         (self.agents / "dev.buildpool.pull-aws-1.plist").write_text("not a plist")
+        (self.agents / "dev.buildpool.pull-aws-2.plist").write_text("<?xml version='1.0'?><plist><dict>")
         self.slot("dev.buildpool.pull-macos-1", [str(self.wrapper), "--agent", "macos", "worker", "x"])
         self.slot("dev.buildpool.pull-macos-2", [str(self.wrapper), "--agent", "macos", "worker", "1"])
         self.assertEqual(self.install(), 1)
         self.assertIn("dev.buildpool.pull-macos-1", self.launchd.loaded)
         self.assertIn("dev.buildpool.pull-linux-1", self.launchd.loaded)
-        self.assertEqual(set(self.health()), {"pull_aws_1", "pull_macos_1", "pull_macos_2"})
+        self.assertEqual(set(self.health()), {"pull_aws_1", "pull_aws_2", "pull_macos_1", "pull_macos_2"})
 
     def test_unreadable_studio_database_blocks_a_new_macos_agent_and_keeps_a_running_one(self):
         self.ready()
@@ -635,108 +662,6 @@ class PullAgents(unittest.TestCase):
             self.assertEqual(services.health(), 1)
         errors = services.json.loads((status / "health.json").read_text())["errors"]
         self.assertEqual(errors, {"pull_agents": "cannot list the pull agents: boom"})
-
-    def test_a_changed_slot_restarts_once_launchd_has_unloaded_it(self):
-        self.ready()
-        self.configure("linux", LINUX.format(slots=1))
-        self.assertEqual(self.install(), 0)
-        with patch.object(pull_agents, "LAUNCHD", dict(pull_agents.LAUNCHD, ThrottleInterval=30)):
-            self.assertEqual(self.install(), 0, self.out.getvalue())
-        self.assertEqual(self.loaded(), {"dev.buildpool.pull-linux-1"})
-        spec = plistlib.loads((self.agents / "dev.buildpool.pull-linux-1.plist").read_bytes())
-        self.assertEqual(spec["ThrottleInterval"], 30)
-
-    def restarted(self):
-        """The labels the last install booted out."""
-        return [c[-1].rsplit("/", 1)[-1] for c in self.launchd.calls if c[1] == "bootout"]
-
-    def busy(self, state, name):
-        """Hold a slot's lock as the worker of a running job does."""
-        state.mkdir(exist_ok=True)
-        file = open(state / f"{name}.lock", "w")
-        self.addCleanup(file.close)
-        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return file
-
-    def scripts(self, **changed):
-        """A copy of the scripts install reads, with a line added to those in changed."""
-        source = self.work / "source"
-        source.mkdir(exist_ok=True)
-        for name in ("pull-agent.sh", "guest-dns.sh", "pull-engine-check.sh"):
-            (source / name).write_bytes((HERE / name).read_bytes() + changed.get(name[:5], "").encode())
-        return patch(f"{__name__}.HERE", source)
-
-    def test_a_new_wrapper_restarts_idle_slots_and_leaves_a_busy_one_with_its_job(self):
-        self.ready()
-        self.configure("macos", MACOS.format(slots=2))
-        self.assertEqual(self.install(), 0)
-        job = self.busy(self.root / "macos/state", "studio-macos-1")
-        self.launchd.calls.clear()
-        with self.scripts(**{"pull-": "# new"}):
-            self.assertEqual(self.install(), 1)
-            self.assertEqual(self.restarted(), ["dev.buildpool.pull-macos-2"])
-            self.assertIn("pull-macos-1: error, left as it is: not restarted: slot 1 is busy after 300s",
-                          self.out.getvalue())
-            self.assertGreaterEqual(self.launchd.now, 300)
-            self.assertLess(self.launchd.now, 310)
-            self.launchd.calls.clear()
-            job.close()
-            self.assertEqual(self.install(), 0, "the next install restarts the slot it could not")
-            self.assertEqual(self.restarted(), ["dev.buildpool.pull-macos-1"])
-            self.launchd.calls.clear()
-            self.assertEqual(self.install(), 0)
-            self.assertEqual(self.restarted(), [])
-
-    def test_a_slot_restarts_as_soon_as_its_job_ends_and_stays_locked_meanwhile(self):
-        self.ready()
-        self.configure("macos", MACOS.format(slots=1))
-        self.assertEqual(self.install(), 0)
-        state = self.root / "macos/state"
-        # The job was leased before the worker was renamed in worker.toml.
-        job = self.busy(state, "old-name-1")
-        seen = []
-        sleep, call = self.launchd.sleep, self.launchd.__call__
-
-        def finish(seconds):
-            sleep(seconds)
-            if self.launchd.now >= 20:
-                job.close()
-
-        def run(argv, **kwargs):
-            if argv[1] in ("bootout", "bootstrap"):
-                seen.append((argv[1], slot_locks.take(state, "studio-macos", 1)))
-            return call(argv, **kwargs)
-
-        start = self.launchd.now
-        with patch.object(self.launchd, "sleep", finish), self.scripts(**{"pull-": "# new"}):
-            patched = self.launchd.patched
-
-            def patches():
-                stack = patched()
-                stack.enter_context(patch.object(subprocess, "run", run))
-                return stack
-
-            with patch.object(self.launchd, "patched", patches):
-                self.assertEqual(self.install(), 0, self.out.getvalue())
-        self.assertEqual(seen, [("bootout", None), ("bootstrap", None)], "nothing can lease during the restart")
-        self.assertLess(self.launchd.now - start, 40)
-        self.assertIn("Waiting for pull-macos-1", self.out.getvalue())
-        with slot_locks.hold(state, "studio-macos", [1]):
-            pass  # install released the slot
-
-    def test_new_guest_scripts_restart_the_engine_only_when_no_linux_slot_is_busy(self):
-        self.ready()
-        self.configure("linux", LINUX.format(slots=2))
-        self.assertEqual(self.install(), 0)
-        job = self.busy(self.root / "state", "studio-2")
-        self.launchd.calls.clear()
-        with self.scripts(**{"guest": "# new"}):
-            self.assertEqual(self.install(), 1)
-            self.assertEqual(self.restarted(), [], "the engine serves a running job; the slots read no guest script")
-            self.assertIn("pull-linux-engine: error, left as it is: not restarted: slot 2 is busy", self.out.getvalue())
-            job.close()
-            self.assertEqual(self.install(), 0)
-            self.assertEqual(self.restarted(), [ENGINE])
 
     def test_retire_never_touches_a_pull_linux_plist_it_did_not_write(self):
         self.ready()

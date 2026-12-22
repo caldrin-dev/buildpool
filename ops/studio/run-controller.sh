@@ -5,7 +5,10 @@ base="$HOME/Library/Application Support/Buildpool"
 # LaunchAgent: launchd restarts a loaded job with the environment it was loaded with,
 # so a value added to the plist would be missing until someone reloads the job.
 workspace_root=$(<"$base/workspace-root")
-test -d "$workspace_root"
+if ! test -d "$workspace_root"; then
+    echo "run-controller.sh: the workspace root '$workspace_root', named in $base/workspace-root, is not a directory" >&2
+    exit 1
+fi
 export PATH="$base/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin"
 export AWS_PROFILE=buildpool
 export DAGGER_NO_NAG=1

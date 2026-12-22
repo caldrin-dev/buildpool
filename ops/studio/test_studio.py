@@ -208,6 +208,23 @@ class Studio(unittest.TestCase):
                 self.assertFalse((self.root / "workspace-root").exists())
                 self.assertTrue((self.root / "agents/dev.buildpool.health.plist").exists(), "the rest is installed")
 
+    def test_install_records_the_workspace_root_before_it_replaces_the_controller_script(self):
+        # The new script needs the file: a controller that starts between the two writes must find what it reads.
+        script = f'serve --workspace-root "{self.root}"'
+        self.controller(script)
+        write = services.pull_agents.write
+
+        def fails(destination, data, mode):
+            if destination.name == "run-controller.sh":
+                raise OSError("disk full")
+            write(destination, data, mode)
+
+        with patch.object(services.pull_agents, "write", fails):
+            code, out = self.installed(Launchd())
+        self.assertEqual((code, (self.root / "run-controller.sh").read_text()), (1, script))
+        self.assertIn("run-controller.sh: error, left as it is: disk full", out)
+        self.assertEqual((self.root / "workspace-root").read_text(), str(self.root))
+
     def test_the_controller_starts_without_a_workspace_root_in_its_environment(self):
         # launchd restarts a loaded job with the environment it was loaded with, whatever its plist says now.
         base = self.root / "Library/Application Support/Buildpool"
@@ -234,6 +251,10 @@ class Studio(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         argv = result.stdout.splitlines()
         self.assertEqual(argv[argv.index("--workspace-root") + 1], str(trees))
+        trees.rmdir()
+        result = start()
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn(f"the workspace root '{trees}'", result.stderr)
 
     def test_an_agent_that_does_not_stop_leaves_the_others_running(self):
         # bp-0jo.23: a stuck console aborted install and left backup and health down.
@@ -260,6 +281,38 @@ class Studio(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("another installation owns dev.buildpool.health", out)
 
+    def test_a_bad_plist_is_reported_and_the_other_agents_are_installed(self):
+        launchd = Launchd()
+        self.assertEqual(self.installed(launchd)[0], 0)
+        plist = self.root / "agents/dev.buildpool.console.plist"
+        for data in (b"<?xml version='1.0'?><plist><dict>", b"junk", b"", plistlib.dumps(["x"]),
+                     plistlib.dumps({"Label": plist.stem}), plistlib.dumps({"ProgramArguments": 5})):
+            with self.subTest(data=data):
+                plist.write_bytes(data)
+                launchd.calls.clear()
+                code, out = self.installed(launchd)
+                self.assertEqual((code, plist.read_bytes()), (1, data))
+                self.assertIn("dev.buildpool.console: error", out)
+                self.assertIn("move it away first", out)
+                self.assertEqual([Path(c[-1]).stem for c in launchd.calls if c[1] == "bootstrap"],
+                                 ["dev.buildpool.backup", "dev.buildpool.health"])
+
+    def test_an_interrupted_write_keeps_the_previous_plist(self):
+        launchd = Launchd()
+        self.assertEqual(self.installed(launchd)[0], 0)
+        plist = self.root / "agents/dev.buildpool.console.plist"
+        before, write_bytes = plist.read_bytes(), Path.write_bytes
+
+        def full(path, data):
+            if path.name.startswith(plist.name):
+                write_bytes(path, data[:20])
+                raise OSError("disk full")
+            return write_bytes(path, data)
+
+        with patch.object(Path, "write_bytes", full):
+            code, out = self.installed(launchd)
+        self.assertEqual((code, plist.read_bytes()), (1, before), out)
+
     def test_the_installed_copy_runs_without_the_checkout(self):
         self.assertEqual(self.installed(Launchd())[0], 0)
         result = subprocess.run([sys.executable, "-B", "-c", "import services"], cwd=self.root / "operations",
@@ -268,14 +321,15 @@ class Studio(unittest.TestCase):
 
     def test_an_old_python_is_refused_with_the_command_to_use(self):
         # bp-bab: macOS ships Python 3.9, which has no tomllib.
-        for name in ("services.py", "install.py"):
+        for name, arguments, shown in (("services.py", ["install"], " install"), ("services.py", [], ""),
+                                       ("install.py", ["--key", "a b"], " --key 'a b'")):
             script = Path(services.__file__).with_name(name)
-            code = (f"import runpy, sys; sys.version_info = (3, 9, 6); sys.modules['tomllib'] = None; "
+            code = (f"import runpy, sys; sys.version_info = (3, 9, 6); sys.argv[1:] = {arguments!r}; sys.modules['tomllib'] = None; "
                     f"runpy.run_path({str(script)!r}, run_name='__main__')")
             result = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True,
                                     env={"HOME": str(self.root)})
             self.assertEqual(result.returncode, 1)
-            self.assertIn("uv run --no-project --python 3.13 python ops/studio/" + name, result.stderr)
+            self.assertIn("uv run --no-project --python 3.13 python ops/studio/" + name + shown + "\n", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
 
     def test_health_rejects_stale_snapshot(self):

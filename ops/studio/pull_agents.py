@@ -3,7 +3,7 @@
 Install never stops a running agent because of an error: it stops an agent's
 slots only when its worker.toml is gone or no longer configures them. Health
 fails whenever an enrolled agent (one with a worker.toml) is not running."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from functools import partial
 import hashlib
 import os
@@ -12,12 +12,14 @@ import plistlib
 import pwd
 import re
 import shutil
+import socket
 import sqlite3
 import stat
 import subprocess
 import time
 import tomllib
 from urllib.parse import urlsplit
+from xml.parsers.expat import ExpatError
 
 import egress_trust
 import slot_locks
@@ -45,6 +47,13 @@ EXIT_TIMEOUT = 60
 STOP_MARGIN = 15
 # How long install waits for busy slots, once for the engine and once for the slots.
 RESTART_WAIT = 300
+# An idle slot trusts its last engine probe for 5 seconds (engine_gate.rs), so install keeps
+# the slots locked for longer than that once the old engine is gone. It then waits for the
+# new engine to answer, for at most ENGINE_WAIT seconds.
+ENGINE_FLOOR = 6
+ENGINE_WAIT = 300
+# The HTTP/2 client preface with an empty SETTINGS frame, which engine_gate.rs probes with too.
+PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0"
 
 # Agent name: directory below ROOT, Keychain service prefix, required provider,
 # platform family of its one configured worker and its most slots.
@@ -305,6 +314,19 @@ def arguments(name, slot):
     return [str(WRAPPER), "--agent", name, "worker", str(slot)]
 
 
+def read_plist(path):
+    """The dictionary in the plist at path; ValueError when it holds none."""
+    data = path.read_bytes()
+    try:
+        value = plistlib.loads(data)
+    # plistlib lets the errors of its parsers through: AttributeError is a malformed date.
+    except (ExpatError, ValueError, AttributeError, TypeError, LookupError) as exc:
+        raise ValueError(f"{path} is not a valid plist ({exc}); move it away first") from exc
+    if not isinstance(value, dict):
+        raise ValueError(f"{path} is not a plist with a dictionary; move it away first")
+    return value
+
+
 def owned(agents):
     """Installed pull-agent slots, by the ProgramArguments this module writes,
     and why each other dev.buildpool.pull-* plist, the engine agent's included,
@@ -313,7 +335,7 @@ def owned(agents):
     for plist in sorted(agents.glob("dev.buildpool.pull-*.plist")):
         task = plist.stem.removeprefix("dev.buildpool.")
         try:
-            args = plistlib.loads(plist.read_bytes()).get("ProgramArguments")
+            args = read_plist(plist).get("ProgramArguments")
             if task == ENGINE:
                 if not (isinstance(args, list) and len(args) == 6
                         and args[:4] == [str(WRAPPER), "--agent", "linux", "engine"]
@@ -324,7 +346,7 @@ def owned(agents):
                     and args[2] in PROFILES and args[3] == "worker"
                     and re.fullmatch(r"[1-9][0-9]?", str(args[4])) and task == f"pull-{args[2]}-{args[4]}"):
                 raise ValueError("not a pull-agent slot written by services.py install")
-        except (plistlib.InvalidFileException, ValueError, OSError, AttributeError) as exc:
+        except (ValueError, OSError) as exc:
             bad[task] = f"{plist.name}: {exc}"
             continue
         found[task] = (args[2], int(args[4]))
@@ -346,8 +368,8 @@ def loaded(label):
 def exit_timeout(plist):
     """The seconds to give the job in plist to exit: its ExitTimeOut, and at least EXIT_TIMEOUT."""
     try:
-        value = plistlib.loads(plist.read_bytes()).get("ExitTimeOut")
-    except (plistlib.InvalidFileException, ValueError, OSError, AttributeError):
+        value = read_plist(plist).get("ExitTimeOut")
+    except (ValueError, OSError):
         value = None
     return max(value, EXIT_TIMEOUT) if type(value) is int else EXIT_TIMEOUT
 
@@ -395,8 +417,8 @@ def hand_made(agents):
     if not plist.exists():
         return f"{HAND_MADE} is loaded without its plist; boot it out first" if loaded(HAND_MADE) else None
     try:
-        args = plistlib.loads(plist.read_bytes()).get("ProgramArguments")
-    except (plistlib.InvalidFileException, ValueError, OSError, AttributeError):
+        args = read_plist(plist).get("ProgramArguments")
+    except (ValueError, OSError):
         args = None
     if args == [str(WRAPPER), "worker"]:
         return ""
@@ -438,7 +460,7 @@ def restore(agents, plist, kept):
     except ERRORS as stuck:
         return f"it stays loaded ({stuck}); {HAND_MADE} not restored, its plist is in {kept.parent}"
     try:
-        shutil.copy2(kept, plist)
+        write(plist, kept.read_bytes(), 0o600)
         back = subprocess.run(["launchctl", "bootstrap", domain(), str(plist)], capture_output=True, text=True,
                               timeout=30)
     except ERRORS as exc:
@@ -448,21 +470,72 @@ def restore(agents, plist, kept):
     return f"{HAND_MADE} restored"
 
 
+def answers(path, limit=2):
+    """Whether an engine serves the Unix socket at path.
+
+    The probe of engine_gate.rs: an ssh forward accepts a connection whether or not
+    the engine behind it runs, so only the server's own SETTINGS frame counts."""
+    deadline = time.monotonic() + limit
+    header = b""
+    try:
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.settimeout(limit)
+            stream.connect(str(path))
+            stream.sendall(PREFACE)
+            while len(header) < 9:
+                stream.settimeout(max(deadline - time.monotonic(), 0))
+                part = stream.recv(9 - len(header))
+                if not part:
+                    return False
+                header += part
+    except OSError:
+        return False
+    # Type 4 (SETTINGS), no ACK flag, stream 0.
+    return header[3] == 4 and not header[4] & 1 and header[5:] == bytes(4)
+
+
+class Silent(RuntimeError):
+    """The restarted engine did not answer in time."""
+
+
+@contextmanager
+def hold_until_served(hold, path):
+    """Restart the engine in this block, inside hold(), and keep holding until it answers at path.
+
+    An idle slot that still trusts a probe of the old engine would lease a job into a
+    dead socket, and that job is not retried. So the hold outlasts such a probe even when
+    the restart failed. After it, the slots' own gate keeps them from leasing without an engine."""
+    with hold():
+        try:
+            yield
+        finally:
+            deadline = time.monotonic() + ENGINE_WAIT
+            time.sleep(ENGINE_FLOOR)
+        while not answers(path):
+            if time.monotonic() >= deadline:
+                raise Silent(f"no engine answers at {path} after {ENGINE_WAIT}s")
+            time.sleep(1)
+
+
 def engine(agent, database, errors, scripts):
     """Start the Linux agent's engine LaunchAgent, or restart it when its Colima
     choice or scripts changed; why the Linux agent cannot run, or None.
 
     A restart cuts the jobs of every slot, so it waits until none runs one, and
-    otherwise leaves the engine as it is with an entry in errors. Slot changes never
+    otherwise leaves the engine as it is with an entry in errors. The slots stay
+    locked until the new engine answers, or for ENGINE_WAIT. Slot changes never
     touch it: it stops only when the Linux agent is no longer enrolled."""
     if ENGINE in errors:
         return errors.pop(ENGINE)
     try:
-        hold = partial(slot_locks.hold, home("linux", ROOT) / "state", worker("linux", ROOT)["name"],
-                       range(1, PROFILES["linux"][4] + 1), RESTART_WAIT)
+        slots = partial(slot_locks.hold, home("linux", ROOT) / "state", worker("linux", ROOT)["name"],
+                        range(1, PROFILES["linux"][4] + 1), RESTART_WAIT)
+        hold = partial(hold_until_served, slots, ROOT / "engine.sock")
         agent(ENGINE, engine_arguments(database, ROOT), engine_extra(scripts), hold)
     except slot_locks.Busy as exc:
         errors[ENGINE] = f"not restarted: {exc} after {RESTART_WAIT}s; run services.py install again"
+    except Silent as exc:
+        return f"the engine agent restarted, but {exc}"
     except ERRORS as exc:
         return f"the engine agent did not start: {exc}"
     return None
@@ -596,7 +669,7 @@ def check_engine(agents, engine_probe, database, root=ROOT, alive=running):
     plist = agents / (label + ".plist")
     if not plist.exists():
         raise RuntimeError(f"{label} is not installed; run services.py install")
-    if plistlib.loads(plist.read_bytes()).get("ProgramArguments") != want:
+    if read_plist(plist).get("ProgramArguments") != want:
         raise RuntimeError(f"{label} does not run {want[4]}/{want[5]} from colima.conf; run services.py install")
     alive(label)
     engine_probe(root / "engine.sock")

@@ -195,13 +195,23 @@ Install records a digest of the scripts each LaunchAgent reads in its plist, as
 running across installs. A changed one restarts between jobs. A slot's worker
 holds `state/<worker>-<slot>.lock` while it polls or runs a job, so install takes
 that lock first, which also keeps the slot from leasing during the restart. The
-engine agent restarts only while install holds the lock of every Linux slot.
+engine agent restarts only while install holds the lock of every Linux slot. It
+keeps those locks until the new engine answers, and for at least six seconds,
+because an idle slot trusts its last engine probe for five. When the engine does
+not answer within five minutes, install releases the slots, reports it, leaves
+the Linux slots as they are and exits non-zero. The slots lease nothing until the
+engine answers.
 
 Install waits up to five minutes for the engine and then up to five minutes for
 the slots, and restarts idle slots without waiting for busy ones. It never cuts
 a job to restart. It leaves a slot or engine that stays busy on its old scripts,
 prints it and exits non-zero: run install again later. If install is killed, the
 system releases its locks and the slots go on leasing.
+
+A LaunchAgent plist that install cannot read, or that has no `ProgramArguments`,
+stays as it is, because install cannot tell whose it is. Install prints it, goes
+on with the other agents and exits non-zero. Move the file away and run install
+again.
 
 For jobs that allow build or run hosts, add the worker's egress signing key to
 `worker.toml`, after the `[[workers]]` table:

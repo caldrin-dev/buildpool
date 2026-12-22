@@ -1,9 +1,11 @@
 """Install and run the Studio's local console, online snapshots and checks."""
+import shlex
 import sys
 
 if sys.version_info < (3, 11):
     sys.exit("services.py needs Python 3.11 or later, and this is " + sys.version.split()[0]
-             + ". Run it with: uv run --no-project --python 3.13 python ops/studio/services.py")
+             + ". Run it with: uv run --no-project --python 3.13 python "
+             + shlex.join(["ops/studio/services.py", *sys.argv[1:]]))
 
 import getpass
 import json
@@ -298,7 +300,9 @@ def agent(task, arguments, interval=None, extra=None, restart=True, hold=nullcon
     spec.update(extra or {})
     domain = f"gui/{os.getuid()}"
     if plist.exists():
-        old = plistlib.loads(plist.read_bytes())
+        old = pull_agents.read_plist(plist)
+        if not isinstance(old.get("ProgramArguments"), list):
+            raise RuntimeError(f"{plist} has no ProgramArguments, so its owner is unknown; move it away first")
         if not same_owner(old["ProgramArguments"], arguments):
             raise RuntimeError(f"another installation owns {label}")
         # An unchanged job keeps running when asked to, rather than cancel its work.
@@ -311,7 +315,7 @@ def agent(task, arguments, interval=None, extra=None, restart=True, hold=nullcon
         if plist.exists():
             # Wait for launchd to unload the old job: bootstrapping over it fails.
             pull_agents.stop(label, plist)
-        plist.write_bytes(plistlib.dumps(spec))
+        pull_agents.write(plist, plistlib.dumps(spec), 0o600)
         subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
 
 
@@ -340,7 +344,7 @@ def workspace_root(base, agents):
         value = recorded.read_text().strip()
     elif "BUILDPOOL_WORKSPACE_ROOT" in script:
         plist = agents / "dev.buildpool.controller.plist"
-        value = plistlib.loads(plist.read_bytes()).get("EnvironmentVariables", {}).get("BUILDPOOL_WORKSPACE_ROOT", "")
+        value = pull_agents.read_plist(plist).get("EnvironmentVariables", {}).get("BUILDPOOL_WORKSPACE_ROOT", "")
     else:
         match = re.search(r'--workspace-root "([^"]+)"', script)
         value = re.sub(r"^\$HOME(?=/)", lambda _: str(HOME), match[1]) if match else ""

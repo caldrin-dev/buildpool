@@ -1,9 +1,11 @@
 """Restore a stopped Studio installation from explicit binaries and a verified backup."""
+import shlex
 import sys
 
 if sys.version_info < (3, 11):
     sys.exit("install.py needs Python 3.11 or later, and this is " + sys.version.split()[0]
-             + ". Run it with: uv run --no-project --python 3.13 python ops/studio/install.py")
+             + ". Run it with: uv run --no-project --python 3.13 python "
+             + shlex.join(["ops/studio/install.py", *sys.argv[1:]]))
 
 import argparse
 from contextlib import closing
