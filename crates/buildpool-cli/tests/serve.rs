@@ -1,3 +1,5 @@
+mod common;
+
 use std::process::Stdio;
 use tokio::process::Command;
 
@@ -7,12 +9,11 @@ use tokio::process::Command;
 async fn a_controller_that_cannot_start_dates_its_error() {
     // Nothing is written: the missing token stops the controller first.
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let output = Command::new(env!("CARGO_BIN_EXE_buildpool"))
+    let output = Command::from(common::buildpool())
         .arg("--config")
         .arg(dir.join("no-such-config.toml"))
         .args(["serve", "--workspace-root"])
         .arg(dir)
-        .env_remove("BUILDPOOL_API_TOKEN")
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output()
