@@ -1,5 +1,6 @@
 #!/bin/bash
-# Provision a new private profile only. Never change the developer Docker context.
+# Provision the private profile, or reapply its engine definition to an existing one.
+# Never change the developer Docker context.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export COLIMA_HOME=/Volumes/Containers/colima
@@ -8,9 +9,25 @@ base="$HOME/Library/Application Support/Buildpool"
 test -s "$base/egress.pem"
 profile="$COLIMA_HOME/buildpool"
 vm=(ssh -F "$COLIMA_HOME/_lima/colima-buildpool/ssh.config" lima-colima-buildpool)
+# Take the engine definition, firewall, service definitions, pin and DNS wrapper from the same checkout.
+bootstrap=ops/worker/bootstrap.sh
+git diff --quiet HEAD -- "$bootstrap" || { echo "Use a clean bootstrap" >&2; exit 1; }
+# The guest script that creates or replaces the engine.
+engine_script() {
+    sed -n '/^ENGINE_IMAGE=/p; /^engine_stop_seconds=/p; /^engine_options=(/,/)$/p' "$bootstrap"
+    cat ops/studio/engine.sh
+}
+# The same for an existing VM, which may still have systemd's shorter stop limit for Docker.
+reapply_script() {
+    echo 'set -euo pipefail'
+    sed -n '/^cat >\/etc\/systemd\/system\/docker\.service\.d\/buildpool\.conf/,/^EOF$/p' "$bootstrap"
+    echo 'systemctl daemon-reload'
+    engine_script
+}
 if test -e "$profile"; then
     colima status -p buildpool >/dev/null 2>&1 || colima start buildpool --activate=false
     "${vm[@]}" sudo bash -s -- dagger-engine < ops/studio/guest-dns.sh
+    reapply_script | "${vm[@]}" sudo bash -s
     # The engine creates its socket a few seconds after a restart. The loop runs in the guest.
     # shellcheck disable=SC2016
     "${vm[@]}" 'set -e; systemctl is-active buildpool-firewall buildpool-egress
@@ -31,9 +48,6 @@ git archive HEAD | "${vm[@]}" 'cd bp-src && tar xf -'
     cargo build --release --locked -p buildpool-egress
 "'
 openssl pkey -in "$base/egress.pem" -pubout | "${vm[@]}" 'cat > egress.pub'
-# Take firewall, service definitions, pin and DNS wrapper from the same checkout.
-bootstrap=ops/worker/bootstrap.sh
-git diff --quiet HEAD -- "$bootstrap" || { echo "Use a clean bootstrap" >&2; exit 1; }
 {
     cat <<'SETUP'
 set -euo pipefail
@@ -52,12 +66,9 @@ systemctl enable --now buildpool-firewall
 systemctl add-wants docker.service buildpool-egress.service
 systemctl restart docker
 install -d -m 0750 -g docker /var/lib/buildpool-engine
-docker run -d --name dagger-engine --privileged --network host --restart unless-stopped \
-    -v dagger-engine-cache:/var/lib/dagger -v /etc/buildpool/dagger-bin:/buildpool-bin:ro \
-    -v /var/lib/buildpool-engine:/buildpool-socket \
-    --env PATH=/buildpool-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    "$ENGINE_IMAGE" --group "$(getent group docker | cut -d: -f3)" \
-    --addr unix:///buildpool-socket/engine.sock --network-name dagger --network-cidr 10.87.0.0/16
+START
+    engine_script
+    cat <<'FINISH'
 systemctl enable --now buildpool-egress
 for _ in {1..60}; do
     if test -S /var/lib/buildpool-engine/engine.sock && ss -lnt | grep -q '10.87.0.1:3128'; then
@@ -67,5 +78,5 @@ for _ in {1..60}; do
     sleep 1
 done
 exit 1
-START
+FINISH
 } | "${vm[@]}" 'cat > setup.sh && bash -n setup.sh && sudo bash setup.sh'

@@ -5,6 +5,23 @@ while the screen is locked. After a reboot, unlock the encrypted Containers
 volume and log in to the account that owns the Keychain items. The controller
 must be the sole owner of the AWS pool.
 
+## Linux engine
+
+`bash ops/studio/linux.sh` provisions the private `buildpool` Colima profile.
+Run it again after a change to the engine pin, its options or `engine.sh`, and
+once on a profile provisioned before the engine had a 120 second stop timeout.
+Run it from a checkout whose `ops/worker/bootstrap.sh` is committed, during an
+idle window: when the engine's definition changed, it stops the engine, removes
+the container and creates a new one, which fails the jobs still running. The
+`dagger-engine-cache` volume and its build cache stay. It also gives Docker's
+systemd unit 150 seconds to stop. Nothing changes when the definition is the
+same. It does not touch other profiles, such as a hand-made `bp-0jo`.
+
+Stop the VM with `colima stop buildpool`, which stops Docker and waits for the
+engine first. `colima stop --force` kills it. `limactl stop` and a Mac shutdown
+or logout with the VM running do not stop Docker first, and Lima waits only 30
+seconds for the VM, so a busy engine can be killed and lose its cache.
+
 ## macOS jobs
 
 Install Tart with `brew install openai/tools/tart`. Run `bash ops/studio/macos.sh`
