@@ -158,7 +158,7 @@ fn integration_tests_start_buildpool_only_through_common() {
     for file in files.iter().filter(|file| **file != common) {
         if let Some(name) = direct_use(&std::fs::read_to_string(file).unwrap()) {
             panic!(
-                "{} uses {name}, which could reach AWS with the developer's credentials: \
+                "{} contains `{name}`, which could reach AWS with the developer's credentials: \
                  start the binary with common::buildpool()",
                 file.display()
             );
