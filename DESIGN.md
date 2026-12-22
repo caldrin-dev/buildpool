@@ -68,6 +68,8 @@ keep their worktree scope. See [Studio operations](ops/studio/README.md).
 
 **[call]** In controller mode, one HTTP process persists jobs and coordinates slot leases in SQLite. It can dispatch to remote workers from a single workspace host, including a Mac. It resumes queued jobs after restart and records jobs already in progress as interrupted. Keep the controller reachable independently of any worker pool that can scale to zero.
 
+A database call can wait seconds for a lock, so it never runs on an async runtime thread. A handler passes each unit of work to a blocking thread. That work finishes even when the client disconnects, so steps that belong together go in one unit. The exception is an agent's poll: if the agent has gone by the time its poll holds the database, the poll claims nothing, because no one would run the job. The scheduler, its jobs, reconciliation and telemetry share one blocking thread of their own.
+
 For a distributed worker protocol, have workers enforce local slot limits, renew leased jobs, and drain on shutdown. Give each lease an attempt ID so a lost worker's late completion cannot overwrite a newer attempt. On lost capacity, retry only when the caller declared the job retryable.
 
 ## Spot capacity and idle release

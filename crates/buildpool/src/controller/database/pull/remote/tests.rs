@@ -66,9 +66,16 @@ fn a_normal_completion_needs_no_drain_verification_under_rollout() {
     let mut second = poll("b");
     second.slot = 2;
     let (job, ..) = db.pull_waiting(WORKER, PLATFORM).unwrap().unwrap();
-    db.claim_remote_pull(WORKER, 8, &second, 8, Some((job, &[offer()])), now_ms)
-        .unwrap()
-        .unwrap();
+    db.claim_remote_pull(
+        WORKER,
+        8,
+        &second,
+        Admission::open(8),
+        Some((job, &[offer()])),
+        now_ms,
+    )
+    .unwrap()
+    .unwrap();
     db.transaction(|tx| {
         tx.execute_batch(&format!(
             "INSERT INTO worker_maintenance(worker,generation,paused_ms) VALUES('{EC2}',1,1);
@@ -114,10 +121,10 @@ fn waiting_demand_keeps_its_market_and_age_and_is_capped_per_identity() {
     second.handle = "s".into();
     db.submit_local(WORKER, &second, Some(Market::Spot))
         .unwrap();
-    db.claim_remote_pull(WORKER, 1, &poll("p"), 8, None, now_ms)
+    db.claim_remote_pull(WORKER, 1, &poll("p"), Admission::open(8), None, now_ms)
         .unwrap();
     assert_eq!(db.pending().unwrap().len(), 1);
-    db.claim_remote_pull(WORKER, 2, &poll("q"), 8, None, now_ms)
+    db.claim_remote_pull(WORKER, 2, &poll("q"), Admission::open(8), None, now_ms)
         .unwrap();
     assert_eq!(db.pending().unwrap().len(), 2);
 }
@@ -203,8 +210,15 @@ fn all_leases(db: &Database) -> i64 {
 fn claim(db: &Database, session: &str, offers: &[Offer]) -> Option<Lease> {
     let waiting = db.pull_waiting(WORKER, PLATFORM).unwrap();
     let waiting = waiting.map(|(job, ..)| (job, offers));
-    db.claim_remote_pull(WORKER, 8, &poll(session), 8, waiting, now_ms)
-        .unwrap()
+    db.claim_remote_pull(
+        WORKER,
+        8,
+        &poll(session),
+        Admission::open(8),
+        waiting,
+        now_ms,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -218,9 +232,16 @@ fn demand_excludes_running_leases_and_stops_when_agents_stop_polling() {
             .unwrap();
     }
     let (job, ..) = db.pull_waiting(WORKER, PLATFORM).unwrap().unwrap();
-    db.claim_remote_pull(WORKER, 2, &poll("p"), 8, Some((job, &[offer()])), now_ms)
-        .unwrap()
-        .unwrap();
+    db.claim_remote_pull(
+        WORKER,
+        2,
+        &poll("p"),
+        Admission::open(8),
+        Some((job, &[offer()])),
+        now_ms,
+    )
+    .unwrap()
+    .unwrap();
     let demand = |now: u64| db.read(|conn| pending_remote(conn, false, now)).unwrap();
     // Two agent slots, one holding a lease: one of two queued tickets is demand.
     assert_eq!(demand(now_ms()).len(), 1);
@@ -240,7 +261,7 @@ fn a_claim_takes_only_the_ticket_its_offers_were_made_for() {
     // Offers made for the second ticket while the first is still the oldest.
     let stale = Some((second, &[offer()][..]));
     assert!(
-        db.claim_remote_pull(WORKER, 8, &poll("a"), 8, stale, now_ms)
+        db.claim_remote_pull(WORKER, 8, &poll("a"), Admission::open(8), stale, now_ms)
             .unwrap()
             .is_none()
     );
@@ -248,6 +269,33 @@ fn a_claim_takes_only_the_ticket_its_offers_were_made_for() {
     assert_eq!(status(&db, first), "queued");
     assert_eq!(status(&db, second), "queued");
     assert_eq!(claim(&db, "b", &[offer()]).unwrap().job_id, first);
+}
+
+#[test]
+fn a_poll_whose_agent_has_gone_leases_no_ec2_slot_and_its_retry_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let id = db
+        .submit_local(WORKER, &ticket(), Some(Market::Spot))
+        .unwrap();
+    let offers = [offer()];
+    let attempt = |admission| {
+        db.claim_remote_pull(
+            WORKER,
+            8,
+            &poll("a"),
+            admission,
+            Some((id, &offers)),
+            now_ms,
+        )
+        .unwrap()
+    };
+    let abandoned = Admission::open(8);
+    abandoned.caller_gone.cancel();
+    assert!(attempt(abandoned).is_none());
+    assert_eq!(status(&db, id), "queued");
+    assert_eq!(all_leases(&db), 0);
+    assert_eq!(attempt(Admission::open(8)).unwrap().job_id, id);
 }
 
 fn status(db: &Database, id: i64) -> String {
@@ -277,7 +325,11 @@ fn queued_aws_tickets_are_demand_and_a_claim_leases_the_ec2_slot() {
     // A local claim never takes an AWS ticket, and no ready worker means no lease.
     let mut local = poll("a".repeat(64).as_str());
     local.remote = false;
-    assert!(db.claim_pull(WORKER, &local, 8, now_ms).unwrap().is_none());
+    assert!(
+        db.claim_pull(WORKER, &local, Admission::open(8), now_ms)
+            .unwrap()
+            .is_none()
+    );
     assert!(claim(&db, "b", &[]).is_none());
     // A draining worker is skipped exactly as controller admission skips it.
     Slots::Sqlite(db.clone()).mark_draining(EC2).unwrap();

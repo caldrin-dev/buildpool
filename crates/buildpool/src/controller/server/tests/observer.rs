@@ -112,6 +112,7 @@ async fn snapshot_counts_completed_jobs_by_utc_hour_and_redacts_command_details(
     let state = test_state_with_observer(dir.path(), CONFIG, Some(OBSERVER_TOKEN.into()));
     state
         .database
+        .direct()
         .read(|connection| {
             for (status, submitted_ms, finished_ms) in [
                 ("succeeded", 1, Some(3_599_998)),
@@ -127,9 +128,9 @@ async fn snapshot_counts_completed_jobs_by_utc_hour_and_redacts_command_details(
             ] {
                 connection.execute(
                     "INSERT INTO jobs(status, config_version, submitted_ms, finished_ms, spec,
-                                      request, result, error, worker)
-                     VALUES (?1, 1, ?2, ?3, 'private-data', 'private-data', 'private-data',
-                             'private-data', 'engine')",
+                                  request, result, error, worker)
+                 VALUES (?1, 1, ?2, ?3, 'private-data', 'private-data', 'private-data',
+                         'private-data', 'engine')",
                     params![status, submitted_ms, finished_ms],
                 )?;
             }
@@ -140,9 +141,9 @@ async fn snapshot_counts_completed_jobs_by_utc_hour_and_redacts_command_details(
             connection.execute(
                 "INSERT INTO attempts(job_id,number,record) VALUES (2,1,?1)",
                 [r#"{"job":"private-data","attempt":1,"submitted_ms":1,
-                    "finished_ms":3599999,"platform":"linux/amd64","outcome":"passed",
-                    "timing":{"queue_ms":10,"source_blob_hits":3,"source_blob_reused_bytes":256,
-                    "forced_execution":false,"total_ms":500}}"#],
+                "finished_ms":3599999,"platform":"linux/amd64","outcome":"passed",
+                "timing":{"queue_ms":10,"source_blob_hits":3,"source_blob_reused_bytes":256,
+                "forced_execution":false,"total_ms":500}}"#],
             )?;
             Ok(())
         })
@@ -199,8 +200,17 @@ async fn snapshot_keeps_identity_across_restarts_and_uses_observed_worker_state(
         json!([{"id": "engine", "name": "engine", "provider": "mac", "platform": "linux/amd64",
                 "state": "unknown", "maintenance": null, "slots": 1, "leased": 0}])
     );
-    state.database.lease("engine", 1, &[]).unwrap().unwrap();
-    state.database.set_draining("engine", false).unwrap();
+    state
+        .database
+        .direct()
+        .lease("engine", 1, &[])
+        .unwrap()
+        .unwrap();
+    state
+        .database
+        .direct()
+        .set_draining("engine", false)
+        .unwrap();
     let active = snapshot(state).await;
     assert_eq!(active["workers"][0]["leased"], 1);
     assert_eq!(active["workers"][0]["state"], "unknown");

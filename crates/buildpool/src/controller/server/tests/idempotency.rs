@@ -1,4 +1,4 @@
-use super::{TOKEN, send_request, submission, test_state};
+use super::{TOKEN, send_request, stall::wait_for_idle, submission, test_state};
 use crate::controller::JobView;
 use axum::{
     body::Bytes,
@@ -6,6 +6,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
 };
 use reqwest::Method;
+use std::time::Duration;
 
 const ENDPOINT: &str = "/v1/submissions/workspace";
 const JOB: &str = r#"{"job":{"source":"source","container":{"kind":"image","value":"alpine"},"argv":["true"],"env":{},"exclude":[],"caches":{},"output":null,"fresh":false,"network":{"run":{"kind":"none"},"build":{"kind":"none"}}}}"#;
@@ -26,8 +27,14 @@ async fn cancelling_an_unseen_key_fences_a_post_waiting_for_the_pool_bp_dwb_4_1(
         headers,
         Bytes::from_static(JOB.as_bytes()),
     ));
-    // The POST has read the key and is waiting to enqueue with the pool lock.
+    // Let the POST read the key first, or the DELETE could win before the enqueue transaction
+    // that this test is about.
     assert!(futures::poll!(post.as_mut()).is_pending());
+    wait_for_idle(&state).await;
+    // The read counts as ended just before its answer arrives, so keep driving for a moment.
+    let blocked = tokio::time::timeout(Duration::from_millis(200), post.as_mut()).await;
+    assert!(blocked.is_err(), "the POST did not wait for the pool");
+    assert_eq!(state.database.in_flight(), 0);
 
     let (status, _) = send_request(
         state.clone(),
@@ -76,7 +83,14 @@ async fn cancelling_an_unseen_key_fences_a_post_waiting_for_the_pool_bp_dwb_4_1(
         .await;
         assert_eq!(status, StatusCode::GONE, "{body}");
     }
-    assert!(restarted.database.list(None, 10).unwrap().is_empty());
+    assert!(
+        restarted
+            .database
+            .direct()
+            .list(None, 10)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -219,5 +233,5 @@ async fn a_submission_key_recovers_the_same_job_after_concurrency_and_restart() 
             expected
         );
     }
-    assert_eq!(restarted.database.list(None, 10).unwrap().len(), 1);
+    assert_eq!(restarted.database.direct().list(None, 10).unwrap().len(), 1);
 }

@@ -63,14 +63,26 @@ async fn runtime_rollout_admission_requires_maintenance_authority_and_exact_dige
         .0,
         StatusCode::BAD_REQUEST
     );
-    assert!(state.database.lease(WORKER, 1, &[]).unwrap().is_some());
+    assert!(
+        state
+            .database
+            .direct()
+            .lease(WORKER, 1, &[])
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]
 async fn pinned_worker_drain_survives_restart_and_requires_exact_readiness_bp_dwb_3() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path());
-    let active_slot = state.database.lease(WORKER, 2, &[]).unwrap().unwrap();
+    let active_slot = state
+        .database
+        .direct()
+        .lease(WORKER, 2, &[])
+        .unwrap()
+        .unwrap();
     let (code, body) = request(&state, Method::PUT, ROLLOUT, &plan(CANDIDATE)).await;
     assert_eq!(code, StatusCode::OK);
     let draining: WorkerRuntimeRollout = serde_json::from_str(&body).unwrap();
@@ -81,8 +93,19 @@ async fn pinned_worker_drain_survives_restart_and_requires_exact_readiness_bp_dw
         request(&state, Method::POST, ROLLOUT, &verified).await.0,
         StatusCode::CONFLICT
     );
-    assert!(state.database.lease(WORKER, 2, &[]).unwrap().is_none());
-    state.database.release_slot(WORKER, active_slot).unwrap();
+    assert!(
+        state
+            .database
+            .direct()
+            .lease(WORKER, 2, &[])
+            .unwrap()
+            .is_none()
+    );
+    state
+        .database
+        .direct()
+        .release_slot(WORKER, active_slot)
+        .unwrap();
     drop(state);
 
     let state = test_state(dir.path());
@@ -109,8 +132,15 @@ async fn pinned_worker_drain_survives_restart_and_requires_exact_readiness_bp_dw
             StatusCode::CONFLICT
         );
     }
-    assert!(!state.database.gate(WORKER).unwrap());
-    assert!(state.database.lease(WORKER, 2, &[]).unwrap().is_none());
+    assert!(!state.database.direct().gate(WORKER).unwrap());
+    assert!(
+        state
+            .database
+            .direct()
+            .lease(WORKER, 2, &[])
+            .unwrap()
+            .is_none()
+    );
 
     let first = request(&state, Method::POST, ROLLOUT, &verified).await;
     let retry = request(&state, Method::POST, ROLLOUT, &verified).await;
@@ -122,7 +152,14 @@ async fn pinned_worker_drain_survives_restart_and_requires_exact_readiness_bp_dw
         Some(CANDIDATE)
     );
     assert!(activated.maintenance.paused_since_ms.is_none());
-    assert!(state.database.lease(WORKER, 2, &[]).unwrap().is_some());
+    assert!(
+        state
+            .database
+            .direct()
+            .lease(WORKER, 2, &[])
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -136,12 +173,12 @@ async fn a_worker_can_reopen_on_the_pinned_previous_runtime_bp_dwb_3() {
         StatusCode::OK
     );
     let rollback = observation(WorkerRuntimeOutcome::Rollback, PREVIOUS);
-    state.database.set_draining(WORKER, false).unwrap();
+    state.database.direct().set_draining(WORKER, false).unwrap();
     assert_eq!(
         request(&state, Method::POST, ROLLOUT, &rollback).await.0,
         StatusCode::CONFLICT
     );
-    state.database.clear_draining(WORKER).unwrap();
+    state.database.direct().clear_draining(WORKER).unwrap();
 
     let (code, body) = request(&state, Method::POST, ROLLOUT, &rollback).await;
     assert_eq!(code, StatusCode::OK);
@@ -158,8 +195,13 @@ async fn a_worker_can_reopen_on_the_pinned_previous_runtime_bp_dwb_3() {
         .0,
         StatusCode::CONFLICT
     );
-    let slot = state.database.lease(WORKER, 1, &[]).unwrap().unwrap();
-    state.database.release_slot(WORKER, slot).unwrap();
+    let slot = state
+        .database
+        .direct()
+        .lease(WORKER, 1, &[])
+        .unwrap()
+        .unwrap();
+    state.database.direct().release_slot(WORKER, slot).unwrap();
     assert_eq!(
         request(
             &state,
@@ -175,7 +217,14 @@ async fn a_worker_can_reopen_on_the_pinned_previous_runtime_bp_dwb_3() {
         request(&state, Method::POST, ROLLOUT, &rollback).await.0,
         StatusCode::CONFLICT
     );
-    assert!(state.database.lease(WORKER, 1, &[]).unwrap().is_none());
+    assert!(
+        state
+            .database
+            .direct()
+            .lease(WORKER, 1, &[])
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -197,7 +246,14 @@ async fn an_old_controller_cannot_clear_a_pending_runtime_fence_bp_dwb_3() {
     ] {
         assert!(old.execute(stale_action, [WORKER]).is_err());
     }
-    assert!(state.database.lease(WORKER, 1, &[]).unwrap().is_none());
+    assert!(
+        state
+            .database
+            .direct()
+            .lease(WORKER, 1, &[])
+            .unwrap()
+            .is_none()
+    );
 
     let verified = observation(WorkerRuntimeOutcome::Activate, CANDIDATE);
     assert_eq!(
@@ -205,7 +261,14 @@ async fn an_old_controller_cannot_clear_a_pending_runtime_fence_bp_dwb_3() {
         StatusCode::OK
     );
     assert_eq!(old.execute(legacy_resume, [WORKER]).unwrap(), 1);
-    assert!(state.database.lease(WORKER, 1, &[]).unwrap().is_some());
+    assert!(
+        state
+            .database
+            .direct()
+            .lease(WORKER, 1, &[])
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -215,7 +278,14 @@ async fn a_crash_with_active_worker_leases_requires_external_drain_proof_bp_dwb_
     for old_controller_recovered in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path());
-        assert!(state.database.lease(WORKER, 1, &[]).unwrap().is_some());
+        assert!(
+            state
+                .database
+                .direct()
+                .lease(WORKER, 1, &[])
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(
             request(&state, Method::PUT, ROLLOUT, &plan(CANDIDATE))
                 .await
@@ -253,11 +323,25 @@ async fn a_crash_with_active_worker_leases_requires_external_drain_proof_bp_dwb_
             after_proof.drain_verification_id.as_deref(),
             Some("worker-drain-audit")
         );
-        assert!(state.database.lease(WORKER, 1, &[]).unwrap().is_none());
+        assert!(
+            state
+                .database
+                .direct()
+                .lease(WORKER, 1, &[])
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             request(&state, Method::POST, ROLLOUT, &activation).await.0,
             StatusCode::OK
         );
-        assert!(state.database.lease(WORKER, 1, &[]).unwrap().is_some());
+        assert!(
+            state
+                .database
+                .direct()
+                .lease(WORKER, 1, &[])
+                .unwrap()
+                .is_some()
+        );
     }
 }
