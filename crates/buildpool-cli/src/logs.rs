@@ -3,8 +3,13 @@ use buildpool::controller::{Client, LogEntry, LogPage, agent::PullJob, pull::Pul
 use std::{
     collections::VecDeque,
     io::{self, Write},
+    pin::pin,
     time::Duration,
 };
+use tokio::time::sleep;
+
+/// The pause between two looks at a job that is still writing.
+const PAUSE: Duration = Duration::from_millis(350);
 
 /// Where a job's log pages come from: the controller or the local pull spool.
 pub(super) enum Source<'a> {
@@ -13,10 +18,9 @@ pub(super) enum Source<'a> {
 }
 
 impl Source<'_> {
-    async fn page(&self, id: i64, after: i64, follow: bool) -> Result<LogPage> {
+    async fn page(&self, id: i64, after: i64) -> Result<LogPage> {
         match self {
             Self::Controller(client) => client.logs(id, after).await,
-            Self::Pull(client, job) if follow => job.follow(client, after).await,
             Self::Pull(client, job) => job.logs(client, after).await,
         }
     }
@@ -73,41 +77,110 @@ fn emit(entry: &LogEntry, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn run(source: &Source<'_>, options: Options) -> Result<u8> {
-    let mut cursor = options.after;
-    let mut tail = VecDeque::new();
-    loop {
-        let page = source.page(options.id, cursor, options.follow).await?;
-        let more = page.entries.len() == 64;
-        for entry in page.entries {
-            anyhow::ensure!(entry.cursor > cursor, "non-advancing log cursor");
-            cursor = entry.cursor;
-            if options.failed {
-                for line in entry.text.split_inclusive('\n') {
-                    if tail.len() == 40 {
-                        tail.pop_front();
-                    }
-                    tail.push_back(LogEntry {
-                        cursor,
-                        attempt: entry.attempt,
-                        stream: entry.stream.clone(),
-                        text: line.chars().take(1024).collect(),
-                    });
+/// Prints each entry once, or with `--failed` keeps the last lines for the end.
+struct Printer {
+    cursor: i64,
+    json: bool,
+    failed: bool,
+    tail: VecDeque<LogEntry>,
+}
+
+impl Printer {
+    fn print(&mut self, entries: Vec<LogEntry>) -> Result<()> {
+        for entry in entries {
+            anyhow::ensure!(entry.cursor > self.cursor, "non-advancing log cursor");
+            self.cursor = entry.cursor;
+            if !self.failed {
+                emit(&entry, self.json)?;
+                continue;
+            }
+            for line in entry.text.split_inclusive('\n') {
+                if self.tail.len() == 40 {
+                    self.tail.pop_front();
                 }
-            } else {
-                emit(&entry, options.json)?;
+                self.tail.push_back(LogEntry {
+                    cursor: entry.cursor,
+                    attempt: entry.attempt,
+                    stream: entry.stream.clone(),
+                    text: line.chars().take(1024).collect(),
+                });
             }
         }
+        Ok(())
+    }
+
+    /// Prints all that the job has written on this machine so far.
+    fn print_written(&mut self, job: &PullJob) -> Result<()> {
+        loop {
+            let entries = job.written(self.cursor)?;
+            if entries.is_empty() {
+                return Ok(());
+            }
+            self.print(entries)?;
+        }
+    }
+
+    fn print_tail(&mut self) -> Result<()> {
+        while let Some(mut entry) = self.tail.pop_front() {
+            while let Some(next) = self.tail.pop_front_if(|next| next.cursor == entry.cursor) {
+                entry.text.push_str(&next.text);
+            }
+            emit(&entry, self.json)?;
+        }
+        Ok(())
+    }
+}
+
+/// The next page of a pull job. Only its status comes from the controller, so
+/// the output is printed while the answer is awaited, and also if none comes.
+async fn follow(client: &PullClient, job: &PullJob, printer: &mut Printer) -> Result<LogPage> {
+    let mut asked = pin!(job.follow(client, printer.cursor));
+    let answer = loop {
+        tokio::select! {
+            biased;
+            answer = &mut asked => break answer,
+            () = sleep(PAUSE) => printer.print_written(job)?,
+        }
+    };
+    match answer {
+        Ok(mut page) => {
+            // The page starts where the output stood when it was asked for.
+            page.entries.retain(|entry| entry.cursor > printer.cursor);
+            Ok(page)
+        }
+        Err(error) => {
+            printer.print_written(job)?;
+            Err(error)
+        }
+    }
+}
+
+pub(super) async fn run(source: &Source<'_>, options: Options) -> Result<u8> {
+    let mut printer = Printer {
+        cursor: options.after,
+        json: options.json,
+        failed: options.failed,
+        tail: VecDeque::new(),
+    };
+    loop {
+        let page = match source {
+            Source::Pull(client, job) if options.follow => follow(client, job, &mut printer).await,
+            _ => source.page(options.id, printer.cursor).await,
+        };
+        let page = match page {
+            Ok(page) => page,
+            Err(error) => {
+                printer.print_tail()?;
+                return Err(error);
+            }
+        };
+        let more = page.entries.len() == 64;
+        printer.print(page.entries)?;
         if page.complete {
             if page.status == "succeeded" {
                 return Ok(0);
             }
-            while let Some(mut entry) = tail.pop_front() {
-                while let Some(next) = tail.pop_front_if(|next| next.cursor == entry.cursor) {
-                    entry.text.push_str(&next.text);
-                }
-                emit(&entry, options.json)?;
-            }
+            printer.print_tail()?;
             if let Some(error) = source.error(options.id).await? {
                 eprintln!("{error}");
             }
@@ -121,7 +194,7 @@ pub(super) async fn run(source: &Source<'_>, options: Options) -> Result<u8> {
             if !options.follow {
                 return Ok(0);
             }
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            sleep(PAUSE).await;
         }
     }
 }

@@ -293,6 +293,10 @@ no job that ran when the controller went away can still end with a result.
   than 30 seconds for that number or because its queue deadline passed, the same
   key starts a new job. A job that was cancelled keeps its key.
 
+`logs --pull --follow` prints the output as the job writes it, also during an
+outage, because it is on this Mac. If the command gives up, it has printed all
+that was written until then. With `--failed` it prints the last lines.
+
 Interrupting `run --pull` stops the wait for the job at once, also during an
 outage. The command then goes on trying to deliver the cancellation until the 60
 seconds are over. After 2 seconds it says that a further interruption ends it
