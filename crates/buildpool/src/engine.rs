@@ -1,7 +1,7 @@
 use crate::aws::{Aws, InstanceState, Tunnel};
 use crate::dagger::{self, Session, SourceSettings};
 use crate::egress::{self, Egress};
-use crate::ended::ended;
+use crate::ended::{Unclosed, ended};
 use crate::fleet::{self, Inventory, Target};
 use crate::queue::{Request, Ticket, milliseconds, now_ms};
 use crate::slots::{Slot, Slots};
@@ -24,6 +24,8 @@ use tokio_util::sync::CancellationToken;
 
 mod admission;
 mod authorization;
+#[cfg(test)]
+pub(crate) mod fake;
 mod readiness;
 mod remote;
 mod setup;
@@ -418,7 +420,8 @@ impl Pool {
         };
         // Only a local VM keeps state across sessions. A leased AWS engine gets
         // a fresh Dagger session, as controller-run AWS jobs do.
-        let local_engine = worktree.is_some() && leased_target.is_none();
+        let leased = leased_target.is_some();
+        let local_engine = worktree.is_some() && !leased;
         let internal_paths = match &self.slots {
             Slots::Files(_) => Vec::new(),
             Slots::Sqlite(database) => database.internal_paths(),
@@ -592,10 +595,20 @@ impl Pool {
                 (Err(error), _) => Some(Ok(Err(error))),
             };
             if let Some(session) = session {
-                let stopped = timeout(SESSION_STOP, session.shutdown()).await;
+                let stopped = timeout(SESSION_STOP, session.shutdown())
+                    .await
+                    .context("worker cleanup timed out")
+                    .flatten();
                 if let Some(path) = quarantine {
-                    stopped.context("worker cleanup timed out")??;
+                    stopped?;
                     std::fs::remove_file(path)?;
+                } else if leased && let Err(error) = stopped {
+                    // The agent must not free this slot. Not even a command
+                    // result counts: reporting it would free the slot.
+                    if cancel.is_cancelled() {
+                        report.outcome = Outcome::Cancelled;
+                    }
+                    return Err(self.fail(ticket, report, span, error)).context(Unclosed);
                 }
             }
             drop(_tunnel);

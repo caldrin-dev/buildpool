@@ -180,7 +180,12 @@ the 30-second lease of its job every 5 seconds. When the controller does not
 answer or replies with a 5xx status, the worker logs it and retries every second.
 It stops the job 20 seconds after it sent the last accepted renewal, before the
 lease expires. A controller that restarts ends the job, so the worker stops it
-at the next answer. If cleanup is uncertain, the slot stays quarantined. Verify the dedicated engine is
+at the next answer. The worker reports a finished job the same way, every second
+until its lease expires. After that the controller has interrupted the job, and
+the worker drops the report and polls for work again. It exits if the controller
+refuses its credential.
+
+If cleanup is uncertain, the slot stays quarantined. Verify the dedicated engine is
 idle and the old worker has exited before clearing its `.unclean` marker.
 Use the maintenance API with the name `pull:studio` to drain the example worker.
 
@@ -201,6 +206,11 @@ and keeps renewing the lease meanwhile. The wait counts as `connection_ms` and
 within about 5 seconds. If the engine stays silent, the job ends with outcome
 `infrastructure-error` and an error naming the worker. A wait ended by a Spot
 interruption or an expired lease loses its timing.
+
+The session on a leased engine gets 5 seconds to close when its job ends. If it
+does not close cleanly, the job's work may still run there. The agent then
+reports nothing, not even a result it has, and the controller interrupts the job
+and frees the slot when the lease expires, within 30 seconds.
 
 Pull jobs require supported snapshot filters. A foreground job needs its live
 submitter; a detached or keyed job does not.
@@ -259,9 +269,10 @@ with outcome `timeout`. The controller never runs a pull job a second time
 yourself. A pull job is `interrupted` when its worker's lease lapses, the
 controller restarts, the agent fences the attempt itself (a refused lease
 renewal, 20 seconds without an accepted one, a clock jump or the agent
-stopping), or a leased Spot instance is
-reclaimed after its interruption notice reached the controller. A Spot engine
-that disappears before the notice is processed reports `infrastructure`.
+stopping), its session on a leased engine did not close, or a leased Spot
+instance is reclaimed after its interruption notice reached the controller. A
+Spot engine that disappears before the notice is processed reports
+`infrastructure` if its session still closes, and `interrupted` otherwise.
 
 A command that ran but whose result this machine did not collect (the worker
 never recorded the completion, or publishing `--out` failed) reports

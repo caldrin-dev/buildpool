@@ -192,6 +192,18 @@ pub(crate) fn unanswered(error: &anyhow::Error) -> bool {
     }
 }
 
+/// Whether the controller denies this client's credential. Repeating a
+/// request cannot help then.
+#[cfg(feature = "engine")]
+pub(crate) fn denied(error: &anyhow::Error) -> bool {
+    use reqwest::StatusCode;
+    error
+        .downcast_ref::<Refused>()
+        .is_some_and(|Refused(status)| {
+            matches!(*status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        })
+}
+
 /// A controller that rejects a ticket asking for egress (400 from a release
 /// that does not know the field, 422 from one without a signer) gets an
 /// explanation. Other failures, such as an outage, read as they are.

@@ -43,6 +43,9 @@ A v0.11.0 controller rejects a pull policy containing `placement` or `spot` (`de
 ## Failure handling
 
 - **Lost renewals.** The existing 30 s lease expiry interrupts the job and frees both slots. The agent retries a renewal that got no answer (a timeout, a connection error or a 5xx status) every second, and stops the job 20 s after it sent the last accepted renewal (bp-0jo.41). That leaves 10 s to close the engine session, which may take 5 s. A `false` or 4xx answer stops the job at once.
+- **Limit of the 10 s.** They cover an agent that is cut off from the controller but still reaches the engine. If the Mac loses its network or sleeps, the engine may not see the session close, so work on the engine can outlast the lease. The agent cannot prevent that.
+- **Session that does not close.** If closing the session on a leased engine fails or takes longer than 5 s, the agent sends no completion, because that would free the EC2 slot at once. It drops the job's result, and the lease expires.
+- **Lost completions (bp-0jo.45).** The agent repeats a completion that got no answer every second until the lease expires. That is safe: the job has stopped, the controller refuses a completion for an expired lease, and it recognizes one it already accepted. The agent then keeps serving, unless the controller denied its credential.
 - **Interruption.** An EC2 interruption notice or a confirmed worker loss marks the worker draining. The same step expires every pull lease on that worker. The next renewal fails, the agent cancels execution, and expiry then marks the job interrupted. Pull work is never retried implicitly, so the submitter reports the interruption.
 - **Cancellation.** This works as for local leases: renewal fails while the job is cancelling, the agent stops, and completion records `cancelled`.
 - **Controller restart.** Startup interrupts every leased pull job and frees both slots. An old session can never be awarded a second job.

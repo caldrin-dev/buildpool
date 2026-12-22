@@ -8,8 +8,12 @@ use tokio::{
 };
 
 const SECOND: Duration = Duration::from_secs(1);
+const RENEWAL: Duration = TERMS.renewal;
+const RETRY: Duration = TERMS.retry;
+const LEASE: Duration = TERMS.lease;
+const LIMIT: Duration = TERMS.limit();
 
-/// One scripted reply to a renewal, given `after` it was sent.
+/// One scripted reply to a renewal or completion, given `after` it was sent.
 #[derive(Clone, Copy)]
 enum Reply {
     Held { after: Duration },
@@ -28,16 +32,16 @@ struct Script {
     replies: Mutex<VecDeque<Reply>>,
     last: Reply,
     started: Instant,
-    /// When each renewal was sent, counted from the start.
+    /// When each request was sent, counted from the start.
     sent: Mutex<Vec<Duration>>,
-    /// Added to the wall clock from this renewal on, once it is in flight.
+    /// Added to the wall clock from this request on, once it is in flight.
     jump: Option<(usize, i64)>,
     /// How long the submitter waits for its job.
     patience: Duration,
 }
 
-impl Holder for &Script {
-    async fn renew(&self) -> Result<bool> {
+impl Script {
+    async fn reply(&self) -> Result<bool> {
         self.sent.lock().unwrap().push(self.started.elapsed());
         let reply = self.replies.lock().unwrap().pop_front();
         match reply.unwrap_or(self.last) {
@@ -50,11 +54,27 @@ impl Holder for &Script {
             Reply::Silence => pending().await,
         }
     }
+}
+
+impl Holder for &Script {
+    async fn renew(&self) -> Result<bool> {
+        self.reply().await
+    }
+
+    async fn complete(&self, _: &Completion) -> Result<bool> {
+        self.reply().await
+    }
 
     fn wanted(&self) -> bool {
         self.started.elapsed() < self.patience
     }
 
+    fn now(&self) -> Moment {
+        Script::now(self)
+    }
+}
+
+impl Script {
     fn now(&self) -> Moment {
         let elapsed = i64::try_from(self.started.elapsed().as_millis()).unwrap();
         let jump = match self.jump {
@@ -82,8 +102,8 @@ fn script(replies: &[Reply], last: Reply) -> Script {
 /// Runs a job under a lease claimed now. Returns when it had to stop, or None
 /// if it still ran after ten minutes.
 async fn stopped(script: &Script) -> Option<Duration> {
-    let hold = Hold::new(script, script.now());
-    let kept = timeout(Duration::from_secs(600), hold.keep(RENEWAL)).await;
+    let hold = Hold::new(script, TERMS, script.now());
+    let kept = timeout(Duration::from_secs(600), hold.keep()).await;
     assert!(kept.is_ok() || hold.valid());
     kept.ok().map(|()| script.started.elapsed())
 }
@@ -163,6 +183,165 @@ async fn an_outage_does_not_hide_that_the_submitter_left() {
     assert_eq!(stopped(&abandoned).await, Some(7 * SECOND));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_wall_clock_jump_stops_the_job_before_the_next_renewal() {
+    let limit = i64::try_from(LIMIT.as_millis()).unwrap();
+    for (by, stops) in [(0, false), (limit, true), (-60_000, true)] {
+        let mut script = script(&[], HELD);
+        let claimed = script.now();
+        script.jump = Some((0, by));
+        let stop = CancellationToken::new();
+        let hold = Hold::new(&script, TERMS, claimed);
+        // The job is first polled long before the first renewal is due.
+        let stopped = hold.guard(&stop, async { stop.is_cancelled() }).await;
+        assert_eq!(stopped, stops, "{by}");
+        assert!(script.sent.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_job_that_must_stop_is_awaited_until_it_ended() {
+    let script = script(&[], Reply::Withdrawn);
+    let hold = Hold::new(&script, TERMS, script.now());
+    let stop = CancellationToken::new();
+    let job = async {
+        stop.cancelled().await;
+        assert_eq!(script.started.elapsed(), RENEWAL);
+        sleep(SESSION_STOP).await;
+        "closed"
+    };
+    assert_eq!(hold.guard(&stop, job).await, "closed");
+    assert_eq!(script.started.elapsed(), RENEWAL + SESSION_STOP);
+}
+
+/// Reports the end of a job whose lease was claimed `age` ago. Returns what
+/// came of it, and when each request was sent.
+async fn reported(
+    mut script: Script,
+    age: Duration,
+    stopping: &CancellationToken,
+) -> (Result<bool>, Vec<Duration>) {
+    let claimed = script.now();
+    sleep(age).await;
+    script.started = Instant::now();
+    let claimed = Moment {
+        wall_ms: claimed.wall_ms - u64::try_from(age.as_millis()).unwrap(),
+        ..claimed
+    };
+    let completion = Completion {
+        lease: lease(),
+        exit_code: Some(0),
+        timing: Default::default(),
+    };
+    let hold = Hold::new(&script, TERMS, claimed);
+    let accepted = hold.complete(&completion, stopping).await;
+    let sent = script.sent.lock().unwrap().clone();
+    (accepted, sent)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_job_is_reported_until_its_lease_expires() {
+    let serving = CancellationToken::new();
+    let every_second = |count| (0..count).map(|n| n * SECOND).collect::<Vec<_>>();
+    // The controller is back at second 9.
+    let outage = script(&[DOWN; 9], HELD);
+    let (accepted, sent) = reported(outage, Duration::ZERO, &serving).await;
+    assert!(accepted.unwrap());
+    assert_eq!(sent, every_second(10));
+    // It does not come back while the lease lasts.
+    let age = 12 * SECOND;
+    let (accepted, sent) = reported(script(&[], DOWN), age, &serving).await;
+    assert!(!accepted.unwrap());
+    assert_eq!(sent, every_second(19));
+    assert_eq!(age + *sent.last().unwrap(), LEASE);
+    // A clock set back does not extend that time.
+    let mut set_back = script(&[], DOWN);
+    set_back.jump = Some((1, -600_000));
+    let (accepted, sent) = reported(set_back, Duration::ZERO, &serving).await;
+    assert!(!accepted.unwrap());
+    assert_eq!(sent, every_second(31));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_report_is_repeated_once_when_there_is_no_time_left() {
+    let serving = CancellationToken::new();
+    let stopping = CancellationToken::new();
+    stopping.cancel();
+    for (age, stopping) in [(LEASE, &serving), (Duration::ZERO, &stopping)] {
+        // The first request may have been accepted and its answer lost.
+        let (accepted, sent) = reported(script(&[DOWN], HELD), age, stopping).await;
+        assert!(accepted.unwrap());
+        assert_eq!(sent, [Duration::ZERO; 2]);
+        let (accepted, sent) = reported(script(&[], DOWN), age, stopping).await;
+        assert!(!accepted.unwrap());
+        assert_eq!(sent, [Duration::ZERO; 2]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_definite_answer_to_a_report_is_final() {
+    let serving = CancellationToken::new();
+    for (reply, goes_on) in [
+        (Reply::Withdrawn, true),
+        (Reply::Status(StatusCode::BAD_REQUEST), true),
+        (Reply::Status(StatusCode::UNAUTHORIZED), false),
+        (Reply::Status(StatusCode::FORBIDDEN), false),
+    ] {
+        let (accepted, sent) = reported(script(&[], reply), Duration::ZERO, &serving).await;
+        assert_eq!(accepted.ok(), goes_on.then_some(false));
+        assert_eq!(sent.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_lease_counts_from_before_the_poll_that_got_it() {
+    use axum::{Json, Router, routing::post};
+    for failures in [0, 1] {
+        let arrived = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = arrived.clone();
+        let app = Router::new().route(
+            "/v1/worker/poll",
+            post(async move || {
+                let polls = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(Instant::now());
+                    seen.len()
+                };
+                if polls > failures {
+                    Ok(Json(lease()))
+                } else {
+                    Err(StatusCode::SERVICE_UNAVAILABLE)
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = PullClient::new(&url, &"f".repeat(64)).unwrap();
+        let lease = lease();
+        let poll = Poll {
+            session: lease.session,
+            nonce: "e".repeat(64),
+            slot: lease.slot,
+            platform: lease.ticket.platform,
+            remote: false,
+        };
+        let claimed = tokio::select! {
+            claimed = claim(&client, &poll) => claimed.unwrap(),
+            _ = axum::serve(listener, app) => None,
+        };
+        let (_, claimed) = claimed.unwrap();
+        let arrived = arrived.lock().unwrap();
+        assert_eq!(arrived.len(), failures + 1);
+        // It counts from the poll that got it, not from one that failed.
+        assert!(claimed.monotonic <= arrived[failures]);
+        assert!(
+            arrived[..failures]
+                .iter()
+                .all(|at| claimed.monotonic >= *at)
+        );
+    }
+}
+
 /// Serves one connection: reads the request, then replies with `bytes`.
 async fn failure(bytes: &'static [u8]) -> anyhow::Error {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -177,8 +356,8 @@ async fn failure(bytes: &'static [u8]) -> anyhow::Error {
     reply.unwrap_err()
 }
 
-async fn renewal(url: &str) -> Result<bool> {
-    let lease = Lease {
+fn lease() -> Lease {
+    Lease {
         job_id: 13,
         token: "a".repeat(64),
         session: "b".repeat(64),
@@ -192,9 +371,12 @@ async fn renewal(url: &str) -> Result<bool> {
         },
         remote: None,
         egress: None,
-    };
+    }
+}
+
+async fn renewal(url: &str) -> Result<bool> {
     let client = PullClient::new(url, &"f".repeat(64))?;
-    client.renew(&lease).await
+    client.renew(&lease()).await
 }
 
 #[tokio::test]
@@ -219,11 +401,16 @@ async fn only_failures_to_answer_are_retried() {
         let error = failure(reply).await;
         assert!(!unanswered(&error), "{error:#}");
     }
-    // Nothing listens on a port that was just released.
+    // The client end of an open connection refuses connections, and keeps its
+    // port from everyone else.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
-    assert!(unanswered(&renewal(&url).await.unwrap_err()));
+    let open = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let url = format!("http://{}", open.local_addr().unwrap());
+    let error = renewal(&url).await.unwrap_err();
+    assert!(error.downcast_ref::<reqwest::Error>().unwrap().is_connect());
+    assert!(unanswered(&error));
 }
 
 #[tokio::test(start_paused = true)]

@@ -6,6 +6,8 @@ use std::{
     sync::{Arc, atomic::AtomicU64},
 };
 
+mod leased;
+
 const CONFIG: &str = r#"default_platform = "linux/arm64"
 [[workers]]
 name = "studio"
@@ -374,139 +376,6 @@ async fn worker_releases_the_slot_but_withholds_unaccepted_results() -> Result<(
         assert_eq!(spool::acknowledged(pending.dir()), accepted);
         assert!(pool.reserve_local(local(&pool)?, 2)?.is_some());
     }
-    Ok(())
-}
-
-/// An agent leasing AWS slots.
-const LEASING: &str = "default_platform = 'linux/amd64'
-[[workers]]
-name = 'aws'
-provider = 'aws'
-platform = 'linux/amd64'
-slots = 1
-engine = 'tailscale://tail.ts.net:1234'";
-
-#[test]
-fn a_leased_job_may_wait_for_its_engine_on_top_of_its_own_budgets() -> Result<()> {
-    let tmp = fixture()?;
-    let root = tmp.path().canonicalize()?;
-    let budget = |config: &str| {
-        let pool = Pool::new(Config::parse(config)?, &root, PathBuf::from("dagger"))?;
-        let mut submission = submission(&root);
-        submission.options.platform = None;
-        admit(&pool, submission).map(|(.., budget)| budget)
-    };
-    assert_eq!(budget(LEASING)?, budget(CONFIG)? + LEASED_SETUP);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_lease_stays_renewed_while_its_engine_starts_and_ends_when_withdrawn() -> Result<()> {
-    renewed_until_withdrawn(|_, _| true).await
-}
-
-#[tokio::test]
-async fn a_job_outlives_renewals_that_the_controller_could_not_answer() -> Result<()> {
-    // The very first renewal fails, and the second one during the wait.
-    renewed_until_withdrawn(|waiting, number| number != u64::from(waiting)).await
-}
-
-/// Leases a job whose engine never starts and withdraws it during the wait.
-/// `answers` says whether the controller answers a renewal or fails, from
-/// whether the job already waits and how many renewals came before in that
-/// phase.
-async fn renewed_until_withdrawn(answers: fn(bool, u64) -> bool) -> Result<()> {
-    use crate::controller::pull::Remote;
-    use axum::{Json, Router, routing::post};
-    let tmp = fixture()?;
-    let root = tmp.path().canonicalize()?;
-    let mut pool = Pool::new(
-        Config::parse(LEASING)?,
-        &root,
-        PathBuf::from("/usr/bin/false"),
-    )?;
-    // Stands for the leased name: connections succeed and nothing answers.
-    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    pool.dial_leased_engines(silent.local_addr()?.to_string());
-    let probed = Arc::new(AtomicBool::new(false));
-    let seen = probed.clone();
-    tokio::spawn(async move {
-        let mut held = Vec::new();
-        while let Ok((stream, _)) = silent.accept().await {
-            held.push(stream);
-            seen.store(true, Ordering::SeqCst);
-        }
-    });
-    let base = spool::root(&root)?;
-    let pending =
-        spool::Pending::stage(&base, submission(&root), "linux/amd64".into(), 60_000, true)?;
-    pending.bind(13)?;
-    let ticket = pending.ticket.clone();
-    let lease = move |Json(poll): Json<Poll>| {
-        let id = "i-0123456789abcdef0";
-        let lease = Lease {
-            job_id: 13,
-            token: "a".repeat(64),
-            slot: poll.slot,
-            session: poll.session,
-            ticket: ticket.clone(),
-            remote: Some(Remote {
-                worker: format!("ec2-{id}"),
-                slot: 1,
-                endpoint: format!("tcp://buildpool-{id}.tail.ts.net:1234"),
-                market: crate::Market::Spot,
-                slot_resources: None,
-            }),
-            egress: None,
-        };
-        async move { Json(lease) }
-    };
-    // Four renewals fall into the wait. The next one finds the lease withdrawn,
-    // by a cancellation or an interruption notice.
-    let renewals = Arc::new(AtomicU64::new(0));
-    let renewed = renewals.clone();
-    let before = Arc::new(AtomicU64::new(0));
-    let renew = move || {
-        let waiting = probed.load(Ordering::SeqCst);
-        let phase = if waiting { &renewed } else { &before };
-        let number = phase.fetch_add(1, Ordering::SeqCst);
-        let reply = if answers(waiting, number) {
-            Ok(Json(!waiting || number < 4))
-        } else {
-            Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
-        };
-        async move { reply }
-    };
-    let stop = CancellationToken::new();
-    let signal = stop.clone();
-    let completed = Arc::new(std::sync::Mutex::new(None));
-    let received = completed.clone();
-    let complete = move |Json(completion): Json<Completion>| {
-        *received.lock().unwrap() = Some(completion);
-        signal.cancel();
-        async { Json(false) }
-    };
-    let app = Router::new()
-        .route("/v1/worker/poll", post(lease))
-        .route("/v1/worker/renew", post(renew))
-        .route("/v1/worker/complete", post(complete));
-    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let client = PullClient::new(&format!("http://{}", socket.local_addr()?), &"f".repeat(64))?;
-    timeout(Duration::from_secs(60), async {
-        tokio::select! {
-            result = axum::serve(socket, app) => result.map_err(anyhow::Error::from),
-            result = serve(&client, &pool, &root, 1, stop.cancelled()) => result,
-        }
-    })
-    .await
-    .context("the wait outlived its lease")??;
-    assert_eq!(renewals.load(Ordering::SeqCst), 5);
-    let completion = completed.lock().unwrap().take().context("no completion")?;
-    assert_eq!((completion.lease.job_id, completion.exit_code), (13, None));
-    // The controller learns how long the job waited: three renewal periods lie
-    // between the first and the last of those renewals.
-    assert!(completion.timing.connection_ms.unwrap() >= 150);
-    assert!(pool.reserve_local(local(&pool)?, 1)?.is_some());
     Ok(())
 }
 

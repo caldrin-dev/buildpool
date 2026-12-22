@@ -1,11 +1,15 @@
 //! Outbound Studio worker and paired foreground submitter.
 use super::{
     Submission,
-    pull::{Completion, Lease, LocalTicket, Poll, PullClient},
+    pull::{Completion, Lease, LocalTicket, Poll, PullClient, unanswered},
 };
 use crate::{
-    ContainerSource, JobResult, Pool, Provider, Worker, egress::LEASED_SETUP, ended::timing_of,
-    engine::Placement, queue::Ticket, slots::Slot,
+    ContainerSource, JobResult, Pool, Provider, Worker,
+    egress::LEASED_SETUP,
+    ended::{Unclosed, timing_of},
+    engine::Placement,
+    queue::Ticket,
+    slots::Slot,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -35,11 +39,16 @@ pub use durable::{KeyConflict, PullJob, RETENTION, submit_durable};
 pub(crate) use logs::append_log;
 pub use report::{PullOutcome, PullReport, PullStatus};
 
-/// How often this agent renews the lease of the job it runs.
-const RENEWAL: Duration = if cfg!(test) {
-    Duration::from_millis(50)
+/// The timing of this agent's leases.
+const TERMS: hold::Terms = if cfg!(test) {
+    hold::Terms {
+        renewal: Duration::from_millis(50),
+        retry: Duration::from_millis(50),
+        lease: Duration::from_secs(6),
+        margin: Duration::from_secs(2),
+    }
 } else {
-    hold::RENEWAL
+    hold::TERMS
 };
 
 fn random_id() -> Result<String> {
@@ -223,6 +232,7 @@ pub async fn serve(
     let stopping = CancellationToken::new();
     let mut gate = engine_gate::EngineGate::new(worker);
     let mut cleanup = Instant::now();
+    let mut unreachable = false;
     tokio::pin!(shutdown);
     loop {
         if Instant::now() >= cleanup {
@@ -252,16 +262,26 @@ pub async fn serve(
                     platform: worker.platform.clone(),
                     remote: worker.leases_aws(),
                 };
-                // A repeated poll also renews the lease it returns.
-                let mut claimed = hold::Moment::now();
-                let lease = match client.poll(&poll).await {
-                    Ok(lease) => lease,
-                    Err(_) => {
-                        claimed = hold::Moment::now();
-                        client.poll(&poll).await?
+                let claimed = match hold::claim(client, &poll).await {
+                    // Keep serving through an outage. A lease that got lost
+                    // with its answer expires at the controller.
+                    Err(error) if unanswered(&error) => {
+                        if !unreachable {
+                            eprintln!("buildpool: polling for work failed, retrying: {error:#}");
+                            unreachable = true;
+                        }
+                        None
+                    }
+                    claimed => {
+                        let claimed = claimed?;
+                        if unreachable {
+                            eprintln!("buildpool: the controller answers again");
+                            unreachable = false;
+                        }
+                        claimed
                     }
                 };
-                if let Some(lease) = lease {
+                if let Some((lease, claimed)) = claimed {
                     let dir = spool::locate(&root, &durable, &lease.ticket.handle);
                     assigned(client, pool, worker, dir, slot, (lease, claimed), &stopping).await?;
                     return Ok::<_, anyhow::Error>(());
@@ -297,8 +317,10 @@ async fn assigned(
         lease: &lease,
         dir: &dir,
     };
-    let hold = hold::Hold::new(leased, claimed);
+    let hold = hold::Hold::new(leased, TERMS, claimed);
     let cancellation = stopping.child_token();
+    // Set if the job's work may still run on a leased engine.
+    let unclosed = AtomicBool::new(false);
     // A stopping agent does not wait for a controller that is out of reach.
     let confirmed = async || {
         let renewed = cancellation.run_until_cancelled(hold.renew()).await;
@@ -348,6 +370,9 @@ async fn assigned(
             .execute_ticket(job, options, &ticket, &cancellation, placement)
             .await
             .map(|result| result.command);
+        if result.as_ref().is_err_and(|error| error.is::<Unclosed>()) {
+            unclosed.store(true, Ordering::Relaxed);
+        }
         drop(held);
         let local = dir.clone();
         spawn_blocking(move || {
@@ -366,26 +391,17 @@ async fn assigned(
         })
         .await?
     };
-    let monitor = hold.keep(RENEWAL);
-    let ended = {
-        tokio::pin!(run);
-        // macOS monotonic timers may pause during sleep. Fence execution
-        // on the first poll after a wall-clock jump in either direction.
-        let guarded = std::future::poll_fn(|cx| {
-            if !hold.valid() {
-                cancellation.cancel();
-            }
-            run.as_mut().poll(cx)
-        });
-        tokio::select! {
-            biased;
-            () = monitor => {
-                cancellation.cancel();
-                run.await.ok()
-            }
-            result = guarded => result.ok(),
-        }
-    };
+    // Boxed, because the compiler limits how deeply futures may nest.
+    let ended = hold.guard(&cancellation, Box::pin(run)).await.ok();
+    if unclosed.load(Ordering::Relaxed) {
+        // A completion would free the leased slot at once. The controller
+        // frees it when the lease expires, which nothing renews any more.
+        eprintln!(
+            "buildpool: job {}: its engine session did not close, leaving its slot to the lease",
+            lease.job_id
+        );
+        return Ok(());
+    }
     // An attempt without a result still reports what it spent, such as the
     // wait for a leased engine that never started.
     let timing = match &ended {
@@ -399,15 +415,11 @@ async fn assigned(
     let staged = result.is_some();
     let result = result.and_then(Result::ok);
     let completion = Completion {
-        lease,
+        lease: lease.clone(),
         exit_code: result.as_ref().map(|result| result.exit_code),
         timing,
     };
-    let accepted = match client.complete(&completion).await {
-        Ok(accepted) => accepted,
-        Err(_) => client.complete(&completion).await?,
-    };
-    if accepted && staged {
+    if hold.complete(&completion, stopping).await? && staged {
         receipt(&dir, completion.exit_code)?;
     }
     Ok(())
