@@ -49,9 +49,27 @@ pub(super) fn claim_with_capacity(
     database.claim_limited(limit.get())
 }
 
+/// How often the controller looks for expired leases and queue deadlines.
+const TICK: Duration = Duration::from_millis(250);
+
+/// Goes on ending expired pull leases from shutdown until `stop`, because the scheduler no
+/// longer does. Agents can still renew then, so a lease that expires has no agent that keeps it.
+pub(super) async fn expire_while_stopping(state: &App, stop: &CancellationToken) {
+    state.shutdown.cancelled().await;
+    let mut tick = tokio::time::interval(TICK);
+    let mut expiry = Failures::new("buildpool: expiring pull leases", "failed");
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        expiry.report(&state.database.run(|db| db.expire_pull(now_ms)).await);
+    }
+}
+
 async fn schedule(state: App, database: &Database) -> Result<()> {
     let mut jobs = FuturesUnordered::new();
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut tick = tokio::time::interval(TICK);
     loop {
         database.expire_pull(now_ms)?;
         while !state.shutdown.is_cancelled() {
