@@ -255,7 +255,7 @@ impl Session {
         if let Ok(output) = &result
             && capture.finish(output).is_err()
         {
-            eprintln!("buildpool: could not persist live job logs");
+            crate::log_line!("buildpool: could not persist live job logs");
         }
         result
     }

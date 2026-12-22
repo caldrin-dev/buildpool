@@ -65,7 +65,7 @@ pub(super) fn claim(
             Ok(grant) => claimed.egress = Some(grant),
             Err(error) => {
                 let reason = format!("signing the leased job's egress failed: {error:#}");
-                eprintln!("buildpool: job {}: {reason}", claimed.job_id);
+                crate::log_line!("buildpool: job {}: {reason}", claimed.job_id);
                 database.fail_pull(worker, claimed, &reason, now_ms)?;
                 return Ok(None);
             }

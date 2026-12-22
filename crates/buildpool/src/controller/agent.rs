@@ -428,7 +428,7 @@ async fn assigned(
             // turn a finished job into a failure. The reaper removes the
             // whole entry later.
             if let Err(error) = spool::release_snapshot(&local) {
-                eprintln!(
+                crate::log_line!(
                     "buildpool: releasing the snapshot in {} failed: {error:#}",
                     local.display()
                 );

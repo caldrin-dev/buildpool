@@ -93,7 +93,7 @@ impl Pool {
             match SourceFiles::new(workspace_root) {
                 Ok(cache) => Some(cache),
                 Err(error) => {
-                    eprintln!("buildpool: source file cache unavailable: {error:#}");
+                    crate::log_line!("buildpool: source file cache unavailable: {error:#}");
                     None
                 }
             }
