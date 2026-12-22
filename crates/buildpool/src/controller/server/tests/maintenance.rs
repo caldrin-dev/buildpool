@@ -154,11 +154,23 @@ async fn maintenance_drains_claims_and_preserves_queue_after_restart() {
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let running: JobView = serde_json::from_str(&body).unwrap();
     assert_eq!(
-        claim_with_capacity(&state, 0).unwrap().unwrap().id,
+        claim_with_capacity(&state, state.database.direct(), 0)
+            .unwrap()
+            .unwrap()
+            .id,
         running.id
     );
-    let slot = state.database.lease("engine", 1, &[]).unwrap().unwrap();
-    state.database.running(running.id, "engine", slot).unwrap();
+    let slot = state
+        .database
+        .direct()
+        .lease("engine", 1, &[])
+        .unwrap()
+        .unwrap();
+    state
+        .database
+        .direct()
+        .running(running.id, "engine", slot)
+        .unwrap();
 
     let (status, body) = send_with_token(
         state.clone(),
@@ -189,10 +201,19 @@ async fn maintenance_drains_claims_and_preserves_queue_after_restart() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(claim_with_capacity(&state, 0).unwrap().is_none());
-    state.database.release_slot("engine", slot).unwrap();
+    assert!(
+        claim_with_capacity(&state, state.database.direct(), 0)
+            .unwrap()
+            .is_none()
+    );
     state
         .database
+        .direct()
+        .release_slot("engine", slot)
+        .unwrap();
+    state
+        .database
+        .direct()
         .finish(
             running.id,
             Ok(StorageResult {
@@ -211,7 +232,7 @@ async fn maintenance_drains_claims_and_preserves_queue_after_restart() {
             false,
         )
         .unwrap();
-    assert!(state.database.maintenance().unwrap().safe_to_stop);
+    assert!(state.database.direct().maintenance().unwrap().safe_to_stop);
     drop(state);
 
     let state = test_state(dir.path());
@@ -229,14 +250,30 @@ async fn maintenance_drains_claims_and_preserves_queue_after_restart() {
     assert_eq!(restarted.paused_since_ms, paused.paused_since_ms);
     assert_eq!((restarted.queued, restarted.safe_to_stop), (2, true));
     assert_eq!(
-        state.database.job(running.id).unwrap().unwrap().status,
+        state
+            .database
+            .direct()
+            .job(running.id)
+            .unwrap()
+            .unwrap()
+            .status,
         "succeeded"
     );
     assert_eq!(
-        state.database.job(queued[1].id).unwrap().unwrap().status,
+        state
+            .database
+            .direct()
+            .job(queued[1].id)
+            .unwrap()
+            .unwrap()
+            .status,
         "cancelled"
     );
-    assert!(claim_with_capacity(&state, 0).unwrap().is_none());
+    assert!(
+        claim_with_capacity(&state, state.database.direct(), 0)
+            .unwrap()
+            .is_none()
+    );
     let (status, _) = send_with_token(
         state.clone(),
         Method::DELETE,
@@ -248,15 +285,23 @@ async fn maintenance_drains_claims_and_preserves_queue_after_restart() {
     assert_eq!(status, StatusCode::OK);
     for index in [0, 2] {
         assert_eq!(
-            claim_with_capacity(&state, 0).unwrap().unwrap().id,
+            claim_with_capacity(&state, state.database.direct(), 0)
+                .unwrap()
+                .unwrap()
+                .id,
             queued[index].id
         );
         if index == 0 {
             // A durable scheduling claim occupies the sole slot even before
             // the executor has registered its in-process future.
-            assert!(claim_with_capacity(&state, 0).unwrap().is_none());
+            assert!(
+                claim_with_capacity(&state, state.database.direct(), 0)
+                    .unwrap()
+                    .is_none()
+            );
             state
                 .database
+                .direct()
                 .finish(
                     queued[index].id,
                     Err(anyhow::anyhow!("admission failed")),

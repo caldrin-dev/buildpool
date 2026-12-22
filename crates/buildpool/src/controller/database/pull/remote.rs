@@ -1,8 +1,8 @@
 //! Pull claims that lease an AWS slot. The EC2 lease row carries the job, so
 //! scaling, idle-stop and fleet replacement see it as a controller-run job.
 use super::{
-    Database, LocalTicket, Market, Poll, Remote, admission_available, blocked, event, expiry,
-    now_ms, oldest, replay, timestamp_ms,
+    Admission, Database, LocalTicket, Market, Poll, Remote, admission_available, blocked, event,
+    expiry, now_ms, oldest, replay, timestamp_ms,
 };
 use crate::{
     Provider,
@@ -234,11 +234,14 @@ impl Database {
         worker: &str,
         slots: u16,
         poll: &Poll,
-        limit: usize,
+        admission: Admission,
         waiting: Option<(i64, &[Offer])>,
         clock: impl FnOnce() -> u64,
     ) -> Result<Option<Lease>> {
         let (lease, changed) = self.timed_transaction(clock, |tx, now| {
+            if admission.caller_gone.is_cancelled() {
+                return Ok((None, false));
+            }
             tx.execute(
                 "INSERT INTO pull_identities(worker,slots,polled_ms) VALUES(?1,?2,?3)
                  ON CONFLICT(worker) DO UPDATE SET slots=excluded.slots,polled_ms=excluded.polled_ms",
@@ -255,7 +258,7 @@ impl Database {
                 // replay after the EC2 slot was lost fails its first renewal.
                 return Ok((replay(tx, worker, poll, now)?, false));
             }
-            if !admission_available(tx, limit)? || blocked(tx, worker, poll.slot)? {
+            if !admission_available(tx, admission.limit)? || blocked(tx, worker, poll.slot)? {
                 return Ok((None, false));
             }
             let Some((id, ticket)) = oldest(tx, worker, &poll.platform, now, true)? else {
