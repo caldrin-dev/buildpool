@@ -3,7 +3,6 @@ import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import signal
@@ -15,6 +14,7 @@ import tempfile
 import threading
 import time
 import uuid
+from pathlib import Path
 
 TART = os.environ.get("BUILDPOOL_TART", "/opt/homebrew/bin/tart")
 HOME = Path(os.environ.get("TART_HOME", "/Volumes/Containers/buildpool-tart"))
@@ -78,8 +78,8 @@ def snapshot(job, directory, rules):
         excludes.append("/" + str(Path(mount).relative_to("/workspace")))
     sp.run(["/usr/bin/rsync", "-rltp", *["--exclude=" + x for x in excludes],
             "--", job["source"] + "/", str(tree)], check=True)
-    command = dict(argv=job["argv"], env=job["env"], mounts=list(job["caches"].values()),
-                   output=job["output"]["path"] if job["output"] else None)
+    command = {"argv": job["argv"], "env": job["env"], "mounts": list(job["caches"].values()),
+               "output": job["output"]["path"] if job["output"] else None}
     (directory / "command.json").write_text(json.dumps(command))
     return tree
 
@@ -128,7 +128,7 @@ def sweep(lock):
     """
     stale = os.pread(lock, 64, 0).decode(errors="replace")
     if CLONE.fullmatch(stale) and sp.run([TART, "get", stale], stdout=sp.DEVNULL,
-                                         stderr=sp.DEVNULL, timeout=30).returncode == 0:
+                                         stderr=sp.DEVNULL, timeout=30, check=False).returncode == 0:
         tart("delete", stale)
     record(lock, "")
 
@@ -159,7 +159,7 @@ def run(base, work):
     start = time.monotonic()
     tree = snapshot(job, source, request["rules"])
     shares = [f"--dir=input:{source}:ro", f"--dir=result:{result}", *mounts(base, request, tree)]
-    reply = dict(source_sync_ms=elapsed(start), export_ms=None)
+    reply = {"source_sync_ms": elapsed(start), "export_ms": None}
     name = "bp-job-" + uuid.uuid4().hex
     vm = None
     start = time.monotonic()
@@ -179,7 +179,7 @@ def run(base, work):
             try:
                 ready = sp.run([TART, "exec", name, "/bin/test", "-r",
                                 "/Volumes/My Shared Files/input/command.json"],
-                               timeout=5, capture_output=True)
+                               timeout=5, capture_output=True, check=False)
                 if ready.returncode == 0:
                     break
             except sp.TimeoutExpired:

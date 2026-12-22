@@ -4,3 +4,5 @@
 /.buildpool-out/
 /AGENTS.local.md
 __pycache__/
+.DS_Store
+/.beads.gate.lock
