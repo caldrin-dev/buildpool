@@ -85,10 +85,7 @@ pub(super) fn answered(conn: &Connection, worker: &str, slot: u16) -> Result<()>
         "DELETE FROM engine_faults WHERE worker=?1 AND (shared OR slot=?2 OR fault=?3)",
         params![worker, slot, EngineFault::Unanswered.name()],
     )?;
-    conn.execute(
-        "UPDATE engine_faults SET whole=0 WHERE worker=?1",
-        [worker],
-    )?;
+    conn.execute("UPDATE engine_faults SET whole=0 WHERE worker=?1", [worker])?;
     Ok(())
 }
 

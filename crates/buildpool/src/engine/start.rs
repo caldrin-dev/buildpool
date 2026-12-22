@@ -34,6 +34,8 @@ const LIMIT: Duration = Duration::from_secs(10 * 60);
 const _: () = assert!(LIMIT.as_secs() + 2 * 60 <= LEASED_SETUP.as_secs());
 
 #[cfg(test)]
+mod fault_tests;
+#[cfg(test)]
 mod tests;
 
 pub(super) struct Start {

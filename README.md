@@ -207,6 +207,19 @@ within about 5 seconds. If the engine stays silent, the job ends with outcome
 `infrastructure-error` and an error naming the worker. A wait ended by a Spot
 interruption or an expired lease loses its timing.
 
+The agent then reports the dead engine, and the controller gives that worker no
+new lease for 15 minutes. The same goes for an engine that stops answering while
+the session opens or the source syncs. Other jobs use another worker, scale a
+fleet out or wait in the queue. The worker is used again after the 15 minutes,
+or once a job that was already running there finishes, but only when no other
+worker has a free slot until then. `buildpool maintenance worker-status WORKER`
+lists the pause under `engine_cooldowns` with its reason (`refused` by the
+worker's host, or `unanswered`), who reported it and when it ends. The
+controller logs each report once. A failure on the agent's side, such as a
+missing Dagger client, is not reported. An agent whose own network is broken
+can pause only one worker at a time with `unanswered` reports. Both sides need a
+release with this feature; with an older one, jobs run as before.
+
 When a command finishes, the agent gives its engine session up to 20 seconds to
 close and then reports the result, however the session closed. When a job on a
 leased engine ends without a command result, because it was cancelled, timed out

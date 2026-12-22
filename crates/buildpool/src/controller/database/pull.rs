@@ -325,12 +325,12 @@ impl Database {
             // The lookup matched the lease, so `remote` is the slot that this
             // agent was given. A cancelled job says nothing about its engine.
             let noted = match (&lease.remote, completion.engine) {
-                (Some(remote), Some(fault)) if outcome == Outcome::InfrastructureError => Some(
-                    engine_faults::report(tx, worker, id, remote, fault, now)?,
-                ),
+                (Some(remote), Some(fault)) if outcome == Outcome::InfrastructureError => {
+                    Some(engine_faults::report(tx, worker, id, remote, fault, now)?)
+                }
                 _ => None,
             };
-            let result =completion.exit_code.map(|exit_code| StorageResult {
+            let result = completion.exit_code.map(|exit_code| StorageResult {
                 command: JobResult {
                     worker: lease
                         .remote

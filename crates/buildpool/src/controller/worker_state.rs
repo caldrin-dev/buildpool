@@ -123,11 +123,7 @@ impl Database {
     }
 
     pub(crate) fn occupied(&self, name: &str, slots: u16) -> Result<u32> {
-        self.read(|conn| {
-            Ok(u32::try_from(
-                occupied(conn, name, slots, now_ms())?.len(),
-            )?)
-        })
+        self.read(|conn| Ok(u32::try_from(occupied(conn, name, slots, now_ms())?.len())?))
     }
 
     pub(crate) fn worker_flags(&self, name: &str) -> Result<(bool, bool)> {

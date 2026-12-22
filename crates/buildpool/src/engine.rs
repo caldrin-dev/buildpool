@@ -673,7 +673,7 @@ impl Pool {
                     if leased && error.is::<NotStarted>() {
                         error = self.start.explain(error, &slot.worker).await;
                     }
-                    let lost =if let Some(target) = &target
+                    let lost = if let Some(target) = &target
                         && target.market == Market::Spot
                         && !error.is::<dagger::OutputExportFailed>()
                     {
