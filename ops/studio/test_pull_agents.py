@@ -627,6 +627,7 @@ class PullAgents(unittest.TestCase):
         status = self.work / "operations"
         status.mkdir()
         with patch.object(services, "ROOT", status), patch.object(services, "DB", self.work / "none.sqlite"), \
+                patch.object(services, "retired", lambda: False), \
                 patch.object(services, "live", lambda: None), patch.object(services, "engine", lambda: None), \
                 patch.object(services, "recent", lambda: None), \
                 patch.object(pull_agents, "checks", side_effect=TypeError("boom")), \

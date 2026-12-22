@@ -19,6 +19,7 @@ import time
 import tomllib
 from urllib.parse import urlsplit
 
+import egress_trust
 import slot_locks
 
 # The cloud controller's pull origin. Change it here and reinstall.
@@ -601,10 +602,16 @@ def check_engine(agents, engine_probe, database, root=ROOT, alive=running):
     engine_probe(root / "engine.sock")
 
 
+def check_egress(root=ROOT):
+    """The proxy in the Linux agent's guest trusts the key the agent signs with."""
+    egress = tomllib.loads((home("linux", root) / "worker.toml").read_text())["egress"]
+    egress_trust.check(egress["signing_key"], egress.get("proxy"), colima(root)[0], COLIMA_HOME)
+
+
 def checks(agents, engine_probe, database, root=ROOT, alive=running):
     """A health check per enrolled or installed pull-agent slot and bad plist, one per agent
     for an invalid worker.toml or, for macOS, a Studio controller that can still run macOS jobs,
-    and one for the Linux agent's engine, which all of its slots share."""
+    one for the trust in the Linux agent's egress key when it has one, and one for the Linux agent's engine, which all of its slots share."""
     installed, bad = owned(agents)
     slots, found, problems = dict(installed), {}, {}
 
@@ -619,7 +626,8 @@ def checks(agents, engine_probe, database, root=ROOT, alive=running):
         problems[name] = []
         try:
             count = worker(name, root)["slots"]
-            egress_key(name, root)
+            if egress_key(name, root) and name == "linux":
+                found["pull_linux_egress"] = partial(check_egress, root)
         except (OSError, ValueError) as exc:
             problems[name].append(f"invalid worker.toml: {exc}")
             continue

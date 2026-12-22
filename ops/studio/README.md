@@ -86,6 +86,24 @@ sends a local notification on changes in failed checks. Inspect
 `~/Library/Application Support/Buildpool/operations/health.json` for the
 timestamp and current errors and `~/Library/Logs/Buildpool` for service logs.
 
+### Retiring the Studio controller
+
+Take a last snapshot, stop the controller, and move
+`dev.buildpool.controller.plist` out of `~/Library/LaunchAgents`. While that
+plist is there, a stopped controller counts as down: launchd starts it again at
+the next login, and health fails until then. Once it is gone and the job is not
+loaded, the controller is retired. Run install: it removes the console and
+backup LaunchAgents and keeps the snapshots. From then on
+
+- health skips the controller, console and backup checks and reports
+  `"controller": "retired"` in `health.json`. It goes on checking the Linux
+  engine while `dev.buildpool.worker` is installed, the Tart base and the pull
+  agents;
+- `services.py backup` takes no snapshot and exits zero, so the last snapshots
+  are never rotated out.
+
+To bring the controller back, put its plist back, load it and run install.
+
 ## Pull agents for the cloud controller
 
 `services.py install` also manages the agents that serve the cloud controller
@@ -196,8 +214,11 @@ For jobs that allow build or run hosts, add the worker's egress signing key to
 `proxy`, an HTTP URL with a host and optional port (default
 `http://10.87.0.1:3128`). The engine's local egress proxy must trust the matching public key, as it
 does in the Studio's `buildpool` profile (`linux.sh`); a profile bootstrapped
-with another key refuses the jobs. Install and health check only the path and
-its mode. The key is never read, copied to the agent directory or logged, and
+with another key refuses the jobs. Install and health check the path and its
+mode. Health also compares fingerprints of public keys, as `pull_linux_egress`:
+Homebrew's `openssl` derives the agent's public key from the file, and the proxy
+in the guest answers `/attest` with the key it trusts. The private key is never
+copied to the agent directory or the guest, or logged, and
 an invalid `[egress]` table holds the agent like any other `worker.toml` error.
 
 To enroll the macOS or AWS agent, the cloud controller's pull policy needs

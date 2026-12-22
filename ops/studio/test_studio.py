@@ -150,6 +150,11 @@ class Studio(unittest.TestCase):
         with patch.multiple(services, **paths), patch.object(services.pull_agents, "ROOT", self.root / "ohio"), \
                 patch.object(services.pull_agents, "WRAPPER", self.root / "bin/buildpool-ohio"), \
                 launchd.patched(), redirect_stdout(out):
+            services.AGENTS.mkdir(exist_ok=True)
+            controller = services.AGENTS / "dev.buildpool.controller.plist"
+            if not controller.exists():
+                # An installed controller; test_retired_controller.py covers a Studio without one.
+                controller.write_bytes(plistlib.dumps(dict(Label=controller.stem, ProgramArguments=["x"])))
             return services.install(), out.getvalue()
 
     def test_install_refreshes_the_worker_scripts_below_the_patched_base(self):

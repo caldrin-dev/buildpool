@@ -20,6 +20,7 @@ import tomllib
 import urllib.request
 from contextlib import closing, nullcontext
 
+import egress_trust
 import pull_agents
 import slot_locks
 
@@ -31,6 +32,27 @@ BACKUPS = HOME / "Library/Application Support/Buildpool Backups"
 LOG = HOME / "Library/Logs/Buildpool"
 AGENTS = HOME / "Library/LaunchAgents"
 PORT = 7380
+
+
+def retired():
+    """Whether this Mac has no Studio controller any more: no LaunchAgent, installed or loaded.
+
+    One that is only stopped still has its plist. When launchd cannot tell, it is not retired."""
+    label = "dev.buildpool.controller"
+    if (AGENTS / (label + ".plist")).exists():
+        return False
+    try:
+        return not pull_agents.loaded(label)
+    except pull_agents.ERRORS:
+        return False
+
+
+def scheduled_backup():
+    """Take a snapshot, or keep the last ones as they are once the controller is retired."""
+    if retired():
+        print("No Studio controller is installed: no snapshot taken, existing ones kept")
+        return 0
+    return backup(DB, BACKUPS)
 
 
 def backup(database=DB, directory=BACKUPS, keep=7):
@@ -201,7 +223,10 @@ def recent():
 
 def health():
     errors = {}
-    checks = {"controller_and_console": live, "linux_engine": engine, "backup": recent}
+    gone = retired()
+    checks = {} if gone else {"controller_and_console": live, "linux_engine": engine, "backup": recent}
+    if gone and (AGENTS / "dev.buildpool.worker.plist").exists():
+        checks["linux_engine"] = engine
     if (ROOT / "macos-enabled").exists():
         checks["macos_base"] = lambda: subprocess.run(
             ["/opt/homebrew/bin/tart", "get", "buildpool-golden-gate"], check=True, timeout=15,
@@ -225,7 +250,8 @@ def health():
     # Resource discovery is optional and must not change a probe result.
     identity, resources = None, {}
     try:
-        identity, resources = instance_resources(DB)
+        if not gone:
+            identity, resources = instance_resources(DB)
     except (sqlite3.Error, OSError, ValueError, KeyError, TypeError):
         pass
     for kind in WORKER_CHECKS.values():
@@ -235,7 +261,8 @@ def health():
             except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError):
                 pass
     report = json.dumps(dict(observed_at=int(time.time()), checks=results, errors=errors,
-                             resources=resources, controller_id=identity))
+                             resources=resources, controller_id=identity,
+                             controller="retired" if gone else "installed"))
     tmp = status.with_suffix(".tmp")
     tmp.write_text(report)
     tmp.replace(status)
@@ -341,7 +368,7 @@ def install():
         path.mkdir(mode=0o700, exist_ok=True, parents=True)
     refresh_worker_scripts(Path(__file__).resolve().parent, BASE)
     # The health agent may start at any moment, so a module goes before the ones that import it.
-    for module in (slot_locks.__file__, pull_agents.__file__, __file__):
+    for module in (egress_trust.__file__, slot_locks.__file__, pull_agents.__file__, __file__):
         shutil.copy2(module, ROOT)
     shutil.copy2(ui / "serve.py", ROOT)
     shutil.copytree(ui / "static", ROOT / "static", dirs_exist_ok=True)
@@ -357,8 +384,14 @@ token_env = "BUILDPOOL_STUDIO_OBSERVER"
     except pull_agents.ERRORS as exc:
         print(f"run-controller.sh: error, left as it is: {exc}")
         failed = True
+    gone = retired()
+    if gone:
+        print("No Studio controller is installed: removing its console and backup agents, keeping its snapshots")
     for task, interval in [("console", None), ("backup", 86400), ("health", 300)]:
         try:
+            if gone and task != "health":
+                pull_agents.bootout(AGENTS, "dev.buildpool." + task)
+                continue
             agent(task, [sys.executable, str(ROOT / "services.py"), task], interval)
         except pull_agents.ERRORS as exc:
             # The other agents do not depend on this one: never leave them down for it.
@@ -378,6 +411,6 @@ token_env = "BUILDPOOL_STUDIO_OBSERVER"
 
 if __name__ == "__main__":
     os.umask(0o077)
-    action = {"install": install, "console": console, "backup": backup, "health": health}[sys.argv[1]]
+    action = {"install": install, "console": console, "backup": scheduled_backup, "health": health}[sys.argv[1]]
     result = action()
     sys.exit(result if isinstance(result, int) else 0)
