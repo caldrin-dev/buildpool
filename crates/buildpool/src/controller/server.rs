@@ -170,7 +170,6 @@ pub async fn serve_with_pull(
         ),
         None => None,
     };
-    let address = listener.local_addr()?;
     let database = match startup_pause {
         Some(pause) => {
             Database::open_for_startup(&options.database, &options.initial_config, pause)?
@@ -210,6 +209,16 @@ pub async fn serve_with_pull(
         shutdown: CancellationToken::new(),
         active: Mutex::new(HashMap::new()),
     });
+    run(state, listener, outbound).await
+}
+
+/// Serve until shutdown, then return once every job and all started database work has ended.
+async fn run(
+    state: App,
+    listener: tokio::net::TcpListener,
+    outbound: Option<pull::Bound>,
+) -> Result<()> {
+    let address = listener.local_addr()?;
     state.current_pool().await.start_readiness();
     let router = router(state.clone());
 

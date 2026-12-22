@@ -1,6 +1,7 @@
 use super::{scheduler::claim_with_capacity, *};
 mod idempotency;
 mod observer;
+mod shutdown;
 mod stall;
 mod storage;
 

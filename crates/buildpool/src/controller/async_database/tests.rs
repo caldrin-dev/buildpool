@@ -47,7 +47,7 @@ async fn work_outlives_a_dropped_caller_and_finish_waits_for_it() {
             database
                 .run(move |_| {
                     started.send(()).unwrap();
-                    released.recv()?;
+                    released.recv_timeout(Duration::from_secs(10))?;
                     done.store(true, Ordering::SeqCst);
                     anyhow::Ok(())
                 })
@@ -67,6 +67,8 @@ async fn work_outlives_a_dropped_caller_and_finish_waits_for_it() {
         "shutdown must wait for work whose caller has gone"
     );
     release.send(()).unwrap();
-    finish.await;
+    tokio::time::timeout(Duration::from_secs(5), finish)
+        .await
+        .expect("shutdown did not notice that the work had ended");
     assert!(done.load(Ordering::SeqCst));
 }
