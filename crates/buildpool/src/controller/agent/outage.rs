@@ -15,7 +15,7 @@ pub(super) struct Outage {
 
 impl Outage {
     pub(super) fn new() -> Self {
-        Self::with_sink(Box::new(|line| eprintln!("{line}")))
+        Self::with_sink(Box::new(|line| crate::log_line!("{line}")))
     }
 
     fn with_sink(log: Sink) -> Self {

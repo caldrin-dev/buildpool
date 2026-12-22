@@ -446,7 +446,7 @@ async fn assigned(
     if unclosed.load(Ordering::Relaxed) {
         // A completion would free the leased slot at once. The controller
         // frees it when the lease expires, which nothing renews any more.
-        eprintln!(
+        crate::log_line!(
             "buildpool: job {}: its engine session did not close, leaving its slot to the lease",
             lease.job_id
         );
