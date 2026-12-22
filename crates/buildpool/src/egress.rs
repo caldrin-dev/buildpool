@@ -23,7 +23,7 @@ const PROXY_USER: &str = "buildpool";
 pub(crate) const RUN_PROXY_ENV: &str = "BUILDPOOL_RUN_EGRESS";
 
 mod lease;
-pub(crate) use lease::{Pinned, accept, request};
+pub(crate) use lease::{LEASED_SETUP, Pinned, accept, request};
 
 pub(crate) struct Egress {
     proxy: Url,

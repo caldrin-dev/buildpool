@@ -278,6 +278,20 @@ impl Pool {
                 network_checks_ms: None,
             });
         }
+        // A leased pull slot arrives with the endpoint its controller assigned,
+        // perhaps before the instance has booted.
+        let cold_start = if target.is_some() && slot.worker.engine.is_some() {
+            self.start.answered(&slot.worker, job_id).await?
+        } else {
+            None
+        };
+        // An engine that has just started may also be slow to open its first
+        // session and probes, so they may use the setup time that is left.
+        let allowed = |limit: Duration| {
+            cold_start.map_or(limit, |deadline| {
+                limit.max(deadline.saturating_duration_since(Instant::now()))
+            })
+        };
         let readiness = self
             .readiness
             .as_ref()
@@ -290,9 +304,8 @@ impl Pool {
             STATIC_CONNECTION_TIMEOUT
         };
         let (session, tunnel, verify_proxy, dagger_session_ms) =
-            timeout(connection_timeout, async {
+            timeout(allowed(connection_timeout), async {
                 let mut tunnel = None;
-                // A leased pull slot arrives with the endpoint its controller assigned.
                 if let Some(target) = &target
                     && slot.worker.engine.is_none()
                 {
@@ -362,7 +375,7 @@ impl Pool {
             .await
             .context("engine connection timed out")??;
         let checks_start = Instant::now();
-        timeout(NETWORK_ADMISSION_TIMEOUT, async {
+        timeout(allowed(NETWORK_ADMISSION_TIMEOUT), async {
             let resources = target.as_ref().and_then(|target| target.slot_resources);
             if let Some(resources) = resources {
                 session.verify_slot_profile(slot.number, resources).await?;

@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 mod admission;
 mod readiness;
 mod remote;
+mod start;
 mod tart;
 
 pub struct Pool {
@@ -39,6 +40,8 @@ pub struct Pool {
     dagger: PathBuf,
     aws: OnceCell<Aws>,
     tart: tart::Host,
+    /// How long a leased engine may take to start.
+    start: start::Start,
 }
 
 /// One controller observation of managed AWS capacity.
@@ -92,10 +95,17 @@ impl Pool {
             dagger,
             aws: OnceCell::new(),
             tart: tart::Host::default(),
+            start: start::Start::default(),
         })
     }
 
     /// Point Tart work at a test home and binary instead of the host's.
+    /// Dial `address` wherever a lease names an engine.
+    #[cfg(test)]
+    pub(crate) fn dial_leased_engines(&mut self, address: String) {
+        self.start.dial = Some(address);
+    }
+
     #[cfg(test)]
     pub(crate) fn with_tart(mut self, home: PathBuf, binary: PathBuf) -> Self {
         self.tart = tart::Host::new(home, binary);
@@ -160,6 +170,7 @@ impl Pool {
             dagger,
             aws: OnceCell::new(),
             tart: tart::Host::default(),
+            start: start::Start::default(),
         })
     }
 
@@ -509,6 +520,7 @@ impl Pool {
             } else {
                 0
             };
+            let span = (started, prior_queue_ms);
             let mut report = Attempt {
                 job: ticket.id.clone(),
                 attempt: number,
@@ -531,9 +543,7 @@ impl Pool {
                     Outcome::InfrastructureError
                 };
                 report.timing.queue_ms = prior_queue_ms;
-                let outcome = report.outcome;
-                self.record(ticket, report, started, prior_queue_ms);
-                return Err(ended(error, outcome));
+                return Err(self.fail(ticket, report, span, error));
             }
             let wait = options.wait_for_slot.saturating_sub(Duration::from_millis(
                 prior_queue_ms.saturating_sub(ticket.paused_queue_ms),
@@ -576,9 +586,11 @@ impl Pool {
                     } else {
                         Outcome::QueueDeadline
                     };
-                    let outcome = report.outcome;
-                    self.record(ticket, report, started, prior_queue_ms);
-                    return Err(ended(error, outcome));
+                    // Connecting is all a held slot did until now.
+                    if held {
+                        report.timing.connection_ms = Some(milliseconds(started.elapsed()));
+                    }
+                    return Err(self.fail(ticket, report, span, error));
                 }
             };
             report.worker = Some(slot.worker.name.clone());
@@ -675,8 +687,8 @@ impl Pool {
             // disappears just after returning it. Only a missing result can retry.
             if cancel.is_cancelled() || execution.is_none() {
                 report.outcome = Outcome::Cancelled;
-                self.record(ticket, report, started, prior_queue_ms);
-                return Err(ended(anyhow::anyhow!("job cancelled"), Outcome::Cancelled));
+                let error = anyhow::anyhow!("job cancelled");
+                return Err(self.fail(ticket, report, span, error));
             }
             match execution.expect("no execution result is only possible on cancellation") {
                 Ok(Ok(mut result)) => {
@@ -694,7 +706,7 @@ impl Pool {
                     };
                     result.attempts = number;
                     result.timing = report.timing.clone();
-                    self.record(ticket, report, started, prior_queue_ms);
+                    self.record(ticket, report, span);
                     let storage_output_key = transfer
                         .as_ref()
                         .filter(|_| result.exit_code == 0)
@@ -706,8 +718,7 @@ impl Pool {
                 }
                 Err(error) => {
                     report.outcome = Outcome::Timeout;
-                    self.record(ticket, report, started, prior_queue_ms);
-                    return Err(ended(error.into(), Outcome::Timeout))
+                    return Err(self.fail(ticket, report, span, error.into()))
                         .context("job exceeded its execution deadline");
                 }
                 Ok(Err(error)) => {
@@ -719,8 +730,8 @@ impl Pool {
                             biased;
                             _ = cancel.cancelled() => {
                                 report.outcome = Outcome::Cancelled;
-                                self.record(ticket, report, started, prior_queue_ms);
-                                return Err(ended(anyhow::anyhow!("job cancelled"), Outcome::Cancelled));
+                                let error = anyhow::anyhow!("job cancelled");
+                                return Err(self.fail(ticket, report, span, error));
                             }
                             lost = self.confirm_worker_loss(target, &slot.worker.name) => lost,
                         }
@@ -730,8 +741,7 @@ impl Pool {
                     if lost {
                         report.outcome = Outcome::Interrupted;
                     }
-                    let outcome = report.outcome;
-                    self.record(ticket, report, started, prior_queue_ms);
+                    let error = self.fail(ticket, report, span, error);
                     if lost {
                         // A stale inventory can still list a reclaimed instance.
                         self.slots.mark_draining(&slot.worker.name)?;
@@ -739,7 +749,7 @@ impl Pool {
                             continue;
                         }
                     }
-                    return Err(ended(error, outcome));
+                    return Err(error);
                 }
             }
         }
@@ -770,12 +780,31 @@ impl Pool {
         .unwrap_or(false)
     }
 
-    fn record(&self, ticket: &Ticket, mut attempt: Attempt, start: Instant, queued_ms: u64) {
+    /// Record a failed attempt and tag its error with how the attempt ended.
+    fn fail(
+        &self,
+        ticket: &Ticket,
+        attempt: Attempt,
+        (start, queued_ms): (Instant, u64),
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        let outcome = attempt.outcome;
+        let timing = self.record(ticket, attempt, (start, queued_ms));
+        ended(error, outcome, timing)
+    }
+
+    fn record(
+        &self,
+        ticket: &Ticket,
+        mut attempt: Attempt,
+        (start, queued_ms): (Instant, u64),
+    ) -> Timing {
         attempt.finished_ms = now_ms();
         attempt.timing.total_ms = queued_ms.saturating_add(milliseconds(start.elapsed()));
         if let Err(error) = ticket.record(&attempt) {
             eprintln!("buildpool: could not record job timing: {error:#}");
         }
+        attempt.timing
     }
 }
 

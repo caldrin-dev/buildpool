@@ -190,6 +190,13 @@ opens at most one engine connection per 5 seconds. Jobs already running keep
 their leases. Tart and leased AWS workers have no engine to probe before a
 lease exists, so they poll as before.
 
+A leased AWS engine may still be starting when the lease arrives. The agent
+probes it about once a second, for up to 10 minutes, before it opens a session,
+and keeps renewing the lease meanwhile. The wait counts as `connection_ms` and
+`queue_ms`, not against `--timeout`. A cancellation or an interruption ends it
+within about 5 seconds. If the engine stays silent, the job ends with outcome
+`infrastructure-error` and an error naming the worker.
+
 Pull jobs require supported snapshot filters. A foreground job needs its live
 submitter; a detached or keyed job does not.
 Queue and execution budgets are each limited to one day. The serialized
