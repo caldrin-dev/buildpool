@@ -1,6 +1,6 @@
 //! A pinned, local macOS base. The guest gets no host network or credentials.
 use super::*;
-use crate::Provider;
+use crate::{Provider, slots::FileLock};
 use std::{collections::HashSet, process::Stdio};
 use tokio::process::Command;
 
@@ -83,19 +83,10 @@ impl Host {
             .home
             .join("buildpool-slots")
             .join(format!("{base}-{slot}.lock"));
-        let file = match std::fs::File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Hold::Free),
-            Err(error) => return Err(error).with_context(|| format!("opening {}", path.display())),
-        };
-        match file.try_lock() {
-            Ok(()) => Ok(Hold::Free),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(Hold::Held {
-                clone: recorded_clone(&file),
-            }),
-            Err(std::fs::TryLockError::Error(error)) => {
-                Err(error).with_context(|| format!("locking {}", path.display()))
-            }
+        match std::fs::File::open(&path) {
+            Ok(file) => probe(file, &path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Hold::Free),
+            Err(error) => Err(error).with_context(|| format!("opening {}", path.display())),
         }
     }
 
@@ -112,12 +103,29 @@ impl Host {
     }
 }
 
+/// Takes a slot's lock just long enough to see whether someone else holds it.
+fn probe(file: std::fs::File, path: &Path) -> Result<Hold> {
+    match FileLock::acquire(file) {
+        Ok(_probe) => Ok(Hold::Free),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(Hold::Held {
+            clone: recorded_clone(path),
+        }),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("locking {}", path.display()))
+        }
+    }
+}
+
 /// The clone name a holder recorded in its lock file. Read without the lock,
 /// so it can be stale or partly written; only a well-formed name is shown.
-fn recorded_clone(file: &std::fs::File) -> Option<String> {
+fn recorded_clone(path: &Path) -> Option<String> {
     use std::io::Read;
     let mut record = String::new();
-    file.take(64).read_to_string(&mut record).ok()?;
+    std::fs::File::open(path)
+        .ok()?
+        .take(64)
+        .read_to_string(&mut record)
+        .ok()?;
     let id = record.strip_prefix("bp-job-")?;
     (id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(record)
 }
@@ -453,6 +461,19 @@ mod tests {
         assert!(!log.exists(), "no clone was created");
         lock.unlock()?;
         assert_eq!(host.slot_hold(&worker, 1)?, Hold::Free);
+        Ok(())
+    }
+
+    #[test]
+    fn a_probe_leaves_a_free_slot_free_while_a_child_shares_its_descriptor() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("slot.lock");
+        std::fs::File::create(&path)?;
+        let opened = std::fs::File::open(&path)?;
+        // The descriptor a child forked during the probe holds until exec.
+        let _inherited = opened.try_clone()?;
+        assert_eq!(probe(opened, &path)?, Hold::Free);
+        assert!(crate::slots::lock(&path, false)?.is_some());
         Ok(())
     }
 

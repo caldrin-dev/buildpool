@@ -4,8 +4,12 @@ use super::{
     pull::{Completion, LEASE_MS, Lease, LocalTicket, Poll, PullClient},
 };
 use crate::{
-    ContainerSource, JobResult, Pool, Provider, Worker, egress::LEASED_SETUP, ended::timing_of,
-    engine::Placement, queue::Ticket, slots::Slot,
+    ContainerSource, JobResult, Pool, Provider, Worker,
+    egress::LEASED_SETUP,
+    ended::timing_of,
+    engine::Placement,
+    queue::Ticket,
+    slots::{FileLock, Slot},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -291,7 +295,7 @@ async fn assigned(
     let cancellation = stopping.child_token();
     let run = async {
         let active = File::open(dir.join("executing"))?;
-        let _active = spool::SpoolLock::acquire(active)?;
+        let _active = FileLock::acquire(active)?;
         ensure!(client.renew(&lease).await?, "lease withdrawn");
         // Submission and poll may race. Never trust a controller-supplied job
         // number until the originating process has bound its local ticket.
