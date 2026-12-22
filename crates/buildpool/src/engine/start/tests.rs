@@ -7,7 +7,7 @@ use crate::{
     ended::{Unclosed, outcome_of, timing_of},
     engine::{
         Placement,
-        fake::{self, engine, session_api},
+        fake::{self, Run, engine, session_api},
     },
     fleet::Target,
     queue::Ticket,
@@ -97,7 +97,8 @@ async fn execute(
 #[tokio::test]
 async fn a_leased_job_opens_its_session_once_the_engine_answers() {
     let dir = tempfile::tempdir().unwrap();
-    let mut pool = pool(dir.path(), session_api(None).await, Duration::from_secs(60));
+    let api = session_api(Run::Fails).await;
+    let mut pool = pool(dir.path(), api, Duration::from_secs(60));
     // A loaded machine must not time out the probe that gets an answer: the
     // count below is exact.
     pool.start.probe = Duration::from_secs(60);
@@ -132,7 +133,12 @@ async fn a_leased_job_says_when_its_session_did_not_close() {
         for cancelled in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let running = CancellationToken::new();
-            let api = session_api(cancelled.then(|| running.clone())).await;
+            let api = session_api(if cancelled {
+                Run::Endless(running.clone())
+            } else {
+                Run::Fails
+            })
+            .await;
             let mut pool = pool(dir.path(), api, Duration::from_secs(60));
             fake::dagger(dir.path(), api, closing);
             pool.start.probe = Duration::from_secs(60);
@@ -149,6 +155,25 @@ async fn a_leased_job_says_when_its_session_did_not_close() {
             };
             assert_eq!(outcome_of(&error), Some(outcome), "{closing}");
             assert!(timing_of(&error).unwrap().connection_ms.is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_finished_job_keeps_its_result_however_its_session_closes() {
+    for exit in [0, 17] {
+        for closing in ["exit 0", "exit 3", "exec sleep 60"] {
+            let dir = tempfile::tempdir().unwrap();
+            let api = session_api(Run::Exits(exit)).await;
+            let mut pool = pool(dir.path(), api, Duration::from_secs(60));
+            fake::dagger(dir.path(), api, closing);
+            pool.start.probe = Duration::from_secs(60);
+            pool.limit_closing(Duration::from_millis(100), Duration::from_millis(200));
+            let (url, _) = engine(0).await;
+            let result = execute(&pool, dir.path(), &url, &CancellationToken::new())
+                .await
+                .unwrap_or_else(|error| panic!("{exit}, {closing}: {error:#}"));
+            assert_eq!(result.command.exit_code, exit, "{closing}");
         }
     }
 }

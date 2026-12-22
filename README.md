@@ -207,10 +207,13 @@ within about 5 seconds. If the engine stays silent, the job ends with outcome
 `infrastructure-error` and an error naming the worker. A wait ended by a Spot
 interruption or an expired lease loses its timing.
 
-The session on a leased engine gets 5 seconds to close when its job ends. If it
-does not close cleanly, the job's work may still run there. The agent then
-reports nothing, not even a result it has, and the controller interrupts the job
-and frees the slot when the lease expires, within 30 seconds.
+When a command finishes, the agent gives its engine session up to 20 seconds to
+close and then reports the result, however the session closed. When a job on a
+leased engine ends without a command result, because it was cancelled, timed out
+or failed, its session gets 5 seconds. If it does not close cleanly in that
+time, the job's work may still run there. The agent then reports nothing, and
+the controller interrupts the job and frees the slot when the lease expires,
+within 30 seconds.
 
 Pull jobs require supported snapshot filters. A foreground job needs its live
 submitter; a detached or keyed job does not.
@@ -269,7 +272,7 @@ with outcome `timeout`. The controller never runs a pull job a second time
 yourself. A pull job is `interrupted` when its worker's lease lapses, the
 controller restarts, the agent fences the attempt itself (a refused lease
 renewal, 20 seconds without an accepted one, a clock jump or the agent
-stopping), its session on a leased engine did not close, or a leased Spot
+stopping), it had no result and its session on a leased engine did not close, or a leased Spot
 instance is reclaimed after its interruption notice reached the controller. A
 Spot engine that disappears before the notice is processed reports
 `infrastructure` if its session still closes, and `interrupted` otherwise.

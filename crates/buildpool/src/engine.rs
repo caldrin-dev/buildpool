@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 mod admission;
 mod authorization;
+mod close;
 #[cfg(test)]
 pub(crate) mod fake;
 mod readiness;
@@ -32,8 +33,7 @@ mod setup;
 mod start;
 mod tart;
 
-/// How long a finished or cancelled job waits for its engine session to close.
-pub(crate) const SESSION_STOP: Duration = Duration::from_secs(5);
+pub(crate) use close::SESSION_STOP;
 
 pub struct Pool {
     readiness: Option<readiness::Readiness>,
@@ -49,6 +49,8 @@ pub struct Pool {
     tart: tart::Host,
     /// How long a leased engine may take to start.
     start: start::Start,
+    /// How long a job's engine session may take to close.
+    closing: close::Closing,
 }
 
 /// One controller observation of managed AWS capacity.
@@ -594,27 +596,42 @@ impl Pool {
                 },
                 (Err(error), _) => Some(Ok(Err(error))),
             };
+            // The engine returns a result only once the command's container is
+            // gone and its output exported. Nothing of a pull job is left to
+            // stop then, so its result counts however the session closes, and
+            // even if the job is cancelled meanwhile.
+            let finished = worktree.is_some() && matches!(execution, Some(Ok(Ok(_))));
             if let Some(session) = session {
-                let stopped = timeout(SESSION_STOP, session.shutdown())
-                    .await
-                    .context("worker cleanup timed out")
-                    .flatten();
-                if let Some(path) = quarantine {
-                    stopped?;
-                    std::fs::remove_file(path)?;
-                } else if leased && let Err(error) = stopped {
-                    // The agent must not free this slot. Not even a command
-                    // result counts: reporting it would free the slot.
-                    if cancel.is_cancelled() {
-                        report.outcome = Outcome::Cancelled;
+                let mut closed = self
+                    .closing
+                    .close(session.shutdown(), finished, cancel)
+                    .await;
+                if let (Ok(()), Some(path)) = (&closed, &quarantine) {
+                    closed = std::fs::remove_file(path).map_err(Into::into);
+                }
+                match closed {
+                    Err(error) if finished => eprintln!(
+                        "buildpool: job {}: reporting its result although its engine session \
+                         did not close: {error:#}",
+                        ticket.id
+                    ),
+                    // The marker stays and keeps the local slot closed.
+                    Err(error) if quarantine.is_some() => return Err(error),
+                    Err(error) if leased => {
+                        // The job's work may still run on the slot, so the
+                        // agent must not free it.
+                        if cancel.is_cancelled() {
+                            report.outcome = Outcome::Cancelled;
+                        }
+                        return Err(self.fail(ticket, report, span, error)).context(Unclosed);
                     }
-                    return Err(self.fail(ticket, report, span, error)).context(Unclosed);
+                    _ => {}
                 }
             }
             drop(_tunnel);
             // A command result remains authoritative even if the worker
             // disappears just after returning it. Only a missing result can retry.
-            if cancel.is_cancelled() || execution.is_none() {
+            if (cancel.is_cancelled() && !finished) || execution.is_none() {
                 report.outcome = Outcome::Cancelled;
                 let error = anyhow::anyhow!("job cancelled");
                 return Err(self.fail(ticket, report, span, error));

@@ -1,6 +1,10 @@
 //! Agents that lease AWS slots, and how they get through controller outages.
 use super::*;
-use crate::{Outcome, controller::pull::Remote, engine::fake};
+use crate::{
+    Outcome,
+    controller::pull::Remote,
+    engine::fake::{self, Run},
+};
 use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 use std::sync::Mutex;
 use tokio::net::TcpListener;
@@ -28,7 +32,8 @@ enum Call {
 struct Controller {
     ticket: LocalTicket,
     answer: Box<dyn Fn(Call, u64) -> Answer<bool> + Send + Sync>,
-    polls: AtomicU64,
+    /// The session and nonce of every poll.
+    polls: Arc<Mutex<Vec<[String; 2]>>>,
     renewals: AtomicU64,
     completions: AtomicU64,
 }
@@ -37,7 +42,11 @@ async fn poll(
     State(controller): State<Arc<Controller>>,
     Json(poll): Json<Poll>,
 ) -> Answer<Json<Option<Lease>>> {
-    let number = controller.polls.fetch_add(1, Ordering::SeqCst);
+    let number = {
+        let mut polls = controller.polls.lock().unwrap();
+        polls.push([poll.session.clone(), poll.nonce]);
+        polls.len() as u64 - 1
+    };
     let leases = (controller.answer)(Call::Poll, number)?;
     let id = "i-0123456789abcdef0";
     Ok(Json(leases.then(|| Lease {
@@ -76,6 +85,7 @@ struct Scene {
     root: PathBuf,
     pool: Pool,
     pending: spool::Pending,
+    polls: Arc<Mutex<Vec<[String; 2]>>>,
 }
 
 impl Scene {
@@ -95,15 +105,15 @@ impl Scene {
             root,
             pool,
             pending,
+            polls: Arc::default(),
         })
     }
 
-    /// A scene whose engine works. A job on it ends by itself, or cancels
-    /// `importing` and runs until it is stopped. Its session closes with the
-    /// shell command `closing`.
-    async fn working(importing: Option<CancellationToken>, closing: &str) -> Result<Self> {
+    /// A scene whose engine works. A job on it goes as `run` says, and its
+    /// session closes with the shell command `closing`.
+    async fn working(run: Run, closing: &str) -> Result<Self> {
         let (engine, _) = fake::engine(0).await;
-        let api = fake::session_api(importing).await;
+        let api = fake::session_api(run).await;
         Self::new(&engine, |dir| fake::dagger(dir, api, closing))
     }
 
@@ -116,7 +126,7 @@ impl Scene {
         let controller = Controller {
             ticket: self.pending.ticket.clone(),
             answer: Box::new(answer),
-            polls: AtomicU64::new(0),
+            polls: self.polls.clone(),
             renewals: AtomicU64::new(0),
             completions: AtomicU64::new(0),
         };
@@ -231,7 +241,7 @@ async fn renewed_until_withdrawn(answers: fn(bool, u64) -> bool) -> Result<()> {
 #[tokio::test]
 async fn an_outage_that_outlasts_the_time_limit_cancels_the_running_job() -> Result<()> {
     let running = CancellationToken::new();
-    let scene = Scene::working(Some(running.clone()), "exit 0").await?;
+    let scene = Scene::working(Run::Endless(running.clone()), "exit 0").await?;
     let failed = Arc::new(AtomicU64::new(0));
     let failures = failed.clone();
     let stop = CancellationToken::new();
@@ -266,7 +276,7 @@ async fn an_outage_that_outlasts_the_time_limit_cancels_the_running_job() -> Res
 
 #[tokio::test]
 async fn a_finished_job_is_reported_after_a_short_outage() -> Result<()> {
-    let scene = Scene::working(None, "exit 0").await?;
+    let scene = Scene::working(Run::Fails, "exit 0").await?;
     let stop = CancellationToken::new();
     let signal = stop.clone();
     let served = scene.serve(&stop, move |call, number| match call {
@@ -285,7 +295,7 @@ async fn a_finished_job_is_reported_after_a_short_outage() -> Result<()> {
 
 #[tokio::test]
 async fn an_agent_keeps_serving_after_an_outage_that_outlasts_a_lease() -> Result<()> {
-    let scene = Scene::working(None, "exit 0").await?;
+    let scene = Scene::working(Run::Fails, "exit 0").await?;
     let stop = CancellationToken::new();
     let signal = stop.clone();
     let served = scene.serve(&stop, move |call, number| match call {
@@ -307,8 +317,105 @@ async fn an_agent_keeps_serving_after_an_outage_that_outlasts_a_lease() -> Resul
 }
 
 #[tokio::test]
+async fn a_poll_without_an_answer_is_repeated_until_it_gets_one() -> Result<()> {
+    let scene = Scene::working(Run::Exits(0), "exit 0").await?;
+    let stop = CancellationToken::new();
+    let signal = stop.clone();
+    let completed = Arc::new(Mutex::new(None));
+    let received = completed.clone();
+    let served = scene.serve(&stop, move |call, number| match call {
+        // The first poll may have leased the job that the sixth one gets. The
+        // agent polls twice in a row, so this outage spans three of its rounds.
+        Call::Poll if number < 5 => DOWN,
+        Call::Poll if number == 5 => Ok(true),
+        Call::Poll => {
+            if number == 7 {
+                signal.cancel();
+            }
+            Ok(false)
+        }
+        Call::Renew => Ok(true),
+        Call::Complete(completion) => {
+            *received.lock().unwrap() = completion.exit_code;
+            Ok(true)
+        }
+    });
+    served.await?;
+    let failure = spool::failure(scene.pending.dir())?;
+    assert_eq!(*completed.lock().unwrap(), Some(0), "{failure:?}");
+    let polls = scene.polls.lock().unwrap();
+    assert!(polls[..6].iter().all(|poll| *poll == polls[0]));
+    // A lease and an empty answer each end their poll.
+    assert_ne!(polls[6], polls[5]);
+    assert_ne!(polls[7], polls[6]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_finished_job_is_reported_however_its_session_closes() -> Result<()> {
+    for exit in [0, 17] {
+        for closing in ["exit 0", "exit 3", "exec sleep 60"] {
+            let mut scene = Scene::working(Run::Exits(exit), closing).await?;
+            let pool = &mut scene.pool;
+            pool.limit_closing(Duration::from_millis(100), Duration::from_millis(500));
+            let stop = CancellationToken::new();
+            let signal = stop.clone();
+            let completed = Arc::new(Mutex::new(None));
+            let received = completed.clone();
+            let served = scene.serve(&stop, move |call, number| match call {
+                Call::Poll if number == 0 => Ok(true),
+                Call::Poll => {
+                    signal.cancel();
+                    Ok(false)
+                }
+                Call::Renew => Ok(true),
+                Call::Complete(completion) => {
+                    *received.lock().unwrap() = completion.exit_code;
+                    Ok(true)
+                }
+            });
+            served.await?;
+            assert_eq!(*completed.lock().unwrap(), Some(exit), "{closing}");
+            assert!(spool::acknowledged(scene.pending.dir()));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_finished_job_is_reported_if_the_agent_stops_while_its_session_closes() -> Result<()> {
+    let closing = ": >\"${0%/*}/closing\"\nexec sleep 60";
+    let mut scene = Scene::working(Run::Exits(17), closing).await?;
+    // Only the stop ends the wait for the session within the test's time.
+    let pool = &mut scene.pool;
+    pool.limit_closing(Duration::from_millis(100), Duration::from_secs(600));
+    let marker = scene.root.join("closing");
+    let stop = CancellationToken::new();
+    let signal = stop.clone();
+    let completed = Arc::new(Mutex::new(None));
+    let received = completed.clone();
+    let served = scene.serve(&stop, move |call, _| match call {
+        Call::Poll => Ok(true),
+        // The lease stays renewed while the session closes.
+        Call::Renew => {
+            if marker.exists() {
+                signal.cancel();
+            }
+            Ok(true)
+        }
+        Call::Complete(completion) => {
+            *received.lock().unwrap() = completion.exit_code;
+            Ok(true)
+        }
+    });
+    served.await?;
+    assert_eq!(*completed.lock().unwrap(), Some(17));
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_agent_whose_credential_is_denied_ends() -> Result<()> {
-    let scene = Scene::working(None, "exit 0").await?;
+    let scene = Scene::working(Run::Fails, "exit 0").await?;
     let denied = Err(StatusCode::UNAUTHORIZED);
     let never = CancellationToken::new();
     let served = scene.serve(&never, move |call, _| match call {
@@ -326,7 +433,12 @@ async fn a_slot_whose_session_did_not_close_is_left_to_its_lease() -> Result<()>
         // The job ends by itself, or its lease is withdrawn while it runs.
         for withdrawn in [false, true] {
             let running = CancellationToken::new();
-            let scene = Scene::working(withdrawn.then(|| running.clone()), closing).await?;
+            let run = if withdrawn {
+                Run::Endless(running.clone())
+            } else {
+                Run::Fails
+            };
+            let scene = Scene::working(run, closing).await?;
             let stop = CancellationToken::new();
             let signal = stop.clone();
             let reported = Arc::new(AtomicU64::new(0));

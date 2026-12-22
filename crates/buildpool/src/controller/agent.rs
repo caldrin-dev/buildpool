@@ -29,6 +29,7 @@ mod durable;
 mod engine_gate;
 mod hold;
 mod logs;
+mod outage;
 mod remote;
 mod report;
 mod spool;
@@ -232,7 +233,10 @@ pub async fn serve(
     let stopping = CancellationToken::new();
     let mut gate = engine_gate::EngineGate::new(worker);
     let mut cleanup = Instant::now();
-    let mut unreachable = false;
+    let mut outage = outage::Outage::new();
+    // A poll that got no answer may have leased a job. Repeating that same
+    // poll recovers the lease, and a new one could not.
+    let mut open: Option<Poll> = None;
     tokio::pin!(shutdown);
     loop {
         if Instant::now() >= cleanup {
@@ -255,29 +259,26 @@ pub async fn serve(
                 return Ok(());
             }
             if let Some(slot) = pool.reserve_local(worker, number)? {
-                let poll = Poll {
-                    session: random_id()?,
-                    nonce: random_id()?,
-                    slot: number,
-                    platform: worker.platform.clone(),
-                    remote: worker.leases_aws(),
+                let poll = match open.take() {
+                    Some(poll) => poll,
+                    None => Poll {
+                        session: random_id()?,
+                        nonce: random_id()?,
+                        slot: number,
+                        platform: worker.platform.clone(),
+                        remote: worker.leases_aws(),
+                    },
                 };
                 let claimed = match hold::claim(client, &poll).await {
-                    // Keep serving through an outage. A lease that got lost
-                    // with its answer expires at the controller.
+                    // Keep serving through an outage.
                     Err(error) if unanswered(&error) => {
-                        if !unreachable {
-                            eprintln!("buildpool: polling for work failed, retrying: {error:#}");
-                            unreachable = true;
-                        }
+                        outage.failed(&error);
+                        open = Some(poll);
                         None
                     }
                     claimed => {
                         let claimed = claimed?;
-                        if unreachable {
-                            eprintln!("buildpool: the controller answers again");
-                            unreachable = false;
-                        }
+                        outage.answered();
                         claimed
                     }
                 };
@@ -411,7 +412,9 @@ async fn assigned(
     }
     .cloned()
     .unwrap_or_default();
-    let result = ended.filter(|_| !cancellation.is_cancelled());
+    // A command that finished before the job had to stop keeps its result. The
+    // controller refuses it if the lease is gone.
+    let result = ended.filter(|ended| ended.is_ok() || !cancellation.is_cancelled());
     let staged = result.is_some();
     let result = result.and_then(Result::ok);
     let completion = Completion {

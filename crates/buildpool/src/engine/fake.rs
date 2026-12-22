@@ -31,15 +31,63 @@ pub(crate) async fn engine(refusals: usize) -> (String, Arc<AtomicUsize>) {
     (url, connections)
 }
 
-/// A Dagger session API whose isolation probe finds every route rejected. It
-/// fails to import a job's source, so a job on it ends by itself. With
-/// `importing` it cancels that token instead and never answers, so the job
-/// runs until it is stopped.
-pub(crate) async fn session_api(importing: Option<CancellationToken>) -> u16 {
+/// How a job on a stand-in engine goes.
+#[derive(Clone)]
+pub(crate) enum Run {
+    /// Importing its source fails, so it ends without a command result.
+    Fails,
+    /// It cancels the token and then runs until it is stopped.
+    Endless(CancellationToken),
+    /// Its command ends with this exit code. An exported output is empty.
+    Exits(u8),
+}
+
+/// What an engine answers to `query` for a job whose command ends with `exit`:
+/// one value for every selected field, nested as the query nests them.
+fn answered(query: &str, exit: u8) -> Value {
+    // Only the names are left without the strings and the arguments.
+    let unquoted: String = query.split('"').step_by(2).collect();
+    let mut depth = 0;
+    let names: String = unquoted
+        .chars()
+        .filter(|character| {
+            depth += i32::from(*character == '(');
+            let argument = depth > 0;
+            depth -= i32::from(*character == ')');
+            !argument
+        })
+        .collect();
+    let mut levels: Vec<&str> = names.split('{').skip(1).map(str::trim).collect();
+    let leaf = levels.pop().unwrap().split('}').next().unwrap();
+    let leaves: serde_json::Map<_, _> = leaf
+        .split_whitespace()
+        .map(|field| {
+            let value = match field {
+                "exitCode" => json!(exit),
+                "exists" => json!(true),
+                "export" => {
+                    let (_, path) = query.split_once("export(path: \"").unwrap();
+                    std::fs::write(path.split('"').next().unwrap(), "").unwrap();
+                    json!("exported")
+                }
+                _ => json!("x"),
+            };
+            (field.to_owned(), value)
+        })
+        .collect();
+    levels.into_iter().rfold(
+        Value::Object(leaves),
+        |inner, level| json!({ (level): inner }),
+    )
+}
+
+/// A Dagger session API whose isolation probe finds every route rejected, and
+/// on which a job goes as `run` says.
+pub(crate) async fn session_api(run: Run) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let reply = move |Json(body): Json<Value>| {
-        let importing = importing.clone();
+        let run = run.clone();
         async move {
             let query = body["query"].as_str().unwrap();
             let data = if query == "{ defaultPlatform }" {
@@ -50,11 +98,14 @@ pub(crate) async fn session_api(importing: Option<CancellationToken>) -> u16 {
                 let exec = json!({"id": "x", "exitCode": 0, "stdout": stdout, "stderr": ""});
                 json!({"container": {"from": {"withEnvVariable": {"withExec": exec}}}})
             } else {
-                if let Some(importing) = importing {
-                    importing.cancel();
-                    std::future::pending::<()>().await;
+                match run {
+                    Run::Fails => Value::Null,
+                    Run::Endless(running) => {
+                        running.cancel();
+                        std::future::pending().await
+                    }
+                    Run::Exits(exit) => answered(query, exit),
                 }
-                Value::Null
             };
             Json(json!({ "data": data }))
         }
