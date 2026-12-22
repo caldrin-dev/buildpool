@@ -3,19 +3,26 @@
 Install never stops a running agent because of an error: it stops an agent's
 slots only when its worker.toml is gone or no longer configures them. Health
 fails whenever an enrolled agent (one with a worker.toml) is not running."""
-from contextlib import closing
+from contextlib import closing, contextmanager
+from functools import partial
+import hashlib
 import os
 from pathlib import Path
 import plistlib
 import pwd
 import re
 import shutil
+import socket
 import sqlite3
 import stat
 import subprocess
 import time
 import tomllib
 from urllib.parse import urlsplit
+from xml.parsers.expat import ExpatError
+
+import egress_trust
+import slot_locks
 
 # The cloud controller's pull origin. Change it here and reinstall.
 CONTROLLER = "https://buildpool.tail3640a.ts.net"
@@ -34,9 +41,19 @@ BACKUP = "pre-bp-0jo.13"
 NOT_FOUND = 44
 # launchctl print exits with ESRCH (113) for a label that is not loaded.
 NOT_LOADED = 113
-# launchd's default ExitTimeOut, and the extra wait for a job to unload after it.
-EXIT_TIMEOUT = 20
+# The least time to wait for a job to exit, whatever its plist says: cancelling a
+# Buildpool job takes up to a minute. And the extra wait for launchd to unload it.
+EXIT_TIMEOUT = 60
 STOP_MARGIN = 15
+# How long install waits for busy slots, once for the engine and once for the slots.
+RESTART_WAIT = 300
+# An idle slot trusts its last engine probe for 5 seconds (engine_gate.rs), so install keeps
+# the slots locked for longer than that once the old engine is gone. It then waits for the
+# new engine to answer, for at most ENGINE_WAIT seconds.
+ENGINE_FLOOR = 6
+ENGINE_WAIT = 300
+# The HTTP/2 client preface with an empty SETTINGS frame, which engine_gate.rs probes with too.
+PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0"
 
 # Agent name: directory below ROOT, Keychain service prefix, required provider,
 # platform family of its one configured worker and its most slots.
@@ -249,8 +266,20 @@ def engine_arguments(database, root=ROOT):
     return [str(WRAPPER), "--agent", "linux", "engine", profile, container]
 
 
-def engine_extra():
-    return dict(EnvironmentVariables=dict(PATH=ENGINE_PATH, COLIMA_HOME=str(COLIMA_HOME)))
+def digest(*parts):
+    """A name for the scripts a job reads when it starts.
+
+    Install records it in the job's plist, which it writes only when it starts
+    the job, so a job on older scripts has a plist that differs from the new one."""
+    return hashlib.sha256(b"".join(hashlib.sha256(part).digest() for part in parts)).hexdigest()
+
+
+def engine_extra(scripts):
+    return dict(EnvironmentVariables=dict(PATH=ENGINE_PATH, COLIMA_HOME=str(COLIMA_HOME), BUILDPOOL_SCRIPTS=scripts))
+
+
+def slot_extra(scripts):
+    return dict(LAUNCHD, EnvironmentVariables=dict(BUILDPOOL_SCRIPTS=scripts))
 
 
 def plan(database, root=ROOT, has_item=keychain_item):
@@ -285,6 +314,19 @@ def arguments(name, slot):
     return [str(WRAPPER), "--agent", name, "worker", str(slot)]
 
 
+def read_plist(path):
+    """The dictionary in the plist at path; ValueError when it holds none."""
+    data = path.read_bytes()
+    try:
+        value = plistlib.loads(data)
+    # plistlib lets the errors of its parsers through: AttributeError is a malformed date.
+    except (ExpatError, ValueError, AttributeError, TypeError, LookupError) as exc:
+        raise ValueError(f"{path} is not a valid plist ({exc}); move it away first") from exc
+    if not isinstance(value, dict):
+        raise ValueError(f"{path} is not a plist with a dictionary; move it away first")
+    return value
+
+
 def owned(agents):
     """Installed pull-agent slots, by the ProgramArguments this module writes,
     and why each other dev.buildpool.pull-* plist, the engine agent's included,
@@ -293,7 +335,7 @@ def owned(agents):
     for plist in sorted(agents.glob("dev.buildpool.pull-*.plist")):
         task = plist.stem.removeprefix("dev.buildpool.")
         try:
-            args = plistlib.loads(plist.read_bytes()).get("ProgramArguments")
+            args = read_plist(plist).get("ProgramArguments")
             if task == ENGINE:
                 if not (isinstance(args, list) and len(args) == 6
                         and args[:4] == [str(WRAPPER), "--agent", "linux", "engine"]
@@ -304,7 +346,7 @@ def owned(agents):
                     and args[2] in PROFILES and args[3] == "worker"
                     and re.fullmatch(r"[1-9][0-9]?", str(args[4])) and task == f"pull-{args[2]}-{args[4]}"):
                 raise ValueError("not a pull-agent slot written by services.py install")
-        except (plistlib.InvalidFileException, ValueError, OSError, AttributeError) as exc:
+        except (ValueError, OSError) as exc:
             bad[task] = f"{plist.name}: {exc}"
             continue
         found[task] = (args[2], int(args[4]))
@@ -324,23 +366,24 @@ def loaded(label):
 
 
 def exit_timeout(plist):
-    """The seconds launchd gives the job in plist to exit before it kills it."""
+    """The seconds to give the job in plist to exit: its ExitTimeOut, and at least EXIT_TIMEOUT."""
     try:
-        value = plistlib.loads(plist.read_bytes()).get("ExitTimeOut")
-    except (plistlib.InvalidFileException, ValueError, OSError, AttributeError):
+        value = read_plist(plist).get("ExitTimeOut")
+    except (ValueError, OSError):
         value = None
-    return value if type(value) is int and value > 0 else EXIT_TIMEOUT
+    return max(value, EXIT_TIMEOUT) if type(value) is int else EXIT_TIMEOUT
 
 
 def stop(label, plist):
     """Boot label out and wait until launchd has unloaded it, or raise while it is still loaded.
 
     launchctl bootout can return EINPROGRESS (36) while the job is still
-    exiting, so this waits for its exit timeout and some margin."""
+    exiting, so this waits for its exit timeout and some margin, counted from
+    before the bootout."""
     wait = exit_timeout(plist) + STOP_MARGIN
+    deadline = time.monotonic() + wait
     out = subprocess.run(["launchctl", "bootout", f"{domain()}/{label}"], capture_output=True, text=True,
                          timeout=wait)
-    deadline = time.monotonic() + wait
     while loaded(label):
         if time.monotonic() >= deadline:
             raise RuntimeError(f"{label} is still loaded {wait}s after launchctl bootout (exit "
@@ -374,8 +417,8 @@ def hand_made(agents):
     if not plist.exists():
         return f"{HAND_MADE} is loaded without its plist; boot it out first" if loaded(HAND_MADE) else None
     try:
-        args = plistlib.loads(plist.read_bytes()).get("ProgramArguments")
-    except (plistlib.InvalidFileException, ValueError, OSError, AttributeError):
+        args = read_plist(plist).get("ProgramArguments")
+    except (ValueError, OSError):
         args = None
     if args == [str(WRAPPER), "worker"]:
         return ""
@@ -417,7 +460,7 @@ def restore(agents, plist, kept):
     except ERRORS as stuck:
         return f"it stays loaded ({stuck}); {HAND_MADE} not restored, its plist is in {kept.parent}"
     try:
-        shutil.copy2(kept, plist)
+        write(plist, kept.read_bytes(), 0o600)
         back = subprocess.run(["launchctl", "bootstrap", domain(), str(plist)], capture_output=True, text=True,
                               timeout=30)
     except ERRORS as exc:
@@ -427,25 +470,110 @@ def restore(agents, plist, kept):
     return f"{HAND_MADE} restored"
 
 
-def engine(agent, database, errors):
-    """Start the Linux agent's engine LaunchAgent, or restart it when its Colima
-    choice changed; why it is not running as wanted, or None.
+def answers(path, limit=2):
+    """Whether an engine serves the Unix socket at path.
 
-    Slot changes never touch it: it stops only when the Linux agent is no longer enrolled."""
+    The probe of engine_gate.rs: an ssh forward accepts a connection whether or not
+    the engine behind it runs, so only the server's own SETTINGS frame counts."""
+    deadline = time.monotonic() + limit
+    header = b""
+    try:
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.settimeout(limit)
+            stream.connect(str(path))
+            stream.sendall(PREFACE)
+            while len(header) < 9:
+                stream.settimeout(max(deadline - time.monotonic(), 0))
+                part = stream.recv(9 - len(header))
+                if not part:
+                    return False
+                header += part
+    except OSError:
+        return False
+    # Type 4 (SETTINGS), no ACK flag, stream 0.
+    return header[3] == 4 and not header[4] & 1 and header[5:] == bytes(4)
+
+
+class Silent(RuntimeError):
+    """The restarted engine did not answer in time."""
+
+
+@contextmanager
+def hold_until_served(hold, path):
+    """Restart the engine in this block, inside hold(), and keep holding until it answers at path.
+
+    An idle slot that still trusts a probe of the old engine would lease a job into a
+    dead socket, and that job is not retried. So the hold outlasts such a probe even when
+    the restart failed. After it, the slots' own gate keeps them from leasing without an engine."""
+    with hold():
+        try:
+            yield
+        finally:
+            deadline = time.monotonic() + ENGINE_WAIT
+            time.sleep(ENGINE_FLOOR)
+        while not answers(path):
+            if time.monotonic() >= deadline:
+                raise Silent(f"no engine answers at {path} after {ENGINE_WAIT}s")
+            time.sleep(1)
+
+
+def engine(agent, database, errors, scripts):
+    """Start the Linux agent's engine LaunchAgent, or restart it when its Colima
+    choice or scripts changed; why the Linux agent cannot run, or None.
+
+    A restart cuts the jobs of every slot, so it waits until none runs one, and
+    otherwise leaves the engine as it is with an entry in errors. The slots stay
+    locked until the new engine answers, or for ENGINE_WAIT. Slot changes never
+    touch it: it stops only when the Linux agent is no longer enrolled."""
     if ENGINE in errors:
         return errors.pop(ENGINE)
     try:
-        agent(ENGINE, engine_arguments(database, ROOT), engine_extra())
+        slots = partial(slot_locks.hold, home("linux", ROOT) / "state", worker("linux", ROOT)["name"],
+                        range(1, PROFILES["linux"][4] + 1), RESTART_WAIT)
+        hold = partial(hold_until_served, slots, ROOT / "engine.sock")
+        agent(ENGINE, engine_arguments(database, ROOT), engine_extra(scripts), hold)
+    except slot_locks.Busy as exc:
+        errors[ENGINE] = f"not restarted: {exc} after {RESTART_WAIT}s; run services.py install again"
+    except Silent as exc:
+        return f"the engine agent restarted, but {exc}"
     except ERRORS as exc:
         return f"the engine agent did not start: {exc}"
     return None
+
+
+def start_all(starts, errors):
+    """Call every start, and again while its slot is busy, for up to RESTART_WAIT seconds.
+
+    An idle slot never waits for a busy one."""
+    deadline = time.monotonic() + RESTART_WAIT
+    announced = False
+    while starts:
+        busy = {}
+        for task, start in starts.items():
+            try:
+                start()
+            except slot_locks.Busy as exc:
+                busy[task] = start, exc
+            except ERRORS as exc:
+                errors[task] = str(exc)
+        if busy and time.monotonic() >= deadline:
+            for task, (_, exc) in busy.items():
+                errors[task] = f"not restarted: {exc} after {RESTART_WAIT}s; run services.py install again"
+            return
+        if busy and not announced:
+            print("Waiting for", ", ".join(busy), "to finish their jobs before a restart", flush=True)
+            announced = True
+        if busy:
+            time.sleep(slot_locks.RETRY)
+        starts = {task: start for task, (start, _) in busy.items()}
 
 
 def install(agent, agents, database, source, has_item=keychain_item):
     """Install the wrapper, one LaunchAgent per enrolled slot and the Linux agent's
     engine LaunchAgent; 1 when anything was left as it is.
 
-    agent(task, arguments, extra) writes and loads dev.buildpool.<task>."""
+    agent(task, arguments, extra, hold) writes and loads dev.buildpool.<task>, and
+    restarts one that runs with another plist inside the context hold() returns."""
     if not (ROOT / "buildpool").exists():
         print("Pull agents: skipped, no agent binary in", ROOT)
         return 0
@@ -457,10 +585,13 @@ def install(agent, agents, database, source, has_item=keychain_item):
     # The wrapper goes first: a slot reads no script, and only the engine agent,
     # which this install starts or restarts after the scripts are in place,
     # reads guest-dns.sh and engine-check.sh. No older wrapper reads a newer script.
-    write(ROOT / "controller-url", CONTROLLER.encode(), 0o600)
-    write(WRAPPER, (source / "pull-agent.sh").read_bytes(), 0o700)
-    write(ROOT / "guest-dns.sh", (source / "guest-dns.sh").read_bytes(), 0o600)
-    write(ROOT / "engine-check.sh", (source / "pull-engine-check.sh").read_bytes(), 0o600)
+    url = CONTROLLER.encode()
+    wrapper, guest_dns, engine_check = (
+        (source / name).read_bytes() for name in ("pull-agent.sh", "guest-dns.sh", "pull-engine-check.sh"))
+    write(ROOT / "controller-url", url, 0o600)
+    write(WRAPPER, wrapper, 0o700)
+    write(ROOT / "guest-dns.sh", guest_dns, 0o600)
+    write(ROOT / "engine-check.sh", engine_check, 0o600)
     slots, skipped, held = plan(database, ROOT, has_item)
     installed, errors = owned(agents)
     retiring = False
@@ -469,7 +600,8 @@ def install(agent, agents, database, source, has_item=keychain_item):
             blocked = hand_made(agents)
             if not blocked:
                 # The engine agent starts before the slots, and before the hand-made agent is retired.
-                blocked = engine(agent, database, errors) or blocked
+                blocked = engine(agent, database, errors,
+                                 digest(wrapper, guest_dns, engine_check)) or blocked
         except ERRORS as exc:
             blocked = str(exc)
         if blocked:
@@ -481,6 +613,7 @@ def install(agent, agents, database, source, has_item=keychain_item):
     # the hand-made agent when that slot is pull-linux-1.
     wanted = {f"pull-{name}-{slot}": (name, slot) for name, count in slots.items() for slot in range(1, count + 1)
               if f"pull-{name}-{slot}" not in errors}
+    names = {name: worker(name, ROOT)["name"] for name in slots}
     for task, (name, _) in installed.items():
         if task not in wanted and name not in held:
             try:
@@ -493,16 +626,13 @@ def install(agent, agents, database, source, has_item=keychain_item):
             bootout(agents, f"dev.buildpool.{ENGINE}")
         except ERRORS as exc:
             errors[ENGINE] = str(exc)
+    starts, extra = {}, slot_extra(digest(wrapper, url))
     for task, (name, slot) in wanted.items():
-        def start(task=task, name=name, slot=slot):
-            agent(task, arguments(name, slot), LAUNCHD)
-        try:
-            if retiring and task == "pull-linux-1":
-                retire(agents, start)
-            else:
-                start()
-        except ERRORS as exc:
-            errors[task] = str(exc)
+        hold = partial(slot_locks.hold, home(name, ROOT) / "state", names[name], [slot])
+        start = partial(agent, task, arguments(name, slot), extra, hold)
+        # The hand-made agent goes at once, with its job: retire() stops it before pull-linux-1 starts.
+        starts[task] = partial(retire, agents, start) if retiring and task == "pull-linux-1" else start
+    start_all(starts, errors)
     for name, reason in skipped.items():
         print(f"Pull agent {name}: {reason}")
     for name, reason in {**held, **errors}.items():
@@ -539,16 +669,22 @@ def check_engine(agents, engine_probe, database, root=ROOT, alive=running):
     plist = agents / (label + ".plist")
     if not plist.exists():
         raise RuntimeError(f"{label} is not installed; run services.py install")
-    if plistlib.loads(plist.read_bytes()).get("ProgramArguments") != want:
+    if read_plist(plist).get("ProgramArguments") != want:
         raise RuntimeError(f"{label} does not run {want[4]}/{want[5]} from colima.conf; run services.py install")
     alive(label)
     engine_probe(root / "engine.sock")
 
 
+def check_egress(root=ROOT):
+    """The proxy in the Linux agent's guest trusts the key the agent signs with."""
+    egress = tomllib.loads((home("linux", root) / "worker.toml").read_text())["egress"]
+    egress_trust.check(egress["signing_key"], egress.get("proxy"), colima(root)[0], COLIMA_HOME)
+
+
 def checks(agents, engine_probe, database, root=ROOT, alive=running):
     """A health check per enrolled or installed pull-agent slot and bad plist, one per agent
     for an invalid worker.toml or, for macOS, a Studio controller that can still run macOS jobs,
-    and one for the Linux agent's engine, which all of its slots share."""
+    one for the trust in the Linux agent's egress key when it has one, and one for the Linux agent's engine, which all of its slots share."""
     installed, bad = owned(agents)
     slots, found, problems = dict(installed), {}, {}
 
@@ -563,7 +699,8 @@ def checks(agents, engine_probe, database, root=ROOT, alive=running):
         problems[name] = []
         try:
             count = worker(name, root)["slots"]
-            egress_key(name, root)
+            if egress_key(name, root) and name == "linux":
+                found["pull_linux_egress"] = partial(check_egress, root)
         except (OSError, ValueError) as exc:
             problems[name].append(f"invalid worker.toml: {exc}")
             continue
