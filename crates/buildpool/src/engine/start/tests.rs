@@ -220,9 +220,15 @@ async fn an_engine_is_called_dead_only_after_the_whole_limit_and_a_full_last_pro
     assert_eq!(engine_fault_of(&error), Some(EngineFault::Refused));
     let waited = timing_of(&error).unwrap().connection_ms.unwrap();
     assert!(waited >= 200, "{waited}");
-    // A last probe cut to the time left would hear no refusal.
+    // A last probe cut to the time left would not hear this late refusal.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let late = format!("tcp://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _refused = listener.accept().await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+    });
     pool.start.probe_once(Duration::from_secs(60));
-    let error = execute(&pool, dir.path(), &closing, &cancel)
+    let error = execute(&pool, dir.path(), &late, &cancel)
         .await
         .err()
         .unwrap();
