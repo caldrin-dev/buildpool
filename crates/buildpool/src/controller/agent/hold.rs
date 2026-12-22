@@ -186,7 +186,7 @@ impl<H: Holder> Hold<H> {
             }
             let sent = self.holder.now();
             let Some(left) = self.left() else {
-                eprintln!("buildpool: could not renew a lease in time, stopping its job");
+                crate::log_line!("buildpool: could not renew a lease in time, stopping its job");
                 return false;
             };
             match timeout(left, self.holder.renew()).await {
@@ -200,12 +200,14 @@ impl<H: Holder> Hold<H> {
                 }
                 Ok(Err(error)) if unanswered(&error) => {
                     if !reported {
-                        eprintln!("buildpool: renewing a lease failed, retrying: {error:#}");
+                        crate::log_line!("buildpool: renewing a lease failed, retrying: {error:#}");
                         reported = true;
                     }
                 }
                 Ok(Err(error)) => {
-                    eprintln!("buildpool: the controller refused to renew a lease: {error:#}");
+                    crate::log_line!(
+                        "buildpool: the controller refused to renew a lease: {error:#}"
+                    );
                     return false;
                 }
                 Ok(Ok(_)) => return false,
@@ -275,11 +277,11 @@ impl<H: Holder> Hold<H> {
             let left = self.terms.lease.saturating_sub(passed);
             let last = left.is_zero() || stopping.is_cancelled();
             if !unanswered(&error) || (repeated && last) {
-                eprintln!("buildpool: could not report a finished job: {error:#}");
+                crate::log_line!("buildpool: could not report a finished job: {error:#}");
                 return Ok(false);
             }
             if !repeated {
-                eprintln!("buildpool: reporting a finished job failed, retrying: {error:#}");
+                crate::log_line!("buildpool: reporting a finished job failed, retrying: {error:#}");
                 repeated = true;
             }
             pause(self.terms.retry.min(left), stopping).await;
