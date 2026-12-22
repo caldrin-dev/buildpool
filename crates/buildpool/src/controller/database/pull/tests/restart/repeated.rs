@@ -191,6 +191,8 @@ fn a_fenced_lease_is_over_whatever_the_clock_says() {
     let dir = tempfile::tempdir().unwrap();
     let now = now_ms();
     let (db, id, lease) = leased(dir.path(), Aws, now);
+    // Not this machine's own time since boot, which may be shorter than the step.
+    start(&db, now, BOOT + STEP);
     db.fence_departed_pull(&[]).unwrap();
     assert!(!db.renew_pull(WORKER, &lease, || now - STEP).unwrap());
     db.expire_pull(|| now - STEP).unwrap();
