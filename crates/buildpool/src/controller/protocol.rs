@@ -241,6 +241,49 @@ pub struct WorkerMaintenance {
     pub provider_draining: bool,
     pub provider_retiring: bool,
     pub safe_to_stop: bool,
+    /// Engines a pull agent found dead, which get no new lease for now. Absent
+    /// from a controller older than this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engine_cooldowns: Vec<EngineCooldown>,
+}
+
+/// How the engine of a leased AWS slot failed the agent that leased it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EngineFault {
+    /// The worker's host turned the connection away: no engine serves there.
+    Refused,
+    /// Nothing answered. The worker may be dead, or out of the agent's reach.
+    Unanswered,
+}
+
+#[cfg(feature = "engine")]
+impl EngineFault {
+    /// The name used on the wire and in the database.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Refused => "refused",
+            Self::Unanswered => "unanswered",
+        }
+    }
+
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        [Self::Refused, Self::Unanswered]
+            .into_iter()
+            .find(|fault| fault.name() == name)
+    }
+}
+
+/// Why and until when slots of a worker get no new lease.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineCooldown {
+    /// The one slot concerned, or null for the whole worker.
+    pub slot: Option<u16>,
+    pub fault: EngineFault,
+    /// The pull identity whose agent reported it.
+    pub reported_by: String,
+    pub since_ms: i64,
+    pub until_ms: i64,
 }
 
 /// The exact old and new runtime identities allowed by a worker rollout.

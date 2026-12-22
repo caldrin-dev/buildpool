@@ -1,5 +1,8 @@
 use super::{Database, timestamp_ms};
-use crate::controller::WorkerMaintenance;
+use crate::{
+    controller::{WorkerMaintenance, engine_faults},
+    queue::now_ms,
+};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::num::NonZeroU32;
@@ -54,6 +57,7 @@ pub(super) fn status(conn: &Connection, worker: &str) -> Result<WorkerMaintenanc
             && !provider_draining
             && !provider_retiring
             && !requires_verification,
+        engine_cooldowns: engine_faults::active(conn, worker, now_ms())?,
     })
 }
 

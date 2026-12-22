@@ -239,7 +239,35 @@ impl Pool {
         )
     }
 
+    /// Opens the job's session on `slot`. The error for a leased pull slot
+    /// says whether its engine was at fault.
     pub(super) async fn connect(
+        &self,
+        slot: Slot,
+        target: Option<Target>,
+        job: &Job,
+        job_id: &str,
+        attempt: u16,
+        terms: (Duration, bool, Option<&EgressGrant>),
+    ) -> Result<Connected> {
+        // A leased pull slot arrives with the endpoint its controller assigned.
+        let leased = target.is_some() && slot.worker.engine.is_some();
+        if !leased {
+            return self.open(slot, target, job, job_id, attempt, terms).await;
+        }
+        // Refuse egress this agent cannot accept now, not after the wait for
+        // the engine. It is checked again when the session opens, where less of
+        // its lifetime is left.
+        let (job_timeout, _, granted) = terms;
+        self.authorize(granted, job, job_id, attempt, job_timeout)?;
+        let worker = slot.worker.clone();
+        match self.open(slot, target, job, job_id, attempt, terms).await {
+            Err(error) => Err(self.start.explain(error, &worker).await),
+            opened => opened,
+        }
+    }
+
+    async fn open(
         &self,
         mut slot: Slot,
         target: Option<Target>,
@@ -277,12 +305,8 @@ impl Pool {
                 network_checks_ms: None,
             });
         }
-        // A leased pull slot arrives with the endpoint its controller assigned,
-        // perhaps before the instance has booted.
+        // A pull slot may be leased before its instance has booted.
         let cold_start = if target.is_some() && slot.worker.engine.is_some() {
-            // Refuse egress this agent cannot accept now, not after the wait.
-            // It is checked again below, where less of its lifetime is left.
-            self.authorize(granted, job, job_id, attempt, job_timeout)?;
             self.start.answered(&slot.worker, job_id).await?
         } else {
             None

@@ -1,4 +1,7 @@
-use super::database::{Database, timestamp_ms};
+use super::{
+    database::{Database, timestamp_ms},
+    engine_faults,
+};
 use crate::{fleet::FleetMembership, queue::now_ms};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -16,14 +19,15 @@ pub(crate) fn activity(conn: &Connection, name: &str) -> Result<()> {
 }
 
 /// Lease the first free slot under controller admission rules: gates, drain,
-/// maintenance pause and fleet runtime readiness. A pull claim passes its job.
+/// maintenance pause, fleet runtime readiness and engines found dead. A pull
+/// claim passes its job.
 pub(crate) fn take_slot(
     tx: &Connection,
     name: &str,
     count: u16,
     excluded: &[u16],
     fleet: Option<&FleetMembership>,
-    job: Option<i64>,
+    (job, now): (Option<i64>, u64),
 ) -> Result<Option<u16>> {
     let blocked: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM gates WHERE name=?1)
@@ -35,10 +39,7 @@ pub(crate) fn take_slot(
     if blocked || !super::fleet_runtime::eligible(tx, name, fleet)? {
         return Ok(None);
     }
-    let mut stmt = tx.prepare("SELECT slot FROM leases WHERE worker=?1 AND slot<=?2")?;
-    let occupied = stmt
-        .query_map(params![name, count], |row| row.get::<_, u16>(0))?
-        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    let occupied = occupied(tx, name, count, now)?;
     let Some(slot) = (1..=count).find(|slot| !excluded.contains(slot) && !occupied.contains(slot))
     else {
         return Ok(None);
@@ -49,6 +50,25 @@ pub(crate) fn take_slot(
     )?;
     activity(tx, name)?;
     Ok(Some(slot))
+}
+
+/// The first `count` slots that take no new job: leased ones, and those whose
+/// engine was found dead a moment ago.
+fn occupied(conn: &Connection, name: &str, count: u16, now: u64) -> Result<HashSet<u16>> {
+    let mut slots = conn
+        .prepare("SELECT slot FROM leases WHERE worker=?1 AND slot<=?2")?
+        .query_map(params![name, count], |row| row.get(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    for cooling in engine_faults::active(conn, name, now)? {
+        match cooling.slot {
+            None => slots.extend(1..=count),
+            Some(slot) if slot <= count => {
+                slots.insert(slot);
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(slots)
 }
 
 impl Database {
@@ -79,7 +99,7 @@ impl Database {
         excluded: &[u16],
         fleet: Option<&FleetMembership>,
     ) -> Result<Option<u16>> {
-        self.transaction(|tx| take_slot(tx, name, count, excluded, fleet, None))
+        self.transaction(|tx| take_slot(tx, name, count, excluded, fleet, (None, now_ms())))
     }
 
     pub(crate) fn release_slot(&self, name: &str, slot: u16) -> Result<()> {
@@ -104,10 +124,8 @@ impl Database {
 
     pub(crate) fn occupied(&self, name: &str, slots: u16) -> Result<u32> {
         self.read(|conn| {
-            Ok(conn.query_row(
-                "SELECT count(*) FROM leases WHERE worker=?1 AND slot<=?2",
-                params![name, slots],
-                |row| row.get(0),
+            Ok(u32::try_from(
+                occupied(conn, name, slots, now_ms())?.len(),
             )?)
         })
     }
@@ -135,13 +153,14 @@ impl Database {
         })
     }
 
+    /// The worker is about to start again, with new engines.
     pub(crate) fn clear_draining(&self, name: &str) -> Result<()> {
-        self.read(|conn| {
-            conn.execute(
+        self.transaction(|tx| {
+            tx.execute(
                 "UPDATE workers SET draining=0,retiring=0 WHERE name=?1",
                 [name],
             )?;
-            Ok(())
+            engine_faults::forget(tx, name)
         })
     }
 

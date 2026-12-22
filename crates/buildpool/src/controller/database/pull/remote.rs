@@ -7,6 +7,7 @@ use super::{
 use crate::{
     Provider,
     controller::{
+        engine_faults,
         pull::{LEASE_MS, Lease},
         worker_state,
     },
@@ -271,15 +272,23 @@ impl Database {
             else {
                 return Ok((None, false));
             };
+            // A worker whose engine was found dead is the last choice, even
+            // after its cool-down, until a job has worked there again.
+            let mut ranked = offers
+                .iter()
+                .filter(|offer| offer.usable())
+                .map(|offer| Ok((engine_faults::suspect(tx, &offer.worker)?, offer)))
+                .collect::<Result<Vec<_>>>()?;
+            ranked.sort_by_key(|(suspect, _)| *suspect);
             let mut placement = None;
-            for offer in offers.iter().filter(|offer| offer.usable()) {
+            for (_, offer) in ranked {
                 if let Some(slot) = worker_state::take_slot(
                     tx,
                     &offer.worker,
                     offer.slots,
                     &[],
                     offer.target.fleet.as_ref(),
-                    Some(id),
+                    (Some(id), now),
                 )? {
                     placement = Some(offer.endpoint(slot)?);
                     break;

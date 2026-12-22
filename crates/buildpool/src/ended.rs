@@ -1,6 +1,6 @@
 //! How a failed execution ended, carried inside its error so callers can
 //! classify it without reading the message.
-use crate::{Outcome, Timing};
+use crate::{Outcome, Timing, controller::EngineFault};
 use std::{error::Error, fmt};
 
 /// An execution error tagged with the outcome and timing recorded for its
@@ -33,6 +33,41 @@ impl fmt::Display for Unclosed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("the job's session on the leased engine did not close")
     }
+}
+
+/// Added to the error of an execution whose source did not reach the engine,
+/// so none of the job's own code ran.
+#[derive(Debug)]
+pub(crate) struct NotStarted;
+
+impl fmt::Display for NotStarted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("syncing the job's source to the engine")
+    }
+}
+
+/// The engine of a leased slot did not answer before the job's command started.
+#[derive(Debug)]
+pub(crate) struct EngineSilent {
+    pub fault: EngineFault,
+    pub detail: String,
+}
+
+impl fmt::Display for EngineSilent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl Error for EngineSilent {}
+
+/// How the leased engine failed the job of a tagged execution error, if it did.
+pub(crate) fn engine_fault_of(error: &anyhow::Error) -> Option<EngineFault> {
+    let ended = error.downcast_ref::<Ended>()?;
+    ended
+        .error
+        .downcast_ref::<EngineSilent>()
+        .map(|silent| silent.fault)
 }
 
 /// Tag `error` with the way its attempt ended and the timing observed for it.

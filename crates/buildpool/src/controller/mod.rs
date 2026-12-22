@@ -12,6 +12,8 @@ pub(crate) use async_database::AsyncDatabase;
 #[cfg(feature = "engine")]
 mod database;
 #[cfg(feature = "engine")]
+mod engine_faults;
+#[cfg(feature = "engine")]
 mod fleet_replacement;
 #[cfg(feature = "engine")]
 mod fleet_runtime;
@@ -31,10 +33,11 @@ pub(crate) use database::{Admission, Database, Offer};
 #[cfg(feature = "engine")]
 pub(crate) use protocol::StoredSubmission;
 pub use protocol::{
-    ControllerCapacity, ControllerConfig, ControllerMaintenance, JobAttemptTimings, JobEvent,
-    JobTimings, JobView, StorageFormat, StorageJob, StorageOutput, StorageResult, StorageSource,
-    StorageSubmission, Submission, WorkerDrainVerification, WorkerMaintenance,
-    WorkerRuntimeObservation, WorkerRuntimeOutcome, WorkerRuntimePlan, WorkerRuntimeRollout,
+    ControllerCapacity, ControllerConfig, ControllerMaintenance, EngineCooldown, EngineFault,
+    JobAttemptTimings, JobEvent, JobTimings, JobView, StorageFormat, StorageJob, StorageOutput,
+    StorageResult, StorageSource, StorageSubmission, Submission, WorkerDrainVerification,
+    WorkerMaintenance, WorkerRuntimeObservation, WorkerRuntimeOutcome, WorkerRuntimePlan,
+    WorkerRuntimeRollout,
 };
 #[cfg(feature = "engine")]
 pub use server::{

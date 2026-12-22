@@ -96,6 +96,12 @@ pub struct Completion {
     pub lease: Lease,
     pub exit_code: Option<u8>,
     pub timing: crate::Timing,
+    /// How the leased AWS engine failed the job before its command started.
+    /// Sent as the query parameter `engine`, never in the body: a controller
+    /// older than this would reject a body with a field it does not know, and
+    /// ignores the parameter.
+    #[serde(skip)]
+    pub engine: Option<super::EngineFault>,
 }
 
 /// A local job's state with how the controller ended it. Served by
@@ -345,6 +351,10 @@ impl PullClient {
     }
 
     pub async fn complete(&self, completion: &Completion) -> Result<bool> {
-        self.post("/v1/worker/complete", completion).await
+        let path = match completion.engine {
+            None => "/v1/worker/complete".into(),
+            Some(fault) => format!("/v1/worker/complete?engine={}", fault.name()),
+        };
+        self.post(&path, completion).await
     }
 }

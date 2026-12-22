@@ -1,7 +1,7 @@
 use crate::aws::{Aws, InstanceState, Tunnel};
 use crate::dagger::{self, Session, SourceSettings};
 use crate::egress::{self, Egress};
-use crate::ended::{Unclosed, ended};
+use crate::ended::{NotStarted, Unclosed, ended};
 use crate::fleet::{self, Inventory, Target};
 use crate::queue::{Request, Ticket, milliseconds, now_ms};
 use crate::slots::{Slot, Slots};
@@ -667,8 +667,13 @@ impl Pool {
                     return Err(self.fail(ticket, report, span, error.into()))
                         .context("job exceeded its execution deadline");
                 }
-                Ok(Err(error)) => {
-                    let lost = if let Some(target) = &target
+                Ok(Err(mut error)) => {
+                    // Once the job's own code runs, it may be what stopped the
+                    // engine. The agent drops the verdict of a cancelled job.
+                    if leased && error.is::<NotStarted>() {
+                        error = self.start.explain(error, &slot.worker).await;
+                    }
+                    let lost =if let Some(target) = &target
                         && target.market == Market::Spot
                         && !error.is::<dagger::OutputExportFailed>()
                     {

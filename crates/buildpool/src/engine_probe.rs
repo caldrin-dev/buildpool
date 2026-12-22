@@ -7,6 +7,7 @@
 //! probe sends the client preface with an empty SETTINGS frame and accepts the
 //! engine only when the server's SETTINGS frame comes back in time.
 use std::{
+    fmt,
     io::{self, ErrorKind},
     time::Duration,
 };
@@ -20,13 +21,28 @@ const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
 const SETTINGS: u8 = 0x04;
 const ACK: u8 = 0x01;
 
+/// Why no engine is serving.
+#[derive(Debug)]
+pub(crate) struct Silence {
+    /// The far end itself turned the connection away. Otherwise nothing came
+    /// back, which a fault on this side of the network can cause as well.
+    pub(crate) refused: bool,
+    why: String,
+}
+
+impl fmt::Display for Silence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
 /// Opens one HTTP/2 connection and closes it once the server's first frame
 /// shows that an engine is serving. The error says why it is not. `limit`
 /// covers the connect and the answer.
 pub(crate) async fn probe<S: AsyncRead + AsyncWrite + Unpin>(
     connect: impl Future<Output = io::Result<S>>,
     limit: Duration,
-) -> Result<(), String> {
+) -> Result<(), Silence> {
     let exchange = async {
         let mut stream = connect.await?;
         stream.write_all(PREFACE).await?;
@@ -34,20 +50,28 @@ pub(crate) async fn probe<S: AsyncRead + AsyncWrite + Unpin>(
         stream.read_exact(&mut header).await?;
         Ok::<_, io::Error>(header)
     };
+    let silence = |refused, why| Err(Silence { refused, why });
     let header = match timeout(limit, exchange).await {
         Ok(Ok(header)) => header,
-        Ok(Err(error)) if error.kind() == ErrorKind::UnexpectedEof => {
-            return Err("closed the connection without answering".into());
+        Ok(Err(error)) => {
+            return match error.kind() {
+                ErrorKind::UnexpectedEof => {
+                    silence(true, "closed the connection without answering".into())
+                }
+                ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::BrokenPipe => silence(true, error.to_string()),
+                _ => silence(false, error.to_string()),
+            };
         }
-        Ok(Err(error)) => return Err(error.to_string()),
-        Err(_) => return Err(format!("no answer within {limit:?}")),
+        Err(_) => return silence(false, format!("no answer within {limit:?}")),
     };
     // A server opens with its own SETTINGS frame: type 4, no ACK, stream 0.
     let opens = header[3] == SETTINGS && header[4] & ACK == 0 && header[5..] == [0; 4];
     if opens {
         Ok(())
     } else {
-        Err("answered, but not as an HTTP/2 server".into())
+        silence(true, "answered, but not as an HTTP/2 server".into())
     }
 }
 

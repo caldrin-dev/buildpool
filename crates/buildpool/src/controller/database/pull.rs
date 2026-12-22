@@ -7,7 +7,7 @@ use super::{
 use crate::{
     Attempt, JobResult, Market, Outcome, Provider, Timing,
     controller::{
-        JobView, StorageResult,
+        JobView, StorageResult, engine_faults,
         pull::{Completion, LEASE_MS, Lease, LocalStatus, LocalTicket, Poll, PullTiming, Remote},
     },
 };
@@ -305,12 +305,12 @@ impl Database {
         completion: &Completion,
         clock: impl FnOnce() -> u64,
     ) -> Result<bool> {
-        let (accepted, changed) = self.timed_transaction(clock, |tx, now| {
+        let (accepted, changed, noted) = self.timed_transaction(clock, |tx, now| {
             let lease = &completion.lease;
             let receipt = serde_json::to_vec(completion)?;
             let outcome = match lookup(tx, worker, lease, now)? {
-                State::Unknown => return Ok((false, false)),
-                State::Complete(original) => return Ok((original == receipt, false)),
+                State::Unknown => return Ok((false, false, None)),
+                State::Complete(original) => return Ok((original == receipt, false, None)),
                 State::Cancelling => Outcome::Cancelled,
                 State::Active => match completion.exit_code {
                     Some(0) => Outcome::Passed,
@@ -322,7 +322,15 @@ impl Database {
             let accepted = outcome != Outcome::Cancelled;
             let timing = record(tx, id, now, outcome, completion.timing.clone())?;
             release(tx, id, accepted.then_some(receipt), true)?;
-            let result = completion.exit_code.map(|exit_code| StorageResult {
+            // The lookup matched the lease, so `remote` is the slot that this
+            // agent was given. A cancelled job says nothing about its engine.
+            let noted = match (&lease.remote, completion.engine) {
+                (Some(remote), Some(fault)) if outcome == Outcome::InfrastructureError => Some(
+                    engine_faults::report(tx, worker, id, remote, fault, now)?,
+                ),
+                _ => None,
+            };
+            let result =completion.exit_code.map(|exit_code| StorageResult {
                 command: JobResult {
                     worker: lease
                         .remote
@@ -349,8 +357,11 @@ impl Database {
                 false,
                 now,
             )?;
-            Ok((accepted, true))
+            Ok((accepted, true, noted))
         })?;
+        if let Some(noted) = noted {
+            eprintln!("buildpool: {noted}");
+        }
         if changed {
             self.notify().notify_waiters();
         }
