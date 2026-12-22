@@ -1,5 +1,4 @@
 """The pull-agent wrapper and the engine check, run as processes."""
-from pathlib import Path
 import re
 import shutil
 import socket
@@ -7,6 +6,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
@@ -48,7 +48,7 @@ class PullWrapper(unittest.TestCase):
             log.unlink(missing_ok=True)
             sock.touch()
             return subprocess.run(["/bin/bash", HERE / "pull-agent.sh", *argv], capture_output=True, text=True,
-                                  env=env, stdin=subprocess.DEVNULL)
+                                  env=env, stdin=subprocess.DEVNULL, check=False)
 
         result = run("--agent", "linux", "engine", "other", "dagger-engine")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -59,9 +59,9 @@ class PullWrapper(unittest.TestCase):
             "colima status -p other", "colima start other --activate=false",
             f"{prefix} lima-colima-other sudo /bin/bash -s -- dagger-engine", "  stdin: guest-dns.sh",
             f"{prefix} lima-colima-other /bin/bash -s -- dagger-engine", "  stdin: engine-check.sh",
-            f"{prefix} -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes -o ServerAliveInterval=15 "
-            f"-o ServerAliveCountMax=3 -N -L {root}/engine.sock:/var/lib/buildpool-engine/engine.sock "
-            "lima-colima-other"])
+            (f"{prefix} -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes -o ServerAliveInterval=15 "
+             f"-o ServerAliveCountMax=3 -N -L {root}/engine.sock:/var/lib/buildpool-engine/engine.sock "
+             "lima-colima-other")])
         for argv, code in [(["--agent", "linux", "engine", "../x", "c"], 2), (["--agent", "linux", "engine", "p"], 2),
                            (["--agent", "linux", "engine", "p", "a b"], 2), (["--agent", "macos", "engine", "p", "c"], 2),
                            (["engine", "-p", "c"], 2), (["engine", "missing", "c"], 1)]:
@@ -163,17 +163,18 @@ class PullWrapper(unittest.TestCase):
     def test_engine_check_pins_the_bootstrap_engine_image_and_needs_a_container(self):
         check = (HERE / "pull-engine-check.sh").read_text()
         pin = re.search(r"^ENGINE_IMAGE='[^']*@(sha256:[0-9a-f]{64})'$",
-                        (HERE.parents[1] / "ops/worker/bootstrap.sh").read_text(), re.M)
+                        (HERE.parents[1] / "ops/worker/bootstrap.sh").read_text(), re.MULTILINE)
         self.assertIsNotNone(pin)
         self.assertEqual(re.findall(r"sha256:[0-9a-f]{64}", check), [pin.group(1)])
         script = ["/bin/bash", HERE / "pull-engine-check.sh"]
-        result = subprocess.run(script, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        result = subprocess.run(script, capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("engine container name", result.stderr)
         for mounts, code in [("1 2 0:1 / / rw - ext4 /dev/vda1 rw\n", 0),
                              ("1 2 0:1 / / rw - ext4 /dev/vda1 rw\n3 1 0:2 / /x rw - virtiofs m rw\n", 1), ("", 1)]:
             with self.subTest(mounts=mounts):
-                result = subprocess.run([*script, "--check-mounts"], input=mounts, capture_output=True, text=True)
+                result = subprocess.run([*script, "--check-mounts"], input=mounts, capture_output=True, text=True,
+                                        check=False)
                 self.assertEqual(result.returncode, code)
 
     def test_wrapper_rejects_bad_arguments_before_reading_credentials(self):
@@ -189,7 +190,7 @@ class PullWrapper(unittest.TestCase):
                 if url:
                     (root / "controller-url").write_text("https://controller.example.ts.net")
                 result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", *argv], capture_output=True,
-                                        env={"HOME": str(self.work / "home"), "PATH": "/usr/bin:/bin"})
+                                        env={"HOME": str(self.work / "home"), "PATH": "/usr/bin:/bin"}, check=False)
                 self.assertEqual(result.returncode, 2 if url else 1, result.stderr)
 
     @staticmethod
@@ -209,7 +210,7 @@ class PullWrapper(unittest.TestCase):
 
     def cleanup_keychain(self, keychain):
         own = self.forget_keychain(keychain)
-        subprocess.run(["/usr/bin/security", "delete-keychain", str(keychain)], capture_output=True)
+        subprocess.run(["/usr/bin/security", "delete-keychain", str(keychain)], capture_output=True, check=False)
         self.assertFalse(own & set(self.search_list()))
 
     def test_wrapper_runs_job_commands_with_the_fixed_agent_configuration(self):
@@ -248,14 +249,14 @@ class PullWrapper(unittest.TestCase):
             with self.subTest(argv=argv):
                 out.unlink(missing_ok=True)
                 result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", "--agent", "macos", *argv],
-                                        capture_output=True, env=env)
+                                        capture_output=True, env=env, check=False)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(out.read_text().splitlines(), [*fixed, *expected, *tail])
         subprocess.run(["/usr/bin/security", "add-generic-password", "-s", "dev.buildpool.ohio.aws.submit", "-a", user,
                         "-w", "aws-secret", str(keychain)], check=True, capture_output=True)
         out.unlink(missing_ok=True)
         result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", "--agent", "aws", "logs", "7"],
-                                capture_output=True, env=env)
+                                capture_output=True, env=env, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(out.read_text().splitlines(), [*fixed[:3], str(root / "aws/worker.toml"), "--state-dir",
                                                        str(root / "aws/state"), *fixed[6:], "logs", "--pull", "7",
@@ -272,7 +273,7 @@ class PullWrapper(unittest.TestCase):
             with self.subTest(argv=argv):
                 out.unlink(missing_ok=True)
                 result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", "--agent", "macos", *argv],
-                                        capture_output=True, env=bare_env)
+                                        capture_output=True, env=bare_env, check=False)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 lines = out.read_text().splitlines()
                 self.assertEqual(lines[-len(expected) - 2:], [*expected, "token=", "server=unset"])
@@ -280,7 +281,7 @@ class PullWrapper(unittest.TestCase):
             with self.subTest(argv=argv):
                 out.unlink(missing_ok=True)
                 result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", "--agent", "macos", *argv],
-                                        capture_output=True, env=bare_env)
+                                        capture_output=True, env=bare_env, check=False)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(out.exists(), "a Keychain failure must not exec the CLI")
         for command in ("logs", "watch", "cancel"):
@@ -289,7 +290,7 @@ class PullWrapper(unittest.TestCase):
                 with self.subTest(command=command, option=option):
                     out.unlink(missing_ok=True)
                     result = subprocess.run(["/bin/bash", HERE / "pull-agent.sh", "--agent", "macos", command,
-                                             *option, "7"], capture_output=True, env=env)
+                                             *option, "7"], capture_output=True, env=env, check=False)
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertFalse(out.exists())
 
