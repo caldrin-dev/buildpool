@@ -61,6 +61,31 @@ fn mac_success_does_not_make_an_unobserved_aws_inventory_complete() {
     );
 }
 
+#[tokio::test]
+async fn a_config_without_aws_reports_aws_as_not_configured() {
+    const CONFIG: &str = r#"default_platform = "linux/amd64"
+[[workers]]
+name = "engine"
+provider = "mac"
+platform = "linux/amd64"
+slots = 1
+engine = "tcp://127.0.0.1:1""#;
+    let dir = tempfile::tempdir().unwrap();
+    let database = Database::open(&dir.path().join("controller.sqlite"), CONFIG).unwrap();
+    let observer = ObserverTelemetry::default();
+    let at_ms = now();
+    // AWS was observed before it was removed from the config.
+    observer.publish(aws_poll(Some(at_ms), true, Vec::new(), &[]), None);
+    observer
+        .update(&database, &mut None, &mut Mac::default())
+        .await;
+    let view = serde_json::to_value(observer.view(at_ms - 10_000, at_ms)).unwrap();
+    assert_eq!(
+        view["aws_inventory"],
+        json!({"configured": false, "observed_ms": null, "complete": false})
+    );
+}
+
 #[test]
 fn partial_inventories_keep_known_spend_without_bridging_failed_observations() {
     let observer = ObserverTelemetry::default();

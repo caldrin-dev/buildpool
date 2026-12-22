@@ -67,6 +67,29 @@ async fn a_failed_execution_carries_how_its_attempt_ended() {
 }
 
 #[tokio::test]
+async fn history_reports_whether_a_job_forced_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(Config::parse(CONFIG).unwrap(), dir.path(), "dagger".into()).unwrap();
+    // Cancelled before it connects, so no engine is needed for an attempt.
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    for fresh in [true, false] {
+        let options = RunOptions::default();
+        let ticket = Ticket::new(dir.path(), pool.request(&options)).unwrap();
+        let mut job = job(dir.path(), Network::None {}, Network::None {});
+        job.fresh = fresh;
+        let run = pool.run_ticket(job, options, &ticket, &cancelled, None);
+        assert!(run.await.is_err());
+        let history = pool.history(Duration::from_secs(3600)).unwrap();
+        let attempt = history
+            .iter()
+            .find(|attempt| attempt.job == ticket.id)
+            .unwrap();
+        assert_eq!(attempt.timing.forced_execution, fresh);
+    }
+}
+
+#[tokio::test]
 async fn an_unreachable_engine_on_a_reserved_slot_is_an_infrastructure_failure() {
     use crate::ended::outcome_of;
     let dir = tempfile::tempdir().unwrap();
