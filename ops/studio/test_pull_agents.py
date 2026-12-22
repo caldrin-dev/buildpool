@@ -27,19 +27,21 @@ class Launchd:
     `delay` more print calls, or never for a label in `stuck`; bootout or print
     of a label that is not loaded exits 113 (ESRCH); print of a label in
     `broken` exits 5; bootstrap of a loaded label or one in `refuse` exits 5,
-    and one in `hang` times out. The clock advances only by sleep()."""
+    and one in `hang` times out. Every bootstrap must have a timeout. The clock advances only by sleep()."""
 
     def __init__(self):
         self.loaded, self.stuck, self.refuse, self.broken, self.hang = set(), set(), set(), set(), set()
         self.pending, self.delay, self.now, self.calls = {}, 2, 0.0, []
 
-    def __call__(self, argv, check=False, text=False, **_):
+    def __call__(self, argv, check=False, text=False, timeout=None, **_):
         argv = [str(a) for a in argv]
         self.calls.append(argv)
         verb, target = argv[1], argv[-1]
         label = Path(target).stem if verb == "bootstrap" else target.rsplit("/", 1)[-1]
         code = 0
         if verb == "bootstrap":
+            if timeout is None:
+                raise AssertionError(f"bootstrap of {label} without a timeout can hang with slot locks held")
             if label in self.hang:
                 raise subprocess.TimeoutExpired(argv, 30)
             code = 5 if label in self.refuse or label in self.loaded else 0

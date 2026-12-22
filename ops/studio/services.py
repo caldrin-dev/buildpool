@@ -49,6 +49,11 @@ def retired():
         return False
 
 
+def controller_database(gone):
+    """The controller's database for the pull agents, or None once it is retired: nothing serves its workers."""
+    return None if gone else DB
+
+
 def scheduled_backup():
     """Take a snapshot, or keep the last ones as they are once the controller is retired."""
     if retired():
@@ -236,7 +241,7 @@ def health():
             stdout=subprocess.DEVNULL)
     # Pull-agent state fails a check, never the health run.
     try:
-        checks.update(pull_agents.checks(AGENTS, dagger_query, DB))
+        checks.update(pull_agents.checks(AGENTS, dagger_query, controller_database(gone)))
     except Exception as exc:
         def pull_agents_failed(reason=f"cannot list the pull agents: {exc}"):
             raise RuntimeError(reason)
@@ -316,7 +321,7 @@ def agent(task, arguments, interval=None, extra=None, restart=True, hold=nullcon
             # Wait for launchd to unload the old job: bootstrapping over it fails.
             pull_agents.stop(label, plist)
         pull_agents.write(plist, plistlib.dumps(spec), 0o600)
-        subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
+        subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True, timeout=30)
 
 
 def refresh_worker_scripts(source, base):
@@ -383,12 +388,13 @@ url = "http://127.0.0.1:7347"
 token_env = "BUILDPOOL_STUDIO_OBSERVER"
 ''')
     failed = False
-    try:
-        refresh_controller_script(Path(__file__).resolve().parent, BASE, AGENTS)
-    except pull_agents.ERRORS as exc:
-        print(f"run-controller.sh: error, left as it is: {exc}")
-        failed = True
     gone = retired()
+    if not gone:
+        try:
+            refresh_controller_script(Path(__file__).resolve().parent, BASE, AGENTS)
+        except pull_agents.ERRORS as exc:
+            print(f"run-controller.sh: error, left as it is: {exc}")
+            failed = True
     if gone:
         print("No Studio controller is installed: removing its console and backup agents, keeping its snapshots")
     for task, interval in [("console", None), ("backup", 86400), ("health", 300)]:
@@ -409,7 +415,7 @@ token_env = "BUILDPOOL_STUDIO_OBSERVER"
                 time.sleep(1)
     pull = pull_agents.install(
         lambda task, arguments, extra, hold: agent(task, arguments, extra=extra, restart=False, hold=hold),
-        AGENTS, DB, Path(__file__).resolve().parent)
+        AGENTS, controller_database(gone), Path(__file__).resolve().parent)
     return int(failed or bool(pull))
 
 

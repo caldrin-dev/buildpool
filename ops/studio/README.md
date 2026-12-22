@@ -99,6 +99,8 @@ backup LaunchAgents and keeps the snapshots. From then on
   `"controller": "retired"` in `health.json`. It goes on checking the Linux
   engine while `dev.buildpool.worker` is installed, the Tart base and the pull
   agents;
+- the workers still listed in the old controller database no longer hold a pull
+  agent, and install leaves `run-controller.sh` as it is;
 - `services.py backup` takes no snapshot and exits zero, so the last snapshots
   are never rotated out.
 

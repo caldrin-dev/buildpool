@@ -175,8 +175,9 @@ def proxy(value):
 def studio_workers(database, wanted):
     """Names of the Studio controller's workers for which wanted(worker) holds.
 
-    None without a database; ValueError when it cannot be read."""
-    if not database.exists():
+    None without a database, which the caller passes as None once the controller
+    is retired; ValueError when it cannot be read."""
+    if database is None or not database.exists():
         return None
     try:
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
