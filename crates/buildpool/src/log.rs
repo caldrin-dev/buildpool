@@ -133,6 +133,7 @@ impl Failures {
     }
 
     /// End an outage without a line, for work that stopped being attempted.
+    #[cfg(feature = "engine")]
     pub(crate) fn forget(&mut self) {
         self.outage = None;
     }

@@ -154,6 +154,7 @@ fn messages_that_always_differ_in_words_cannot_fill_the_log() {
     assert_eq!(retry.taken().len(), 1);
 }
 
+#[cfg(feature = "engine")]
 #[test]
 fn an_outage_can_end_without_a_line() {
     let mut retry = Loop::new();
