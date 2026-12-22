@@ -242,15 +242,18 @@ async fn run(
     };
     eprintln!("buildpool: controller listening on {address}");
     // Ending the controller's own jobs can outlast a pull lease, so agents can
-    // renew and complete theirs until that is done.
+    // renew and complete theirs until that is done. Their connections outlive
+    // this future too, so dropping it must also stop them.
     let pull_stop = CancellationToken::new();
+    let _pull_stop = pull_stop.clone().drop_guard();
     let own = async {
         let ended = tokio::join!(http, background(state.clone()));
         pull_stop.cancel();
         ended
     };
     let agents = pull::serve(state.clone(), outbound, pull_stop.clone());
-    let ((http, background), worker_http) = tokio::join!(own, agents);
+    let expiry = scheduler::expire_while_stopping(&state, &pull_stop);
+    let ((http, background), worker_http, ()) = tokio::join!(own, agents, expiry);
     signal.abort();
     state.database.finish().await;
     background?;

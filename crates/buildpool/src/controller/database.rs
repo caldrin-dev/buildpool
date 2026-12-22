@@ -239,7 +239,7 @@ impl Database {
             [initial_config],
         )?;
         tx.execute("INSERT OR IGNORE INTO config_history(version,toml,created_ms) SELECT version,toml,?1 FROM config WHERE id=1", [timestamp_ms(now_ms())])?;
-        pull::restart(&tx, now_ms())?;
+        pull::restart(&tx, now_ms(), pull::since_boot_ms()?)?;
         let interrupted = {
             let mut stmt = tx.prepare(&format!(
                 "SELECT id,status FROM jobs WHERE status IN ('scheduling','running','cancelling')

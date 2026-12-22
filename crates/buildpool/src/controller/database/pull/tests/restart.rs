@@ -3,6 +3,8 @@ use super::*;
 use crate::controller::StartupPause;
 use std::{os::unix::fs::MetadataExt, path::Path};
 
+mod repeated;
+
 const EC2: &str = "ec2-i-0123456789abcdef0";
 
 #[derive(Clone, Copy, Debug)]
