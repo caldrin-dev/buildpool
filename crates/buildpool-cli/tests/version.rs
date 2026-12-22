@@ -5,16 +5,14 @@ use std::process::Command;
 
 #[path = "../checkout.rs"]
 mod checkout;
+mod common;
 
 use checkout::checkout;
 
 // ops/studio/binary_version.py parses this line.
 #[test]
 fn version_is_the_crate_version_and_the_commit_of_a_checkout() {
-    let output = Command::new(env!("CARGO_BIN_EXE_buildpool"))
-        .arg("--version")
-        .output()
-        .unwrap();
+    let output = common::buildpool().arg("--version").output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let suffix = checkout(Path::new(env!("CARGO_MANIFEST_DIR")))
         .map_or_else(String::new, |found| format!(" ({})", found.commit));
