@@ -15,6 +15,7 @@ use anyhow::{Result, anyhow, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 mod remote;
 #[cfg(test)]
@@ -22,6 +23,26 @@ mod tests;
 
 pub(crate) use remote::Offer;
 pub(super) use remote::{migrate, pending_remote};
+
+/// What a poll must still satisfy once it holds the database.
+pub(crate) struct Admission {
+    /// The most jobs the controller runs at once.
+    pub(crate) limit: usize,
+    /// Cancelled once nobody waits for the poll's answer. A job claimed for such a poll would
+    /// hold its slot until the lease expired and then end interrupted, so the poll does nothing.
+    pub(crate) caller_gone: CancellationToken,
+}
+
+#[cfg(test)]
+impl Admission {
+    /// A poll whose caller waits for the answer.
+    pub(crate) fn open(limit: usize) -> Self {
+        Self {
+            limit,
+            caller_gone: CancellationToken::new(),
+        }
+    }
+}
 
 // Keep the lease identity after release. A fresh, authenticated poll with a
 // new session attests that the agent has cleaned and locked the physical slot.
@@ -182,10 +203,13 @@ impl Database {
         &self,
         worker: &str,
         poll: &Poll,
-        limit: usize,
+        admission: Admission,
         clock: impl FnOnce() -> u64,
     ) -> Result<Option<Lease>> {
         let (lease, changed) = self.timed_transaction(clock, |tx, now| {
+            if admission.caller_gone.is_cancelled() {
+                return Ok((None, false));
+            }
             let seen: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM pull_jobs WHERE worker=?1 AND session=?2)",
                 params![worker, poll.session],
@@ -194,7 +218,7 @@ impl Database {
             if seen {
                 return Ok((replay(tx, worker, poll, now)?, false));
             }
-            if !admission_available(tx, limit)? || blocked(tx, worker, poll.slot)? {
+            if !admission_available(tx, admission.limit)? || blocked(tx, worker, poll.slot)? {
                 return Ok((None, false));
             }
             let Some((id, ticket)) = oldest(tx, worker, &poll.platform, now, false)? else {

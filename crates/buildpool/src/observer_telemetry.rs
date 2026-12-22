@@ -199,7 +199,7 @@ impl ObserverTelemetry {
         result
     }
 
-    pub(crate) async fn run(&self, db: Database, shutdown: CancellationToken) {
+    pub(crate) async fn run(&self, db: &Database, shutdown: CancellationToken) {
         if let Ok(Some(saved)) = db.state(COST_KEY)
             && let Ok(usage) = serde_json::from_slice(&saved)
             && let Ok(mut cache) = self.cache.write()
@@ -217,7 +217,7 @@ impl ObserverTelemetry {
             }
             tokio::select! {
                 () = shutdown.cancelled() => return,
-                () = self.update(&db, &mut cloud, &mut mac) => {}
+                () = self.update(db, &mut cloud, &mut mac) => {}
             }
         }
     }

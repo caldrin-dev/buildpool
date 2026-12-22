@@ -39,18 +39,27 @@ pub(super) async fn lookup(
     State(state): State<App>,
     Path(key): Path<String>,
 ) -> ApiResult<Json<Option<JobView>>> {
-    Ok(Json(state.database.submission_by_key(path_key(&key)?)?))
+    state
+        .database
+        .run(move |db| Ok(Json(db.submission_by_key(path_key(&key)?)?)))
+        .await
 }
 
 pub(super) async fn cancel(
     State(state): State<App>,
     Path(key): Path<String>,
 ) -> ApiResult<Json<Option<JobView>>> {
-    let job = state.database.cancel_submission(path_key(&key)?)?;
-    if let Some(job) = &job {
-        signal_cancellation(&state, job)?;
-    }
-    Ok(Json(job))
+    let app = state.clone();
+    state
+        .database
+        .run(move |db| {
+            let job = db.cancel_submission(path_key(&key)?)?;
+            if let Some(job) = &job {
+                signal_cancellation(&app, job)?;
+            }
+            Ok(Json(job))
+        })
+        .await
 }
 
 pub(super) async fn submit_keyed(
@@ -73,7 +82,7 @@ pub(super) async fn submit_storage_keyed(
 }
 
 async fn enqueue_keyed<T: serde::de::DeserializeOwned>(
-    state: &StateData,
+    state: &App,
     headers: &HeaderMap,
     body: Bytes,
     kind: &str,
@@ -91,7 +100,14 @@ async fn enqueue_keyed<T: serde::de::DeserializeOwned>(
         ));
     }
     let key = key(headers, kind, &body)?;
-    match state.database.submission(&key)? {
+    let (key, replay) = state
+        .database
+        .run(move |db| {
+            let replay = db.submission(&key)?;
+            anyhow::Ok((key, replay))
+        })
+        .await?;
+    match replay {
         Replay::Accepted(job) => return Ok((StatusCode::OK, Json(job))),
         Replay::Conflict => return Err(conflict()),
         Replay::Cancelled => return Err(cancelled()),
@@ -164,25 +180,27 @@ fn cancelled() -> ApiError {
 }
 
 async fn enqueue(
-    state: &StateData,
+    state: &App,
     mut spec: StoredSubmission,
     key: Option<SubmissionKey>,
 ) -> ApiResult<(StatusCode, Json<JobView>)> {
-    let pool = state.pool.read().await;
-    pool.apply_queue_policy(&mut spec.options);
-    prepare(state, &pool, &mut spec).map_err(invalid)?;
-    let request = pool.request(&spec.options);
-    if let Some(key) = key {
-        match state.database.enqueue_keyed(&spec, &request, &key)? {
-            Enqueue::Created(job) => Ok((StatusCode::ACCEPTED, Json(job))),
-            Enqueue::Existing(job) => Ok((StatusCode::OK, Json(job))),
-            Enqueue::Conflict => Err(conflict()),
-            Enqueue::Cancelled => Err(cancelled()),
-        }
-    } else {
-        Ok((
-            StatusCode::ACCEPTED,
-            Json(state.database.enqueue(&spec, &request)?),
-        ))
-    }
+    let pool = state.current_pool().await;
+    let app = state.clone();
+    state
+        .database
+        .run(move |db| {
+            pool.apply_queue_policy(&mut spec.options);
+            prepare(&app, db, &pool, &mut spec).map_err(invalid)?;
+            let request = pool.request(&spec.options);
+            let Some(key) = key else {
+                return Ok((StatusCode::ACCEPTED, Json(db.enqueue(&spec, &request)?)));
+            };
+            match db.enqueue_keyed(&spec, &request, &key)? {
+                Enqueue::Created(job) => Ok((StatusCode::ACCEPTED, Json(job))),
+                Enqueue::Existing(job) => Ok((StatusCode::OK, Json(job))),
+                Enqueue::Conflict => Err(conflict()),
+                Enqueue::Cancelled => Err(cancelled()),
+            }
+        })
+        .await
 }

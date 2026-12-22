@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     Provider,
     config::{Config, Worker},
+    controller::Admission,
     fleet::{Candidate, FleetMembership, Target},
 };
 use std::{num::NonZeroU16, path::Path};
@@ -311,7 +312,14 @@ fn leased(database: &crate::controller::Database) -> crate::controller::pull::Le
         remote: true,
     };
     database
-        .claim_remote_pull(worker, 1, &poll, 8, Some((job, &[offer][..])), now_ms)
+        .claim_remote_pull(
+            worker,
+            1,
+            &poll,
+            Admission::open(8),
+            Some((job, &[offer][..])),
+            now_ms,
+        )
         .unwrap()
         .unwrap()
 }

@@ -48,9 +48,15 @@ async fn capabilities(
     Path(fleet): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     validate_name(&fleet)?;
-    let pool = state.pool.read().await;
+    let pool = state.current_pool().await;
     let (name, group) = pool.fleet_group(&fleet).await?.ok_or_else(unknown)?;
-    if state.database.fleet_runtime_status(&name)?.is_none() || !group.counts_instances {
+    if state
+        .database
+        .run(move |db| db.fleet_runtime_status(&name))
+        .await?
+        .is_none()
+        || !group.counts_instances
+    {
         return Err(unknown());
     }
     Ok(Json(serde_json::json!({
@@ -72,16 +78,16 @@ async fn capacity(
 ) -> ApiResult<Json<serde_json::Value>> {
     validate_name(&fleet)?;
     let Json(request) = input.map_err(rejected)?;
-    let pool = state.pool.read().await;
+    let pool = state.current_pool().await;
     let maximum = pool.fleet_capacity_limit(&fleet).ok_or_else(unknown)?;
     let (name, group) = pool.fleet_group(&fleet).await?.ok_or_else(unknown)?;
-    let reserved = state.database.reserve_fleet_capacity(
-        &name,
-        generation,
-        request.reserve,
-        &group,
-        maximum,
-    )?;
+    let reserved = state
+        .database
+        .run(move |db| {
+            let _pool = pool;
+            db.reserve_fleet_capacity(&name, generation, request.reserve, &group, maximum)
+        })
+        .await?;
     Ok(Json(
         serde_json::json!({"generation":generation,"reserved":reserved}),
     ))
@@ -109,14 +115,18 @@ async fn retirement_status(
     if !instance_id(&instance) {
         return Err(invalid("invalid fleet retirement instance ID"));
     }
-    let pool = state.pool.read().await;
-    let group = pool.fleet_group_name(&fleet).ok_or_else(unknown)?;
-    let rejected = state.database.fleet_retirement_rejected(
-        group,
-        generation,
-        &instance,
-        query.worker_generation,
-    )?;
+    let pool = state.current_pool().await;
+    let group = pool
+        .fleet_group_name(&fleet)
+        .ok_or_else(unknown)?
+        .to_owned();
+    let retiring = instance.clone();
+    let rejected = state
+        .database
+        .run(move |db| {
+            db.fleet_retirement_rejected(&group, generation, &retiring, query.worker_generation)
+        })
+        .await?;
     Ok(Json(serde_json::json!({
         "generation": generation,
         "instance_id": instance,
@@ -135,18 +145,25 @@ async fn retirement(
     if !instance_id(&instance) || !instance_id(&request.spare_instance_id) {
         return Err(invalid("invalid fleet retirement instance ID"));
     }
-    let pool = state.pool.read().await;
+    let pool = state.current_pool().await;
     let maximum = pool.fleet_capacity_limit(&fleet).ok_or_else(unknown)?;
     let (name, group) = pool.fleet_group(&fleet).await?.ok_or_else(unknown)?;
+    let retiring = instance.clone();
     let requested = group.desired <= maximum
-        && state.database.request_fleet_retirement(
-            &name,
-            generation,
-            &group,
-            &instance,
-            request.worker_generation,
-            &request.spare_instance_id,
-        )?;
+        && state
+            .database
+            .run(move |db| {
+                let _pool = pool;
+                db.request_fleet_retirement(
+                    &name,
+                    generation,
+                    &group,
+                    &retiring,
+                    request.worker_generation,
+                    &request.spare_instance_id,
+                )
+            })
+            .await?;
     Ok(Json(serde_json::json!({
         "generation":generation, "instance_id":instance, "retirement_requested":requested
     })))
@@ -157,9 +174,17 @@ async fn status(
     Path(fleet): Path<String>,
 ) -> ApiResult<Json<Option<FleetRuntimeStatus>>> {
     validate_name(&fleet)?;
-    let pool = state.pool.read().await;
-    let group = pool.fleet_group_name(&fleet).ok_or_else(unknown)?;
-    Ok(Json(state.database.fleet_runtime_status(group)?))
+    let pool = state.current_pool().await;
+    let group = pool
+        .fleet_group_name(&fleet)
+        .ok_or_else(unknown)?
+        .to_owned();
+    Ok(Json(
+        state
+            .database
+            .run(move |db| db.fleet_runtime_status(&group))
+            .await?,
+    ))
 }
 
 async fn begin(
@@ -178,11 +203,15 @@ async fn begin(
             ));
         }
     }
-    let pool = state.pool.read().await;
+    let pool = state.current_pool().await;
     let (name, group) = pool.fleet_group(&fleet).await?.ok_or_else(unknown)?;
     state
         .database
-        .start_fleet_runtime(&name, generation, &plan, &group.members)?
+        .run(move |db| {
+            let _pool = pool;
+            db.start_fleet_runtime(&name, generation, &plan, &group.members)
+        })
+        .await?
         .map(Json)
         .ok_or_else(conflict)
 }
@@ -200,15 +229,22 @@ async fn finish(
 ) -> ApiResult<Json<FleetRuntimeStatus>> {
     validate_name(&fleet)?;
     let Json(input) = input.map_err(rejected)?;
-    let pool = state.pool.read().await;
-    let group = pool.fleet_group_name(&fleet).ok_or_else(unknown)?;
+    let pool = state.current_pool().await;
+    let group = pool
+        .fleet_group_name(&fleet)
+        .ok_or_else(unknown)?
+        .to_owned();
     state
         .database
-        .settle_fleet_runtime(
-            group,
-            generation,
-            input.outcome == WorkerRuntimeOutcome::Activate,
-        )?
+        .run(move |db| {
+            let _pool = pool;
+            db.settle_fleet_runtime(
+                &group,
+                generation,
+                input.outcome == WorkerRuntimeOutcome::Activate,
+            )
+        })
+        .await?
         .map(Json)
         .ok_or_else(conflict)
 }
@@ -231,20 +267,28 @@ async fn approve(
     }
     let Json(proof) = input.map_err(rejected)?;
     validate_digest(&proof.observed_runtime_sha256)?;
-    let pool = state.pool.read().await;
+    let pool = state.current_pool().await;
     let (name, group) = pool.fleet_group(&fleet).await?.ok_or_else(unknown)?;
     let member = group
         .members
         .iter()
         .find(|member| member.id == instance)
+        .cloned()
         .ok_or_else(unknown)?;
-    if !state.database.approve_fleet_member(
-        &name,
-        generation,
-        member,
-        &proof.launch_template,
-        &proof.observed_runtime_sha256,
-    )? {
+    if !state
+        .database
+        .run(move |db| {
+            let _pool = pool;
+            db.approve_fleet_member(
+                &name,
+                generation,
+                &member,
+                &proof.launch_template,
+                &proof.observed_runtime_sha256,
+            )
+        })
+        .await?
+    {
         return Err(conflict());
     }
     Ok(StatusCode::NO_CONTENT)
