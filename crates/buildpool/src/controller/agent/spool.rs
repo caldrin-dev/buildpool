@@ -11,7 +11,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitStatus},
 };
 use tempfile::{NamedTempFile, TempDir};
 
@@ -164,17 +164,49 @@ fn copy_tree(source: &Path, target: &Path, rules: &[String]) -> Result<()> {
     let mut path = source.as_os_str().to_owned();
     path.push("/");
     fs::create_dir(target)?;
-    let status = Command::new("rsync")
+    let output = Command::new("rsync")
         .env_clear()
         .args(["--recursive", "--links", "--perms", "--times"])
         .args(rules.iter().map(|r| format!("--exclude={r}")))
         .arg("--")
         .arg(path)
         .arg(target)
-        .status()?;
-    ensure!(status.success(), "snapshot failed");
+        .output()
+        .context("running rsync")?;
+    if !output.status.success() {
+        bail!(snapshot_failure(output.status, &output.stderr));
+    }
     Ok(())
 }
+
+/// How much of rsync's stderr an error repeats. It names files, one or more
+/// lines for each that failed, but never holds their contents.
+const MAX_STDERR: usize = 1024;
+
+/// Describes a failed copy by rsync's exit status, or the signal that ended
+/// it, and the start of its stderr, where the first failure is.
+fn snapshot_failure(status: ExitStatus, stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    // A file name may hold terminal control characters.
+    let text = text
+        .trim()
+        .replace(|c: char| c.is_control() && c != '\n', "?");
+    let shown = &text[..text.floor_char_boundary(MAX_STDERR)];
+    let cut = if shown.len() < text.len() {
+        " [truncated]"
+    } else {
+        ""
+    };
+    let shown = if shown.is_empty() {
+        "no error output"
+    } else {
+        shown
+    };
+    format!("snapshot failed: rsync ended with {status}: {shown}{cut}")
+}
+
+#[cfg(test)]
+mod tests;
 
 fn digest(directory: &Path, manifest: &[u8]) -> Result<String> {
     let mut hash = Sha256::new();
