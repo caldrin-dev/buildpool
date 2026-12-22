@@ -1,6 +1,7 @@
 //! Controller-only readiness for a pinned, local Linux VM. The verifier is
 //! provisioned by the operator, never by a submission or a config API call.
 use super::*;
+use crate::log::Failures;
 use serde::Deserialize;
 use std::{
     os::unix::fs::{FileTypeExt, MetadataExt},
@@ -171,20 +172,38 @@ impl Pool {
             let dagger = self.dagger.clone();
             let db = db.clone();
             tokio::spawn(async move {
+                let mut failures = Failures::new(
+                    format!("buildpool: {} readiness", monitor.worker.name),
+                    "unavailable",
+                );
                 loop {
                     let result = monitor.refresh(&dagger, &db).await;
-                    if let Err(error) = result {
+                    if result.is_err() {
                         monitor.status.lock().await.observe(None);
-                        eprintln!(
-                            "buildpool: {} readiness unavailable: {error:#}",
-                            monitor.worker.name
-                        );
+                    }
+                    let now = std::time::Instant::now();
+                    if let Some(line) = next_line(&mut failures, &result, now) {
+                        crate::log_line!("{line}");
                     }
                     sleep(CHECK_INTERVAL).await;
                 }
             })
         });
     }
+}
+
+/// The line a refresh adds to the log. A paused worker is not probed: that
+/// ends an outage without a line, so that the pause does not count into it.
+fn next_line(
+    failures: &mut Failures,
+    result: &Result<bool>,
+    now: std::time::Instant,
+) -> Option<String> {
+    if matches!(result, Ok(false)) {
+        failures.forget();
+        return None;
+    }
+    failures.next_line(result, now)
 }
 
 impl Monitor {
@@ -252,15 +271,16 @@ impl Monitor {
         .await
     }
 
-    async fn refresh(&self, dagger: &Path, db: &controller::AsyncDatabase) -> Result<()> {
+    /// Whether the worker was checked: `false` while maintenance pauses it.
+    async fn refresh(&self, dagger: &Path, db: &controller::AsyncDatabase) -> Result<bool> {
         if self.paused(db).await? {
             self.status.lock().await.observe(None);
-            return Ok(());
+            return Ok(false);
         }
         let revision = {
             let status = self.inspect().await?;
             if status.fresh(REFRESH) {
-                return Ok(());
+                return Ok(true);
             }
             status.revision
         };
@@ -285,9 +305,10 @@ impl Monitor {
         let mut status = self.inspect().await?;
         if self.paused(db).await? {
             status.observe(None);
-            return Ok(());
+            return Ok(false);
         }
-        status.publish(revision)
+        status.publish(revision)?;
+        Ok(true)
     }
 }
 
@@ -327,6 +348,17 @@ mod tests {
             assert!(status.publish(revision).is_err());
             assert!(!status.fresh(MAX_AGE));
         }
+    }
+
+    #[test]
+    fn a_pause_ends_an_outage_without_counting_as_one() {
+        let mut failures = Failures::new("readiness", "unavailable");
+        let now = std::time::Instant::now();
+        let failed = Err(anyhow::anyhow!("refused"));
+        assert!(next_line(&mut failures, &failed, now).is_some());
+        assert_eq!(next_line(&mut failures, &Ok(false), now), None);
+        let later = now + Duration::from_secs(36_000);
+        assert_eq!(next_line(&mut failures, &Ok(true), later), None);
     }
 
     #[test]
@@ -386,6 +418,32 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_paused_worker_is_not_reported_as_checked() {
+        let root = tempfile::tempdir().unwrap();
+        let contents = "default_platform = 'linux/arm64'\n[[workers]]\nname = 'studio'\n\
+                        platform = 'linux/arm64'\nprovider = 'mac'\nslots = 1\n\
+                        engine = 'unix:///tmp/studio.sock'\n";
+        let path = root.path().join("controller.sqlite");
+        let direct = controller::Database::open(&path, contents).unwrap();
+        let config = Config::parse(contents).unwrap();
+        let enrollment = Enrollment {
+            worker: "studio".into(),
+            engine: "unix:///tmp/studio.sock".into(),
+            command: vec!["/usr/bin/false".into()],
+        };
+        let ready = Readiness::enroll(&config, root.path(), enrollment).unwrap();
+        direct
+            .change_maintenance(std::num::NonZeroU32::MIN, true, 0)
+            .unwrap();
+        let database = controller::AsyncDatabase::new(direct);
+        let checked = ready
+            .monitor
+            .refresh(Path::new("/usr/bin/false"), &database)
+            .await;
+        assert!(!checked.unwrap());
     }
 
     #[tokio::test]

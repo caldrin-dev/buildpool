@@ -45,7 +45,7 @@ pub(super) struct EngineGate {
 
 impl EngineGate {
     pub(super) fn new(worker: &Worker) -> Self {
-        Self::with_sink(worker, Box::new(|line| eprintln!("{line}")))
+        Self::with_sink(worker, Box::new(|line| crate::log_line!("{line}")))
     }
 
     pub(super) fn with_sink(worker: &Worker, log: Sink) -> Self {

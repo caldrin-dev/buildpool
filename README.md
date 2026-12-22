@@ -175,8 +175,17 @@ buildpool --config studio.toml --state-dir "$state" run --pull --fresh --platfor
 ```
 
 Run one supervised worker per slot. Polls only claim work while the slot
-is locked locally. Renewals stop on cancellation or lease loss. If cleanup
-is uncertain, the slot stays quarantined. Verify the dedicated engine is
+is locked locally. Renewals stop on cancellation or lease loss. A worker renews
+the 30-second lease of its job every 5 seconds. When the controller does not
+answer or replies with a 5xx status, the worker logs it and retries every second.
+It stops the job 20 seconds after it sent the last accepted renewal, before the
+lease expires. A controller that restarts keeps the lease, so a job continues if
+the controller answers in time. The worker reports a finished job the same way, every second
+until its lease expires. After that the controller has interrupted the job, and
+the worker drops the report and polls for work again. It exits if the controller
+refuses its credential.
+
+If cleanup is uncertain, the slot stays quarantined. Verify the dedicated engine is
 idle and the old worker has exited before clearing its `.unclean` marker.
 Use the maintenance API with the name `pull:studio` to drain the example worker.
 
@@ -190,6 +199,15 @@ opens at most one engine connection per 5 seconds. Jobs already running keep
 their leases. Tart and leased AWS workers have no engine to probe before a
 lease exists, so they poll as before.
 
+The controller's and the agent's other retried work (reconciliation, Spot
+expiry, worker readiness, Tart slot locks) logs a failure when it starts, when
+its message changes, again after an hour while it lasts, and once when it
+succeeds, so even a short outage leaves two lines. A new kind of message is
+logged at once. Messages that differ only in words holding digits, such as
+ports or instance IDs, are one kind, limited to 8 lines an hour, and at most 32
+kinds are logged in an hour. A maintenance pause ends a readiness outage without
+a line.
+
 A leased AWS engine may still be starting when the lease arrives. The agent
 probes it about once a second, for up to 10 minutes, before it opens a session,
 and keeps renewing the lease meanwhile. The wait counts as `connection_ms` and
@@ -197,6 +215,14 @@ and keeps renewing the lease meanwhile. The wait counts as `connection_ms` and
 within about 5 seconds. If the engine stays silent, the job ends with outcome
 `infrastructure-error` and an error naming the worker. A wait ended by a Spot
 interruption or an expired lease loses its timing.
+
+When a command finishes, the agent gives its engine session up to 20 seconds to
+close and then reports the result, however the session closed. When a job on a
+leased engine ends without a command result, because it was cancelled, timed out
+or failed, its session gets 5 seconds. If it does not close cleanly in that
+time, the job's work may still run there. The agent then reports nothing, and
+the controller interrupts the job and frees the slot when the lease expires,
+within 30 seconds.
 
 Pull jobs require supported snapshot filters. A foreground job needs its live
 submitter; a detached or keyed job does not.
@@ -253,11 +279,13 @@ one JSON object on one line instead of the command's output (read that with
 with outcome `timeout`. The controller never runs a pull job a second time
 (Spot retries are for controller-run jobs), so resubmit an `interrupted` job
 yourself. A pull job is `interrupted` when its worker's lease lapses, the agent
-fences the attempt itself (a failed lease renewal, a clock jump or the agent
-stopping), or a leased Spot instance is reclaimed after its interruption notice
-reached the controller. If the lease was not renewed after a controller restart,
-`error` says so. A Spot engine that disappears before the notice is processed
-reports `infrastructure`.
+fences the attempt itself (a refused lease renewal, 20 seconds without an
+accepted one, a clock jump or the agent stopping), it had no result and its
+session on a leased engine did not close, or a leased Spot instance is reclaimed
+after its interruption notice reached the controller. If the lease was not
+renewed after a controller restart, `error` says so. A Spot engine that
+disappears before the notice is processed reports `infrastructure` if its
+session still closes, and `interrupted` otherwise.
 
 A command that ran but whose result this machine did not collect (the worker
 never recorded the completion, or publishing `--out` failed) reports
@@ -331,9 +359,10 @@ A restart without a drain ends the jobs the controller runs itself. It does not
 end pull jobs: their leases stay in the database, and an agent that reaches the
 new process in time can renew its lease or report its result. The agent or a
 foreground `run --pull` can still give up while the controller is away, and
-either one then ends its job. A v0.13.0 agent stops its job at the first renewal
-that fails, and a v0.13.0 foreground submitter cancels its job after two failed
-status requests in a row. To let every job finish, drain first.
+either one then ends its job. An agent stops its job 20 seconds after it sent the
+last accepted renewal; a v0.13.0 agent stops it at the first renewal that fails.
+A v0.13.0 foreground submitter cancels its job after two failed status requests
+in a row. To let every job finish, drain first.
 
 The new process holds the slots of a job until its agent reports the end or the
 lease expires. That is 30 seconds from its start, whatever the clock says, or

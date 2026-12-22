@@ -1,6 +1,6 @@
 //! Builds a pool: from worker settings alone, from a config file, or for a
 //! controller.
-use super::{Pool, readiness, start, tart};
+use super::{Pool, close, readiness, start, tart};
 use crate::egress::{self, Egress};
 use crate::slots::Slots;
 use crate::source_files::SourceFiles;
@@ -25,6 +25,7 @@ impl Pool {
             aws: OnceCell::new(),
             tart: tart::Host::default(),
             start: start::Start::default(),
+            closing: close::Closing::default(),
         })
     }
 
@@ -32,6 +33,17 @@ impl Pool {
     #[cfg(test)]
     pub(crate) fn dial_leased_engines(&mut self, address: String) {
         self.start.dial = Some(address);
+    }
+
+    /// Give the session of a stopped job `stop` to close, and that of a
+    /// finished one `finished`.
+    #[cfg(test)]
+    pub(crate) fn limit_closing(
+        &mut self,
+        stop: std::time::Duration,
+        finished: std::time::Duration,
+    ) {
+        self.closing = close::Closing { stop, finished };
     }
 
     /// Point Tart work at a test home and binary instead of the host's.
@@ -81,7 +93,7 @@ impl Pool {
             match SourceFiles::new(workspace_root) {
                 Ok(cache) => Some(cache),
                 Err(error) => {
-                    eprintln!("buildpool: source file cache unavailable: {error:#}");
+                    crate::log_line!("buildpool: source file cache unavailable: {error:#}");
                     None
                 }
             }
@@ -100,6 +112,7 @@ impl Pool {
             aws: OnceCell::new(),
             tart: tart::Host::default(),
             start: start::Start::default(),
+            closing: close::Closing::default(),
         })
     }
 }

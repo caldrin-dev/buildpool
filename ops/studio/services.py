@@ -23,6 +23,7 @@ import urllib.request
 from contextlib import closing, nullcontext
 from pathlib import Path
 
+import binary_version
 import egress_trust
 import pull_agents
 import slot_locks
@@ -380,7 +381,7 @@ def install():
         path.mkdir(mode=0o700, exist_ok=True, parents=True)
     refresh_worker_scripts(Path(__file__).resolve().parent, BASE)
     # The health agent may start at any moment, so a module goes before the ones that import it.
-    for module in (egress_trust.__file__, slot_locks.__file__, pull_agents.__file__, __file__):
+    for module in (binary_version.__file__, egress_trust.__file__, slot_locks.__file__, pull_agents.__file__, __file__):
         shutil.copy2(module, ROOT)
     shutil.copy2(ui / "serve.py", ROOT)
     shutil.copytree(ui / "static", ROOT / "static", dirs_exist_ok=True)

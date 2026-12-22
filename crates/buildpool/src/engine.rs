@@ -1,7 +1,7 @@
 use crate::aws::{Aws, InstanceState, Tunnel};
 use crate::dagger::{self, Session, SourceSettings};
 use crate::egress::{self, Egress};
-use crate::ended::ended;
+use crate::ended::{Unclosed, ended};
 use crate::fleet::{self, Inventory, Target};
 use crate::queue::{Request, Ticket, milliseconds, now_ms};
 use crate::slots::{Slot, Slots};
@@ -24,11 +24,16 @@ use tokio_util::sync::CancellationToken;
 
 mod admission;
 mod authorization;
+mod close;
+#[cfg(test)]
+pub(crate) mod fake;
 mod readiness;
 mod remote;
 mod setup;
 mod start;
 mod tart;
+
+pub(crate) use close::SESSION_STOP;
 
 pub struct Pool {
     readiness: Option<readiness::Readiness>,
@@ -44,6 +49,8 @@ pub struct Pool {
     tart: tart::Host,
     /// How long a leased engine may take to start.
     start: start::Start,
+    /// How long a job's engine session may take to close.
+    closing: close::Closing,
 }
 
 /// One controller observation of managed AWS capacity.
@@ -368,17 +375,12 @@ impl Pool {
         );
         let slot = self.slots.try_acquire_number(worker, number)?;
         // A supervisor left by a previous agent may still be stopping its
-        // guest. Lease nothing until it releases the Tart slot. A lock that
-        // cannot be read counts as held, so the agent keeps serving.
-        if slot.is_some() && worker.platform == "darwin/arm64" {
-            match self.tart.slot_hold(worker, number) {
-                Ok(tart::Hold::Free) => {}
-                Ok(tart::Hold::Held { .. }) => return Ok(None),
-                Err(error) => {
-                    eprintln!("buildpool: treating Tart slot {number} as held: {error:#}");
-                    return Ok(None);
-                }
-            }
+        // guest. Lease nothing until it releases the Tart slot.
+        if slot.is_some()
+            && worker.platform == "darwin/arm64"
+            && !self.tart.slot_free(worker, number)
+        {
+            return Ok(None);
         }
         Ok(slot)
     }
@@ -415,7 +417,8 @@ impl Pool {
         };
         // Only a local VM keeps state across sessions. A leased AWS engine gets
         // a fresh Dagger session, as controller-run AWS jobs do.
-        let local_engine = worktree.is_some() && leased_target.is_none();
+        let leased = leased_target.is_some();
+        let local_engine = worktree.is_some() && !leased;
         let internal_paths = match &self.slots {
             Slots::Files(_) => Vec::new(),
             Slots::Sqlite(database) => database.internal_paths(),
@@ -588,17 +591,42 @@ impl Pool {
                 },
                 (Err(error), _) => Some(Ok(Err(error))),
             };
+            // The engine returns a result only once the command's container is
+            // gone and its output exported. Nothing of a pull job is left to
+            // stop then, so its result counts however the session closes, and
+            // even if the job is cancelled meanwhile.
+            let finished = worktree.is_some() && matches!(execution, Some(Ok(Ok(_))));
             if let Some(session) = session {
-                let stopped = timeout(Duration::from_secs(5), session.shutdown()).await;
-                if let Some(path) = quarantine {
-                    stopped.context("worker cleanup timed out")??;
-                    std::fs::remove_file(path)?;
+                let mut closed = self
+                    .closing
+                    .close(session.shutdown(), finished, cancel)
+                    .await;
+                if let (Ok(()), Some(path)) = (&closed, &quarantine) {
+                    closed = std::fs::remove_file(path).map_err(Into::into);
+                }
+                match closed {
+                    Err(error) if finished => eprintln!(
+                        "buildpool: job {}: reporting its result although its engine session \
+                         did not close: {error:#}",
+                        ticket.id
+                    ),
+                    // The marker stays and keeps the local slot closed.
+                    Err(error) if quarantine.is_some() => return Err(error),
+                    Err(error) if leased => {
+                        // The job's work may still run on the slot, so the
+                        // agent must not free it.
+                        if cancel.is_cancelled() {
+                            report.outcome = Outcome::Cancelled;
+                        }
+                        return Err(self.fail(ticket, report, span, error)).context(Unclosed);
+                    }
+                    _ => {}
                 }
             }
             drop(_tunnel);
             // A command result remains authoritative even if the worker
             // disappears just after returning it. Only a missing result can retry.
-            if cancel.is_cancelled() || execution.is_none() {
+            if (cancel.is_cancelled() && !finished) || execution.is_none() {
                 report.outcome = Outcome::Cancelled;
                 let error = anyhow::anyhow!("job cancelled");
                 return Err(self.fail(ticket, report, span, error));
@@ -715,7 +743,7 @@ impl Pool {
         attempt.finished_ms = now_ms();
         attempt.timing.total_ms = queued_ms.saturating_add(milliseconds(start.elapsed()));
         if let Err(error) = ticket.record(&attempt) {
-            eprintln!("buildpool: could not record job timing: {error:#}");
+            crate::log_line!("buildpool: could not record job timing: {error:#}");
         }
         attempt.timing
     }

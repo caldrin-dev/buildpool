@@ -21,6 +21,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from xml.parsers.expat import ExpatError
 
+import binary_version
 import egress_trust
 import slot_locks
 
@@ -574,27 +575,38 @@ def install(agent, agents, database, source, has_item=keychain_item):
     """Install the wrapper, one LaunchAgent per enrolled slot and the Linux agent's
     engine LaunchAgent; 1 when anything was left as it is.
 
+    While binary_version refuses the shared binary, install says why once, the
+    enrolled agents are held, and the wrapper and scripts that their jobs read
+    stay as they are. With no agent enrolled that is not a failure.
+
     agent(task, arguments, extra, hold) writes and loads dev.buildpool.<task>, and
     restarts one that runs with another plist inside the context hold() returns."""
     if not (ROOT / "buildpool").exists():
         print("Pull agents: skipped, no agent binary in", ROOT)
         return 0
-    WRAPPER.parent.mkdir(parents=True, exist_ok=True)
-    backup = ROOT / BACKUP / WRAPPER.name
-    if WRAPPER.exists() and not backup.exists() and "services.py install" not in WRAPPER.read_text():
-        backup.parent.mkdir(mode=0o700, exist_ok=True)
-        shutil.copy2(WRAPPER, backup)
-    # The wrapper goes first: a slot reads no script, and only the engine agent,
-    # which this install starts or restarts after the scripts are in place,
-    # reads guest-dns.sh and engine-check.sh. No older wrapper reads a newer script.
     url = CONTROLLER.encode()
     wrapper, guest_dns, engine_check = (
         (source / name).read_bytes() for name in ("pull-agent.sh", "guest-dns.sh", "pull-engine-check.sh"))
-    write(ROOT / "controller-url", url, 0o600)
-    write(WRAPPER, wrapper, 0o700)
-    write(ROOT / "guest-dns.sh", guest_dns, 0o600)
-    write(ROOT / "engine-check.sh", engine_check, 0o600)
+    outdated = binary_version.problem(ROOT / "buildpool")
+    if outdated:
+        print(f"Pull agent binary: {outdated}; the wrapper and scripts are not updated")
+    else:
+        WRAPPER.parent.mkdir(parents=True, exist_ok=True)
+        backup = ROOT / BACKUP / WRAPPER.name
+        if WRAPPER.exists() and not backup.exists() and "services.py install" not in WRAPPER.read_text():
+            backup.parent.mkdir(mode=0o700, exist_ok=True)
+            shutil.copy2(WRAPPER, backup)
+        # The wrapper goes first: a slot reads no script, and only the engine agent,
+        # which this install starts or restarts after the scripts are in place,
+        # reads guest-dns.sh and engine-check.sh. No older wrapper reads a newer script.
+        write(ROOT / "controller-url", url, 0o600)
+        write(WRAPPER, wrapper, 0o700)
+        write(ROOT / "guest-dns.sh", guest_dns, 0o600)
+        write(ROOT / "engine-check.sh", engine_check, 0o600)
     slots, skipped, held = plan(database, ROOT, has_item)
+    if outdated:
+        held.update(dict.fromkeys(slots, "waits for a usable binary"))
+        slots = {}
     installed, errors = owned(agents)
     retiring = False
     if "linux" in slots:
@@ -684,9 +696,11 @@ def check_egress(root=ROOT):
 
 
 def checks(agents, engine_probe, database, root=ROOT, alive=running):
-    """A health check per enrolled or installed pull-agent slot and bad plist, one per agent
-    for an invalid worker.toml or, for macOS, a Studio controller that can still run macOS jobs,
-    one for the trust in the Linux agent's egress key when it has one, and one for the Linux agent's engine, which all of its slots share."""
+    """A health check for the shared binary's version, one per enrolled or installed
+    pull-agent slot and bad plist, one per agent for an invalid worker.toml or, for
+    macOS, a Studio controller that can still run macOS jobs, one for the trust in
+    the Linux agent's egress key when it has one, and one for the Linux agent's
+    engine, which all of its slots share."""
     installed, bad = owned(agents)
     slots, found, problems = dict(installed), {}, {}
 
@@ -712,6 +726,13 @@ def checks(agents, engine_probe, database, root=ROOT, alive=running):
     for name, reasons in problems.items():
         if any(reasons):
             found["pull_" + name] = failing("; ".join(filter(None, reasons)))
+    # One binary serves every agent; without it, install skips them and their slot checks say what is down.
+    if (problems or slots) and (root / "buildpool").exists():
+        def binary():
+            reason = binary_version.problem(root / "buildpool")
+            if reason:
+                raise RuntimeError(reason)
+        found["pull_binary"] = binary
     for task, (name, slot) in slots.items():
         def probe(name=name, slot=slot):
             check(name, slot, agents, root, alive)
