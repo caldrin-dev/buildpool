@@ -77,6 +77,12 @@ pub(crate) struct Inventory {
 
 #[cfg(test)]
 impl Inventory {
+    /// A `refreshed_ms` no clock passes, so a slow machine cannot age the
+    /// fixture into a refresh from AWS.
+    pub(crate) const ALWAYS_CURRENT: u64 = u64::MAX;
+    /// A `refreshed_ms` in 1970, too old for every use of an inventory.
+    pub(crate) const ALWAYS_STALE: u64 = 1;
+
     /// An inventory of `config` that `cached` accepts.
     pub(crate) fn fixture(
         config: &AwsConfig,
@@ -371,7 +377,12 @@ pub(crate) fn cached(config: &AwsConfig, slots: &Slots) -> Result<Inventory> {
         .unwrap_or_default())
 }
 
-pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Result<Inventory> {
+/// Connects to AWS, by awaiting `aws`, only when the saved inventory is too old.
+pub(crate) async fn refresh(
+    config: &AwsConfig,
+    aws: impl Future<Output = &Aws>,
+    slots: &Slots,
+) -> Result<Inventory> {
     let cached = || cached(config, slots);
     let inventory = cached()?;
     if now_ms().saturating_sub(inventory.refreshed_ms) < 2_000 {
@@ -391,6 +402,7 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
         return Ok(previous);
     }
 
+    let aws = aws.await;
     let mut view = inspect(config, aws).await?;
     let problems = interruptions::apply(config, aws, slots, &mut view).await;
     log_changed_problems(&previous.problems, &problems);

@@ -1,3 +1,5 @@
+mod common;
+
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -7,7 +9,7 @@ use std::{
 };
 
 fn cli(url: &str) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_buildpool"));
+    let mut cmd = common::buildpool();
     cmd.env("BUILDPOOL_CI_SERVER", url)
         .env("BUILDPOOL_CI_TOKEN", "a".repeat(64))
         .arg("ci");

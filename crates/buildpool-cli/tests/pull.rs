@@ -1,4 +1,4 @@
-use std::process::Command;
+mod common;
 
 /// A pull command that cannot reach its job fails with the CLI's own exit
 /// code, not one a job could have returned.
@@ -13,7 +13,7 @@ fn pull_commands_report_a_missing_job_with_exit_code_125() {
         &["jobs", "cancel", "--pull", "7"],
         &["logs", "--pull", "7"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_buildpool"))
+        let output = common::buildpool()
             .arg("--state-dir")
             .arg(&state)
             .args(["--server", "http://127.0.0.1:9"])
