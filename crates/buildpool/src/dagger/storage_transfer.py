@@ -1,15 +1,15 @@
 """Trusted worker-side transport. The job only receives the checked-out tree."""
 
-from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
-from pathlib import Path
 import resource
 import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 MAX_PACK = 100 * 1024 * 1024
 MAX_TREE = 512 * 1024 * 1024

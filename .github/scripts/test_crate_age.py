@@ -60,7 +60,7 @@ class FakeLookup:
 
 
 OLD = NOW - timedelta(days=30)
-NEW = NOW - timedelta(days=3)
+NEW = NOW - timedelta(days=2)
 
 
 class RegistryCratesTest(unittest.TestCase):
@@ -182,28 +182,28 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(crate_age.check(base, head, "", lookup, NOW), [])
         self.assertEqual(lookup.calls, [Crate("bytes", "1.5.0"), Crate("serde", "1.0.1")])
 
-    def test_a_new_version_younger_than_7_days_fails(self) -> None:
-        """A crate added at a version published three days ago is refused, with its dates."""
+    def test_a_new_version_younger_than_3_days_fails(self) -> None:
+        """A crate added at a version published two days ago is refused, with its dates."""
         base = lockfile(("tokio", "1.0.0", CRATES_IO))
         head = lockfile(("tokio", "1.0.0", CRATES_IO), ("serde", "1.0.1", CRATES_IO))
         lookup = FakeLookup({Crate("serde", "1.0.1"): NEW})
         errors = crate_age.check(base, head, "", lookup, NOW)
         self.assertEqual(len(errors), 1)
         self.assertIn("serde 1.0.1", errors[0])
-        self.assertIn("2026-10-26", errors[0])
-        self.assertIn("2026-11-02", errors[0])
+        self.assertIn("2026-10-27", errors[0])
+        self.assertIn("2026-10-30", errors[0])
 
-    def test_a_changed_version_younger_than_7_days_fails(self) -> None:
+    def test_a_changed_version_younger_than_3_days_fails(self) -> None:
         """Changing an existing crate to a new version is checked like adding one."""
         base = lockfile(("serde", "1.0.0", CRATES_IO))
         head = lockfile(("serde", "1.0.1", CRATES_IO))
         lookup = FakeLookup({Crate("serde", "1.0.1"): NEW})
         self.assertEqual(len(crate_age.check(base, head, "", lookup, NOW)), 1)
 
-    def test_exactly_7_days_old_passes(self) -> None:
-        """The boundary is inclusive: 7 days old is old enough."""
+    def test_exactly_3_days_old_passes(self) -> None:
+        """The boundary is inclusive: 3 days old is old enough."""
         head = lockfile(("serde", "1.0.1", CRATES_IO))
-        lookup = FakeLookup({Crate("serde", "1.0.1"): NOW - timedelta(days=7)})
+        lookup = FakeLookup({Crate("serde", "1.0.1"): NOW - timedelta(days=3)})
         self.assertEqual(crate_age.check(lockfile(), head, "", lookup, NOW), [])
 
     def test_a_publish_date_in_the_future_fails(self) -> None:
@@ -405,7 +405,7 @@ class GitRepoTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
         # main() must never reach crates.io from these tests.
         # main() reads the real clock, so "young" has to be young by that clock, not by NOW.
-        young = datetime.now(UTC) - timedelta(days=3)
+        young = datetime.now(UTC) - timedelta(days=2)
         self.lookup = FakeLookup({Crate("webpki-root-certs", "1.0.10"): young})
         client = mock.patch.object(crate_age, "CratesIo", return_value=self.lookup)
         client.start()

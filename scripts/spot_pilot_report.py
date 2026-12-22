@@ -2,16 +2,14 @@
 """Evaluate two isolated Buildpool pilot cohorts from read-only snapshots."""
 
 import argparse
+import json
+import re
+import sqlite3
 from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-import json
 from pathlib import Path
-import re
-import sqlite3
-import sys
-
 
 MIN_SUCCEEDED = 100
 MIN_SAVINGS = Decimal("0.30")

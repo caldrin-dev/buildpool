@@ -1,13 +1,14 @@
 """Tests for the HTTP boundary and stale controller observations."""
 
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-from pathlib import Path
-from tempfile import TemporaryDirectory
 import sqlite3
 import threading
 import unittest
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -124,9 +125,11 @@ local_history="{database}"
             def log_message(self, *_args):
                 pass
 
-        with serving(ThreadingHTTPServer(("127.0.0.1", 0), ControllerStub)) as origin:
-            with self.assertRaisesRegex(ObservationError, "HTTP 302"):
-                fetch(Controller("Builds", origin, "observer-test"), "snapshot", 0, DAY_MS)
+        with (
+            serving(ThreadingHTTPServer(("127.0.0.1", 0), ControllerStub)) as origin,
+            self.assertRaisesRegex(ObservationError, "HTTP 302"),
+        ):
+            fetch(Controller("Builds", origin, "observer-test"), "snapshot", 0, DAY_MS)
         self.assertEqual(requests, [(f"/v1/observer/snapshot?from_ms=0&to_ms={DAY_MS}", "Bearer observer-test")])
 
     def test_stalled_controller_leaves_cached_and_new_windows_available(self):
@@ -148,7 +151,13 @@ local_history="{database}"
         worker.start()
         self.assertTrue(blocked.wait(0.5))
         original = observer.state(0, DAY_MS)["controllers"]
+        # The stalled request owns Builds' refresh too, so this one does not wait
+        # for it: ask until that refresh lands, while CI is still held.
+        deadline = monotonic() + 0.5
         current = observer.state(DAY_MS, 2 * DAY_MS)["controllers"]
+        while current[0]["snapshot"] is None and monotonic() < deadline:
+            sleep(0.001)
+            current = observer.state(DAY_MS, 2 * DAY_MS)["controllers"]
         self.assertTrue(all(item["status"] == "live" for item in original))
         self.assertEqual(current[0]["snapshot"], {"window": DAY_MS})
         self.assertEqual((current[1]["status"], current[1]["error"]), ("unavailable", "Connecting to controller"))

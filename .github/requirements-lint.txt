@@ -1,5 +1,6 @@
-# Lint tooling for .github/scripts, installed with --require-hashes in CI.
-# Hashes of the Linux x86_64 and arm64 and macOS wheels, for CI and local runs.
+# Lint tooling for the repository's Python and shell scripts, installed with
+# --require-hashes in CI. Hashes of the Linux and macOS wheels, for CI and local runs
+# (ShellCheck publishes no Linux arm64 wheel).
 ruff==0.17.7 \
     --hash=sha256:07883a843afd3bc75e484363c0ea6d32e983cd87e40c58601f7792c064a9e12e \
     --hash=sha256:21434120bed4413219f624dc04125ba422a9fc9bf4cf1213531b97f1197a3d10 \
@@ -19,3 +20,7 @@ ruff==0.17.7 \
     --hash=sha256:d2527c1c60390bea5673730609244654bec120c9360071ea1b1669b95302f884 \
     --hash=sha256:e0c44e4a0c62d8e14a33bae9858f95877c84eacc88caee8bc9e03a1bec3eb238 \
     --hash=sha256:f7719af6a816271e40e3b1744952a2864df20104a172b0cebb711cf4ba1bbb82
+shellcheck-py==0.12.0.1 \
+    --hash=sha256:31ffd1104e3855bcb4801325d499bc132128830dd45d32cb867885123b9aa0ef \
+    --hash=sha256:ba81508debf530849fbfdf0abb97490ca42a5a88b4bb46372dd38f1079096be5 \
+    --hash=sha256:f0c890c1a63ac690b570c3e84c8e9f4d37cf82dd0e8166c81ffd99287f9486c7

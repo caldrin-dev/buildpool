@@ -1,20 +1,19 @@
 """Fixture checks for the read-only pilot report and rollout gates."""
 
-from contextlib import closing
-from decimal import Decimal
 import json
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 import unittest
+from contextlib import closing
+from decimal import Decimal
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from spot_pilot_report import Cohort, aws_evidence, compare, p95
 
-
 ROOT = Path(__file__).resolve().parent.parent
-SCHEMA = (ROOT / "crates/buildpool/src/controller/database.rs").read_text().split(
+SCHEMA = (ROOT / "crates/buildpool/src/controller/database/schema.rs").read_text().split(
     'const SCHEMA: &str = r#"'
 )[1].split('"#;', 1)[0]
 INSTANCE = "i-00000000000000001"
@@ -52,9 +51,9 @@ class SpotPilotReportTests(unittest.TestCase):
         create(self.spot, "spot")
         create(self.baseline, "on-demand")
 
-    def compare(self, spot_cost=Decimal("70"), safety="passed"):
+    def compare(self, spot_cost=Decimal(70), safety="passed"):
         spot = Cohort.read(self.spot, spot_cost)
-        baseline = Cohort.read(self.baseline, Decimal("100"))
+        baseline = Cohort.read(self.baseline, Decimal(100))
         return compare(spot.summarize(), baseline.summarize(), safety, spot.safety_findings())
 
     def test_promotes_on_inclusive_thresholds_and_emits_report(self):
@@ -79,7 +78,7 @@ class SpotPilotReportTests(unittest.TestCase):
         with closing(sqlite3.connect(self.spot)) as db, db:
             add_job(db, "succeeded", [("spot", "interrupted"), ("on-demand", "passed")])
             add_job(db, "interrupted", [("spot", "interrupted")])
-        spot = Cohort.read(self.spot, Decimal("70"))
+        spot = Cohort.read(self.spot, Decimal(70))
         self.assertEqual(spot.safety_findings(), [])
         self.assertEqual(spot.summarize()["interrupted_attempt_ms"], 4000)
         self.assertEqual(spot.summarize()["retry_attempts"], 1)
@@ -91,8 +90,8 @@ class SpotPilotReportTests(unittest.TestCase):
         self.assertEqual(len(reasons), 2)
 
     def test_tunes_each_quality_gate(self):
-        spot = Cohort.read(self.spot, Decimal("70")).summarize()
-        baseline = Cohort.read(self.baseline, Decimal("100")).summarize()
+        spot = Cohort.read(self.spot, Decimal(70)).summarize()
+        baseline = Cohort.read(self.baseline, Decimal(100)).summarize()
         for key, value in (
             ("cost_per_success_usd", Decimal("0.71")),
             ("p95_first_lease_ms", 30_501),
