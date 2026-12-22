@@ -286,6 +286,10 @@ immediately, with exit code 130.
 - A keyed job whose cancellation was not delivered may still run. The command
   names it, and exits with 125 if it gave up by itself.
 
+`jobs cancel --pull` also exits with 125 if the controller accepted the
+cancellation but the state of the job could not be read after that. The error
+says which of the two failed.
+
 ### Pull job outcome
 
 `buildpool jobs watch --pull --json ID` waits like `watch --pull`, then prints
