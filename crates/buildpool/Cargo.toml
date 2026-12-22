@@ -8,6 +8,11 @@ repository.workspace = true
 description = "Remote build execution pool and HTTP controller client"
 readme = "../../README.md"
 
+[lib]
+# A doctest links the library as shipped, where AWS works.
+# crates/buildpool-cli/tests/aws.rs checks this.
+doctest = false
+
 [features]
 default = ["engine"]
 # HTTPS for the controller client. The engine does not need it: the AWS SDK brings its own TLS.

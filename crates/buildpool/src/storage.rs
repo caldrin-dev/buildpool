@@ -1,11 +1,12 @@
 use crate::{
     Network,
+    aws::sdk,
     config::StorageSettings,
     controller::{StorageFormat, StorageOutput, StorageSource},
     egress::{Egress, ProxyAccess},
 };
 use anyhow::{Context, Result, ensure};
-use aws_config::{BehaviorVersion, Region, SdkConfig};
+use aws_config::SdkConfig;
 use aws_credential_types::{Credentials, provider::ProvideCredentials};
 use aws_sigv4::{
     http_request::{
@@ -161,13 +162,12 @@ impl Storage {
 
     async fn sdk(&self) -> &SdkConfig {
         self.sdk
-            .get_or_init(|| async {
-                let mut loader = aws_config::defaults(BehaviorVersion::latest())
-                    .region(Region::new(self.settings.region.clone()));
-                if let Some(profile) = &self.settings.profile {
-                    loader = loader.profile_name(profile);
-                }
-                loader.load().await
+            .get_or_init(|| {
+                sdk::load(
+                    &self.settings.region,
+                    self.settings.profile.as_deref(),
+                    None,
+                )
             })
             .await
     }
@@ -339,5 +339,25 @@ impl TransferAccess<'_> {
                 "token": credentials.session_token(),
             }),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[should_panic(expected = "this test reached AWS in us-east-2")]
+    async fn a_unit_test_cannot_load_real_storage_credentials() {
+        let storage = Storage::new(StorageSettings {
+            bucket: "example-buildpool-ci".into(),
+            region: "us-east-2".into(),
+            profile: None,
+            input_prefix: "inputs/ci".into(),
+            output_prefix: "results/ci".into(),
+            object_cache: None,
+        })
+        .unwrap();
+        let _ = storage.credentials().await;
     }
 }
