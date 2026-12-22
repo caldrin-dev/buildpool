@@ -1,20 +1,30 @@
 """Install and run the Studio's local console, online snapshots and checks."""
+import shlex
+import sys
+
+if sys.version_info < (3, 11):
+    sys.exit("services.py needs Python 3.11 or later, and this is " + sys.version.split()[0]
+             + ". Run it with: uv run --no-project --python 3.13 python "
+             + shlex.join(["ops/studio/services.py", *sys.argv[1:]]))
+
 import getpass
 import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import time
 import tomllib
 import urllib.request
-from contextlib import closing
+from contextlib import closing, nullcontext
 
+import egress_trust
 import pull_agents
+import slot_locks
 
 HOME = Path.home()
 BASE = HOME / "Library/Application Support/Buildpool"
@@ -24,6 +34,27 @@ BACKUPS = HOME / "Library/Application Support/Buildpool Backups"
 LOG = HOME / "Library/Logs/Buildpool"
 AGENTS = HOME / "Library/LaunchAgents"
 PORT = 7380
+
+
+def retired():
+    """Whether this Mac has no Studio controller any more: no LaunchAgent, installed or loaded.
+
+    One that is only stopped still has its plist. When launchd cannot tell, it is not retired."""
+    label = "dev.buildpool.controller"
+    if (AGENTS / (label + ".plist")).exists():
+        return False
+    try:
+        return not pull_agents.loaded(label)
+    except pull_agents.ERRORS:
+        return False
+
+
+def scheduled_backup():
+    """Take a snapshot, or keep the last ones as they are once the controller is retired."""
+    if retired():
+        print("No Studio controller is installed: no snapshot taken, existing ones kept")
+        return 0
+    return backup(DB, BACKUPS)
 
 
 def backup(database=DB, directory=BACKUPS, keep=7):
@@ -194,7 +225,10 @@ def recent():
 
 def health():
     errors = {}
-    checks = {"controller_and_console": live, "linux_engine": engine, "backup": recent}
+    gone = retired()
+    checks = {} if gone else {"controller_and_console": live, "linux_engine": engine, "backup": recent}
+    if gone and (AGENTS / "dev.buildpool.worker.plist").exists():
+        checks["linux_engine"] = engine
     if (ROOT / "macos-enabled").exists():
         checks["macos_base"] = lambda: subprocess.run(
             ["/opt/homebrew/bin/tart", "get", "buildpool-golden-gate"], check=True, timeout=15,
@@ -218,7 +252,8 @@ def health():
     # Resource discovery is optional and must not change a probe result.
     identity, resources = None, {}
     try:
-        identity, resources = instance_resources(DB)
+        if not gone:
+            identity, resources = instance_resources(DB)
     except (sqlite3.Error, OSError, ValueError, KeyError, TypeError):
         pass
     for kind in WORKER_CHECKS.values():
@@ -228,7 +263,8 @@ def health():
             except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError):
                 pass
     report = json.dumps(dict(observed_at=int(time.time()), checks=results, errors=errors,
-                             resources=resources, controller_id=identity))
+                             resources=resources, controller_id=identity,
+                             controller="retired" if gone else "installed"))
     tmp = status.with_suffix(".tmp")
     tmp.write_text(report)
     tmp.replace(status)
@@ -240,7 +276,18 @@ def health():
     return int(bool(errors))
 
 
-def agent(task, arguments, interval=None, environ=None, extra=None, restart=True):
+def same_owner(old, new):
+    """Whether two ProgramArguments start the same installed program.
+
+    For a services.py task the script decides: install may run under another
+    interpreter than last time."""
+    if new[1:2] == [str(ROOT / "services.py")]:
+        return old[1:3] == new[1:3]
+    return old[:2] == new[:2]
+
+
+def agent(task, arguments, interval=None, extra=None, restart=True, hold=nullcontext):
+    """Write and load dev.buildpool.<task>, stopping a loaded one inside the context hold() returns."""
     label = "dev.buildpool." + task
     plist = AGENTS / (label + ".plist")
     spec = dict(Label=label, ProgramArguments=arguments, RunAtLoad=True,
@@ -250,25 +297,29 @@ def agent(task, arguments, interval=None, environ=None, extra=None, restart=True
         spec["StartInterval"] = interval
     else:
         spec.update(KeepAlive=True, ThrottleInterval=15)
-    if environ:
-        spec["EnvironmentVariables"] = environ
     spec.update(extra or {})
     domain = f"gui/{os.getuid()}"
     if plist.exists():
-        old = plistlib.loads(plist.read_bytes())
-        if old["ProgramArguments"][:2] != arguments[:2]:
+        old = pull_agents.read_plist(plist)
+        if not isinstance(old.get("ProgramArguments"), list):
+            raise RuntimeError(f"{plist} has no ProgramArguments, so its owner is unknown; move it away first")
+        if not same_owner(old["ProgramArguments"], arguments):
             raise RuntimeError(f"another installation owns {label}")
         # An unchanged job keeps running when asked to, rather than cancel its work.
         if not restart and old == spec and subprocess.run(
                 ["launchctl", "print", domain + "/" + label], capture_output=True).returncode == 0:
             return
-        # Wait for launchd to unload the old job: bootstrapping over it fails.
-        pull_agents.stop(label, plist)
-    plist.write_bytes(plistlib.dumps(spec))
-    subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
+    else:
+        hold = nullcontext
+    with hold():
+        if plist.exists():
+            # Wait for launchd to unload the old job: bootstrapping over it fails.
+            pull_agents.stop(label, plist)
+        pull_agents.write(plist, plistlib.dumps(spec), 0o600)
+        subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
 
 
-def refresh_worker_scripts(source, base=BASE):
+def refresh_worker_scripts(source, base):
     # The worker LaunchAgent reads these at its next start, so an update
     # takes effect at the next restart or reboot without stopping the worker.
     if not (base / "run-worker.sh").exists():
@@ -281,14 +332,48 @@ def refresh_worker_scripts(source, base=BASE):
         staged.replace(base / name)
 
 
+def workspace_root(base, agents):
+    """The workspace root the installed controller uses, for run-controller.sh to read.
+
+    An installation from before the workspace-root file has it in the controller's
+    LaunchAgent or written into its run-controller.sh. Raises when it is in neither
+    or is not a directory."""
+    recorded = base / "workspace-root"
+    script = (base / "run-controller.sh").read_text()
+    if recorded.exists():
+        value = recorded.read_text().strip()
+    elif "BUILDPOOL_WORKSPACE_ROOT" in script:
+        plist = agents / "dev.buildpool.controller.plist"
+        value = pull_agents.read_plist(plist).get("EnvironmentVariables", {}).get("BUILDPOOL_WORKSPACE_ROOT", "")
+    else:
+        match = re.search(r'--workspace-root "([^"]+)"', script)
+        value = re.sub(r"^\$HOME(?=/)", lambda _: str(HOME), match[1]) if match else ""
+    if not os.path.isabs(value) or not os.path.isdir(value):
+        raise RuntimeError(f"cannot tell the controller's workspace root ({value or 'none found'}); "
+                           f"write its absolute path to {recorded}")
+    return value
+
+
+def refresh_controller_script(source, base, agents):
+    """Update run-controller.sh of an installed controller, which reads it at its next start.
+
+    The file it reads goes first, so that a start at any moment works. The
+    running controller is never stopped, and its LaunchAgent stays as it is."""
+    if not (base / "run-controller.sh").exists():
+        return
+    pull_agents.write(base / "workspace-root", workspace_root(base, agents).encode(), 0o600)
+    pull_agents.write(base / "run-controller.sh", (source / "run-controller.sh").read_bytes(), 0o700)
+
+
 def install():
+    """Install or update everything; 1 when a LaunchAgent was left as it is or did not start."""
     ui = Path(__file__).resolve().parents[2] / "control-ui"
     for path in [ROOT, AGENTS, LOG]:
         path.mkdir(mode=0o700, exist_ok=True, parents=True)
-    refresh_worker_scripts(Path(__file__).resolve().parent)
-    # services.py imports pull_agents.py, so that one goes first.
-    shutil.copy2(Path(pull_agents.__file__), ROOT / "pull_agents.py")
-    shutil.copy2(__file__, ROOT / "services.py")
+    refresh_worker_scripts(Path(__file__).resolve().parent, BASE)
+    # The health agent may start at any moment, so a module goes before the ones that import it.
+    for module in (egress_trust.__file__, slot_locks.__file__, pull_agents.__file__, __file__):
+        shutil.copy2(module, ROOT)
     shutil.copy2(ui / "serve.py", ROOT)
     shutil.copytree(ui / "static", ROOT / "static", dirs_exist_ok=True)
     (ROOT / "control.toml").write_text(f'''listen_port = {PORT}
@@ -297,19 +382,39 @@ label = "Studio"
 url = "http://127.0.0.1:7347"
 token_env = "BUILDPOOL_STUDIO_OBSERVER"
 ''')
+    failed = False
+    try:
+        refresh_controller_script(Path(__file__).resolve().parent, BASE, AGENTS)
+    except pull_agents.ERRORS as exc:
+        print(f"run-controller.sh: error, left as it is: {exc}")
+        failed = True
+    gone = retired()
+    if gone:
+        print("No Studio controller is installed: removing its console and backup agents, keeping its snapshots")
     for task, interval in [("console", None), ("backup", 86400), ("health", 300)]:
-        agent(task, [sys.executable, str(ROOT / "services.py"), task], interval)
+        try:
+            if gone and task != "health":
+                pull_agents.bootout(AGENTS, "dev.buildpool." + task)
+                continue
+            agent(task, [sys.executable, str(ROOT / "services.py"), task], interval)
+        except pull_agents.ERRORS as exc:
+            # The other agents do not depend on this one: never leave them down for it.
+            print(f"dev.buildpool.{task}: error, run services.py install again: {exc}")
+            failed = True
+            continue
         if task == "backup":
             for _ in range(30):
                 if any(BACKUPS.glob("controller-*.sqlite")):
                     break
                 time.sleep(1)
-    return pull_agents.install(lambda task, arguments, extra: agent(task, arguments, extra=extra, restart=False),
-                               AGENTS, DB, Path(__file__).resolve().parent)
+    pull = pull_agents.install(
+        lambda task, arguments, extra, hold: agent(task, arguments, extra=extra, restart=False, hold=hold),
+        AGENTS, DB, Path(__file__).resolve().parent)
+    return int(failed or bool(pull))
 
 
 if __name__ == "__main__":
     os.umask(0o077)
-    action = {"install": install, "console": console, "backup": backup, "health": health}[sys.argv[1]]
+    action = {"install": install, "console": console, "backup": scheduled_backup, "health": health}[sys.argv[1]]
     result = action()
     sys.exit(result if isinstance(result, int) else 0)
