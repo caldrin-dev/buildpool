@@ -5,10 +5,10 @@ before it polls for a job and keeps it until the job's cleanup has ended.
 Whoever holds that lock knows that the slot runs no job and cannot lease one.
 The kernel drops the lock with the process, so an install that dies leaves
 nothing paused."""
-from contextlib import contextmanager
 import fcntl
 import os
 import time
+from contextlib import contextmanager
 
 # Seconds between two attempts on a busy slot. An idle slot is free for about a second between two polls.
 RETRY = 0.1

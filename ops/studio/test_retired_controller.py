@@ -1,15 +1,16 @@
 """Health, console and backup without a Studio controller, and the egress key check.
 
 Everything runs in a temporary directory with a fake launchctl, ssh and openssl."""
-from contextlib import redirect_stdout
 import hashlib
 import io
 import json
-from pathlib import Path
 import plistlib
+import sqlite3
 import subprocess
 import tempfile
 import unittest
+from contextlib import closing, redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 import egress_trust
@@ -35,15 +36,15 @@ class Case(unittest.TestCase):
     def run_in(self, action):
         """action's result and output, with every path and launchctl replaced."""
         out = io.StringIO()
-        paths = dict(BASE=self.root, ROOT=self.root / "operations", AGENTS=self.agents, LOG=self.root / "logs",
-                     BACKUPS=self.backups, DB=self.root / "controller.sqlite")
+        paths = {"BASE": self.root, "ROOT": self.root / "operations", "AGENTS": self.agents, "LOG": self.root / "logs",
+                 "BACKUPS": self.backups, "DB": self.root / "controller.sqlite"}
         with patch.multiple(services, **paths), \
                 patch.multiple(pull_agents, ROOT=self.root / "ohio", WRAPPER=self.root / "bin/buildpool-ohio"), \
                 self.launchd.patched(), redirect_stdout(out):
             return action(), out.getvalue()
 
     def plist(self, label):
-        (self.agents / (label + ".plist")).write_bytes(plistlib.dumps(dict(Label=label, ProgramArguments=["x"])))
+        (self.agents / (label + ".plist")).write_bytes(plistlib.dumps({"Label": label, "ProgramArguments": ["x"]}))
 
 
 class Retired(Case):
@@ -52,7 +53,7 @@ class Retired(Case):
         def down(*_):
             raise RuntimeError("down")
         (self.root / "operations").mkdir(exist_ok=True)
-        probes = {**dict(live=down, engine=down, recent=down), **probes}
+        probes = {"live": down, "engine": down, "recent": down, **probes}
         with patch.multiple(services, **probes), patch.object(pull_agents, "checks", lambda *_: {}):
             code, _ = self.run_in(services.health)
         return code, json.loads((self.root / "operations/health.json").read_text())
@@ -94,6 +95,56 @@ class Retired(Case):
         self.plist(CONTROLLER)
         self.assertEqual(self.run_in(services.install)[0], 0)
         self.assertEqual(self.launchd.loaded, {*both, "dev.buildpool.health"})
+
+    def studio_workers(self):
+        """A controller database that still lists a macOS worker, and an enrolled macOS agent."""
+        with closing(sqlite3.connect(self.root / "controller.sqlite")) as db:
+            db.execute("create table config(toml text)")
+            db.execute("insert into config values(?)", ('[[workers]]\nname="studio-macos"\nplatform="darwin/arm64"\n',))
+            db.commit()
+        (self.root / "ohio/macos").mkdir(parents=True)
+        (self.root / "ohio/macos/worker.toml").write_text(
+            '[[workers]]\nname="studio-macos"\nprovider="mac"\nplatform="darwin/arm64"\nslots=1\n')
+
+    def test_the_database_of_a_retired_controller_holds_no_pull_agent(self):
+        self.studio_workers()
+        seen = []
+
+        def install(_agent, _agents, database, _source):
+            seen.append(pull_agents.studio_macos(database))
+            return 0
+
+        real = pull_agents.checks
+
+        def checks(agents, probe, database):
+            # checks() binds its root when it is defined, so patching ROOT does not reach it.
+            return real(agents, probe, database, self.root / "ohio", self.launchd.running)
+
+        def failing():
+            with patch.object(services, "live", lambda: None), patch.object(services, "engine", lambda: None), \
+                    patch.object(services, "recent", lambda: None), patch.object(pull_agents, "checks", checks):
+                self.run_in(services.health)
+            return json.loads((self.root / "operations/health.json").read_text())["errors"].get("pull_macos", "")
+
+        (self.root / "operations").mkdir()
+        with patch.object(pull_agents, "install", install):
+            for installed in (True, False):
+                with self.subTest(installed=installed):
+                    if installed:
+                        self.plist(CONTROLLER)
+                    else:
+                        (self.agents / (CONTROLLER + ".plist")).unlink()
+                    self.run_in(services.install)
+                    check = self.assertIn if installed else self.assertNotIn
+                    check("still has macOS worker", failing())
+                    check("still has macOS worker", seen[-1] or "")
+
+    def test_install_leaves_the_script_of_a_retired_controller(self):
+        script = self.root / "run-controller.sh"
+        script.write_text("serve")
+        code, out = self.run_in(services.install)
+        self.assertEqual((code, script.read_text()), (0, "serve"), out)
+        self.assertFalse((self.root / "workspace-root").exists())
 
     def test_install_reports_a_console_it_cannot_remove(self):
         self.plist("dev.buildpool.console")
