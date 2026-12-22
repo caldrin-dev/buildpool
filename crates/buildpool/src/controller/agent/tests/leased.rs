@@ -240,6 +240,8 @@ async fn renewed_until_withdrawn(answers: fn(bool, u64) -> bool) -> Result<()> {
     assert_eq!(renewals.load(Ordering::SeqCst), 5);
     let completion = completed.lock().unwrap().take().context("no completion")?;
     assert_eq!((completion.lease.job_id, completion.exit_code), (13, None));
+    // A wait cut short says nothing about the engine.
+    assert_eq!(completion.engine, None);
     // The controller learns how long the job waited: three renewal periods lie
     // between the first and the last of those renewals.
     assert!(completion.timing.connection_ms.unwrap() >= 150);

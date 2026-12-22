@@ -2,8 +2,9 @@ use super::*;
 use crate::{
     Market, Timing,
     controller::{
-        Admission, Database, Offer,
-        pull::{Completion, Lease, LocalTicket, Poll},
+        Admission, Database, Offer, WorkerRuntimeObservation, WorkerRuntimeOutcome,
+        WorkerRuntimePlan,
+        pull::{Completion, LEASE_MS, Lease, LocalTicket, Poll},
     },
     queue::now_ms,
 };
@@ -204,6 +205,45 @@ fn a_clock_set_back_ends_a_cool_down_instead_of_extending_it() {
     scene.finds(MAC, 30, &dead, REFUSED);
     assert_eq!(scene.cooling(31, &dead), Some(None));
     assert_eq!(scene.cooling(29, &dead), None);
+    // Nor does it come back when the clock gets there, once a job was leased.
+    scene.works(MAC, 20, &[&worker('b', true)]).unwrap();
+    assert_eq!(scene.cooling(31, &dead), None);
+}
+
+#[test]
+fn an_operator_ends_a_cool_down_by_resuming_or_replacing_the_runtime() {
+    let scene = Scene::new();
+    let offer = worker('a', true);
+    let name = &offer.worker;
+    let db = &scene.db;
+    let [first, second] = [1, 2].map(|generation| generation.try_into().unwrap());
+
+    scene.finds(MAC, 0, &offer, REFUSED);
+    let now = scene.at(2);
+    let paused = db.change_worker_maintenance(name, first, true, now);
+    assert_eq!(paused.unwrap().unwrap().engine_cooldowns.len(), 1);
+    let resumed = db.change_worker_maintenance(name, first, false, now);
+    assert_eq!(resumed.unwrap().unwrap().engine_cooldowns, []);
+    assert!(scene.works(MAC, 3, &[&offer]).is_some());
+
+    scene.finds(MAC, 5, &offer, REFUSED);
+    let plan = WorkerRuntimePlan {
+        previous_runtime_sha256: "1".repeat(64),
+        expected_runtime_sha256: "2".repeat(64),
+    };
+    let begun = db.begin_worker_runtime_rollout(name, second, &plan, scene.at(7));
+    assert_eq!(
+        begun.unwrap().unwrap().maintenance.engine_cooldowns.len(),
+        1
+    );
+    let observation = WorkerRuntimeObservation {
+        outcome: WorkerRuntimeOutcome::Activate,
+        observed_runtime_sha256: plan.expected_runtime_sha256,
+    };
+    let finished = db.finish_worker_runtime_rollout(name, second, &observation);
+    let status = finished.unwrap().unwrap().maintenance;
+    assert_eq!(status.engine_cooldowns, []);
+    assert!(scene.works(MAC, 8, &[&offer]).is_some());
 }
 
 #[test]
@@ -252,17 +292,31 @@ fn an_agent_with_a_broken_network_takes_out_one_worker_at_most() {
 }
 
 #[test]
-fn an_agent_that_just_used_another_worker_is_believed_about_a_second_one() {
-    let proof = PROOF_MS / 1000;
-    for (late, cooling) in [(proof, Some(None)), (proof + 1, None)] {
-        let scene = Scene::new();
-        let (first, second, good) = (worker('a', true), worker('b', true), worker('c', true));
-        scene.finds(MAC, 0, &first, UNANSWERED);
-        // Ends at 3, and the report comes `late` seconds after that.
-        scene.works(MAC, 2, &[&good]).unwrap();
-        scene.finds(MAC, 2 + late, &second, UNANSWERED);
-        assert_eq!(scene.cooling(3 + late, &second), cooling, "{late}");
+fn an_agent_must_use_another_worker_after_each_silent_one_to_be_believed_again() {
+    let scene = Scene::new();
+    let [good, first, second, third] = ['a', 'b', 'c', 'd'].map(|digit| worker(digit, false));
+    // One job succeeds before the network breaks, and one that was leased
+    // before that ends after the first report. Neither proves anything.
+    scene.works(MAC, 0, &[&good]).unwrap();
+    let early = scene.lease(MAC, 2, &[&good]).unwrap();
+    scene.finds(MAC, 3, &first, UNANSWERED);
+    assert!(scene.finish(MAC, early, 5, Some(0), None));
+    for (at, offer) in [(6, &second), (8, &third)] {
+        scene.finds(MAC, at, offer, UNANSWERED);
+        assert_eq!(scene.cooling(at + 1, offer), None);
     }
+    // Nor does a job of another agent, or one on the reported worker itself.
+    scene.works(OTHER, 10, &[&good]).unwrap();
+    scene.works(MAC, 12, &[&second]).unwrap();
+    scene.finds(MAC, 14, &second, UNANSWERED);
+    assert_eq!(scene.cooling(15, &second), None);
+    // A job leased since then on another worker does, for one more worker.
+    scene.works(MAC, 16, &[&good]).unwrap();
+    scene.finds(MAC, 18, &second, UNANSWERED);
+    assert_eq!(scene.cooling(19, &second), Some(None));
+    scene.finds(MAC, 20, &third, UNANSWERED);
+    assert_eq!(scene.cooling(21, &third), None);
+    assert_eq!(scene.cooling(21, &first), Some(None));
 }
 
 #[test]
@@ -324,4 +378,36 @@ fn a_worker_found_dead_stays_the_last_choice_until_a_job_works_there() {
     assert_eq!(first(after), healthy.worker);
     scene.works(MAC, after + 2, &[&dead]).unwrap();
     assert_eq!(first(after + 4), dead.worker);
+}
+
+#[test]
+fn a_worker_found_dead_long_ago_is_an_ordinary_choice_again() {
+    let scene = Scene::new();
+    let (dead, healthy) = (worker('a', true), worker('b', true));
+    scene.finds(MAC, 0, &dead, REFUSED);
+    let forgotten = 1 + REMEMBERED_MS / 1000;
+    let offers = [&dead, &healthy];
+    let first = |at| scene.works(MAC, at, &offers).unwrap().0;
+    assert_eq!(first(forgotten - 2), healthy.worker);
+    assert_eq!(first(forgotten), dead.worker);
+}
+
+impl Database {
+    /// Cools `worker` down now, for tests elsewhere that need no agent.
+    pub(crate) fn found_dead(&self, worker: &str) {
+        self.read(|conn| {
+            conn.execute(
+                "INSERT INTO engine_faults(worker,slot,fault,reporter,shared,whole,at_ms)
+                 VALUES(?1,1,?2,?3,1,1,?4)",
+                params![
+                    worker,
+                    EngineFault::Refused.name(),
+                    MAC,
+                    timestamp_ms(now_ms())
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
 }

@@ -83,3 +83,55 @@ pub(crate) async fn answer(mut stream: impl AsyncRead + AsyncWrite + Unpin) {
         let _ = stream.write_all(&[0, 0, 0, SETTINGS, 0, 0, 0, 0, 0]).await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{DuplexStream, duplex};
+
+    /// Whether the far end counts as having turned the probe away, or `None` if
+    /// an engine answered.
+    async fn refused(connect: io::Result<DuplexStream>) -> Option<bool> {
+        let probed = probe(async { connect }, Duration::from_secs(5)).await;
+        probed.err().map(|silence| silence.refused)
+    }
+
+    #[tokio::test]
+    async fn only_an_error_that_the_far_end_causes_counts_as_a_refusal() {
+        for (kind, expected) in [
+            (ErrorKind::ConnectionRefused, true),
+            (ErrorKind::ConnectionReset, true),
+            (ErrorKind::BrokenPipe, true),
+            (ErrorKind::HostUnreachable, false),
+            (ErrorKind::NetworkUnreachable, false),
+            (ErrorKind::TimedOut, false),
+            (ErrorKind::Other, false),
+        ] {
+            assert_eq!(refused(Err(kind.into())).await, Some(expected), "{kind:?}");
+        }
+    }
+
+    // The clock advances only once nothing else can happen.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_closes_or_answers_wrongly_is_a_refusal_and_silence_is_not() {
+        let (near, far) = duplex(64);
+        drop(far);
+        assert_eq!(refused(Ok(near)).await, Some(true));
+
+        let (near, mut far) = duplex(64);
+        let closing = async move {
+            far.read_exact(&mut [0; PREFACE.len()]).await.unwrap();
+        };
+        assert_eq!(tokio::join!(refused(Ok(near)), closing).0, Some(true));
+
+        let (near, mut far) = duplex(64);
+        far.write_all(b"HTTP/1.1 400 Bad Request").await.unwrap();
+        assert_eq!(refused(Ok(near)).await, Some(true));
+
+        let (near, _held) = duplex(64);
+        assert_eq!(refused(Ok(near)).await, Some(false));
+
+        let (near, far) = duplex(64);
+        assert_eq!(tokio::join!(refused(Ok(near)), answer(far)).0, None);
+    }
+}

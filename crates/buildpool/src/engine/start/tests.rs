@@ -4,7 +4,7 @@ use crate::{
     config::LeasedEgressSettings,
     controller::StorageResult,
     egress::{Egress, Pinned},
-    ended::{Unclosed, outcome_of, timing_of},
+    ended::{Unclosed, engine_fault_of, outcome_of, timing_of},
     engine::{
         Placement,
         fake::{self, Run, engine, session_api},
@@ -200,6 +200,33 @@ async fn an_engine_that_never_answers_fails_at_the_setup_deadline() {
         assert!(waited >= 100, "{waited}");
         assert!(!dir.path().join("opened").exists(), "no session was opened");
     }
+}
+
+#[tokio::test]
+async fn an_engine_is_called_dead_only_after_the_whole_limit_and_a_full_last_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = Duration::from_millis(200);
+    let mut pool = pool(dir.path(), 1, limit);
+    // The next pause ends no earlier than the limit, which is no reason to give
+    // up before it. No answer takes as long as the probe may.
+    pool.start.pause = limit;
+    pool.start.probe = Duration::from_secs(60);
+    let (closing, _) = engine(usize::MAX).await;
+    let cancel = CancellationToken::new();
+    let error = execute(&pool, dir.path(), &closing, &cancel)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(engine_fault_of(&error), Some(EngineFault::Refused));
+    let waited = timing_of(&error).unwrap().connection_ms.unwrap();
+    assert!(waited >= 200, "{waited}");
+    // A last probe cut to the time left would hear no refusal.
+    pool.start.probe_once(Duration::from_secs(60));
+    let error = execute(&pool, dir.path(), &closing, &cancel)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(engine_fault_of(&error), Some(EngineFault::Refused));
 }
 
 #[tokio::test]

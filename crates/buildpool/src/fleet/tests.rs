@@ -159,6 +159,57 @@ fn assigns_backlog_to_standby_when_running_slots_are_reserved() {
 }
 
 #[test]
+fn demand_goes_elsewhere_while_an_engine_found_dead_cools_down() {
+    let directory = tempfile::tempdir().unwrap();
+    let instance = |id: u8| {
+        format!(
+            "[[aws.instances]]\nname = 'ci-{id}'\ninstance_id = 'i-0000000000000000{id}'\n\
+             platform = 'linux/amd64'\nslots = 2\n"
+        )
+    };
+    let text = format!(
+        "default_platform = 'linux/amd64'\n[aws]\nregion = 'us-east-2'\n\
+         tailscale_dns_suffix = 'example.ts.net'\n{}{}",
+        instance(1),
+        instance(2)
+    );
+    let config = crate::Config::parse(&text).unwrap().aws.unwrap();
+    let database =
+        crate::controller::Database::open(&directory.path().join("test.sqlite"), &text).unwrap();
+    let dead = instance_worker(&config.instances[0]);
+    database.found_dead(&dead.name);
+    let slots = Slots::Sqlite(database);
+    let states = [InstanceState::Running, InstanceState::Stopped];
+    let view = AwsView {
+        instances: config.instances.iter().zip(states).collect(),
+        fleets: Vec::new(),
+        held: BTreeSet::new(),
+    };
+    let available: Vec<u32> = view
+        .instances
+        .iter()
+        .map(|(instance, state)| instance_available(instance, *state, &slots).unwrap())
+        .collect();
+    let requests = [aws_request(false, true, 0)];
+    let (demand, _) = assign(&requests, &config, &view, &available, &[]);
+    let demand: Vec<u32> = demand.iter().map(|demand| demand.count).collect();
+    assert_eq!(demand, [0, 1]);
+    // A fleet scales out as it does when that member is busy.
+    let fleet = Capacity {
+        desired: 1,
+        ready: 1,
+        busy_slots: slots.occupied(&dead).unwrap(),
+        draining_slots: 0,
+        slots: 2,
+        floor: 0,
+        ceiling: 4,
+    };
+    assert_eq!(fleet.scale_target(1, 20, 20), 2);
+    // Nothing marks the worker for a stop.
+    assert_eq!(slots.worker_flags(&dead.name).unwrap(), (false, false));
+}
+
+#[test]
 fn spot_demand_requests_fallback_at_the_threshold_even_with_in_service_hosts() {
     let config = crate::Config::parse(
         r#"default_platform = "linux/amd64"

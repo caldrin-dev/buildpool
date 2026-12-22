@@ -190,12 +190,7 @@ fn unproven(
                  AND jobs.result IS NOT NULL AND jobs.started_ms>silent.at_ms
                  AND json_extract(jobs.result,'$.worker')<>?2)
              LIMIT 1",
-            params![
-                reporter,
-                worker,
-                EngineFault::Unanswered.name(),
-                since(now)
-            ],
+            params![reporter, worker, EngineFault::Unanswered.name(), since(now)],
             |row| row.get(0),
         )
         .optional()?)
