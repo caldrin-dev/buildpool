@@ -87,7 +87,7 @@ probe() {
     # Keep the content-safe marker constant across edits and record the source
     # marker before writing it so a repeat checks real mutable cache reuse.
     "$buildpool" --server "$server" run --source "$source" \
-        --image rust:1.99.1-bookworm --fresh --timeout-seconds 180 \
+        --image rust:1.100.1-bookworm --fresh --timeout-seconds 180 \
         --cache target=/probe-cache/target --cache shared=/probe-cache/shared \
         --env CARGO_TARGET_DIR=/probe-cache/target -- sh -ec '
             cat src/main.rs
