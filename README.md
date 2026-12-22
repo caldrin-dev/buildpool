@@ -195,7 +195,8 @@ probes it about once a second, for up to 10 minutes, before it opens a session,
 and keeps renewing the lease meanwhile. The wait counts as `connection_ms` and
 `queue_ms`, not against `--timeout`. A cancellation or an interruption ends it
 within about 5 seconds. If the engine stays silent, the job ends with outcome
-`infrastructure-error` and an error naming the worker.
+`infrastructure-error` and an error naming the worker. A wait ended by a Spot
+interruption or an expired lease loses its timing.
 
 Pull jobs require supported snapshot filters. A foreground job needs its live
 submitter; a detached or keyed job does not.
@@ -438,7 +439,7 @@ The CLI negotiates this support before a new
 submission and generates a key, or takes an explicit `--idempotency-key` for a
 caller that needs to retry across CLI invocations.
 
-SQLite retains the timestamps and outcome for every submitted job, including a cancellation before any worker was leased. A job can hold a slot while it is still `scheduling`. The controller sets `started_ms` after admission and before source sync on the first attempt that reaches that stage. Each recorded attempt has its own row with the worker, provider, market, outcome, and observed timings for queue, connection, AWS startup, source sync, environment setup, execution, and export. Timings and transfer bytes that cannot be observed are SQL `NULL`. An abrupt controller exit can leave the last attempt without its final timings.
+SQLite retains the timestamps and outcome for every submitted job, including a cancellation before any worker was leased. A job can hold a slot while it is still `scheduling`. The controller sets `started_ms` after admission and before source sync on the first attempt that reaches that stage. Each recorded attempt has its own row with the worker, provider, market, outcome, and observed timings for queue, connection, AWS startup, source sync, environment setup, execution, and export. Timings and transfer bytes that cannot be observed are SQL `NULL`. An attempt that fails to connect on a slot already held for it, on a local worker or a leased AWS one, still records the time it spent as `connection_ms`; one cancelled before it tried to connect leaves it `NULL`. An abrupt controller exit can leave the last attempt without its final timings.
 
 `buildpool jobs timings ID` separates time waiting for the controller to claim the job, time from claim to first start, and wall time after first start, including any retries. Active jobs show elapsed time in these broad phases. Individual phase durations become available when an attempt is recorded. The report shows the time before the selected connection and any attempt time left over after the recorded phases. Connection and network checks are part of admission. EC2 wake to ready can overlap them. Use `--json` for the full timing snapshot. Existing history supplies the job stages and combined connection time. New attempts also record Dagger session and network-check time separately.
 

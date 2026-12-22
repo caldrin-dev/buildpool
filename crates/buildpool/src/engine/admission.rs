@@ -3,12 +3,11 @@ use crate::aws::Tunnel;
 use crate::config::Transport;
 use crate::controller::pull::EgressGrant;
 use crate::dagger::Session;
-use crate::egress::{self, JobEgress};
 use crate::fleet::{self, Candidate, Target};
 use crate::queue::{Request, Ticket, milliseconds};
 use crate::slots::Slot;
 use crate::source_files::SourceFiles;
-use crate::{Job, Market, Network, Provider};
+use crate::{Job, Market, Provider};
 use anyhow::{Context, Result, bail, ensure};
 use std::{collections::HashMap, time::Duration};
 use tokio::time::{Instant, sleep_until, timeout};
@@ -281,6 +280,9 @@ impl Pool {
         // A leased pull slot arrives with the endpoint its controller assigned,
         // perhaps before the instance has booted.
         let cold_start = if target.is_some() && slot.worker.engine.is_some() {
+            // Refuse egress this agent cannot accept now, not after the wait.
+            // It is checked again below, where less of its lifetime is left.
+            self.authorize(granted, job, job_id, attempt, job_timeout)?;
             self.start.answered(&slot.worker, job_id).await?
         } else {
             None
@@ -327,30 +329,8 @@ impl Pool {
                         }
                     }
                 }
-                let (authorization, attestation) = match (granted, &self.egress) {
-                    (Some(grant), _) => {
-                        let (authorization, attestation) = egress::accept(
-                            grant,
-                            self.leased_egress.as_ref(),
-                            &job.network,
-                            job_id,
-                            attempt,
-                            job_timeout,
-                        )?;
-                        (authorization, Some(attestation))
-                    }
-                    (None, Some(egress)) => (
-                        egress.issue(&job.network, job_id, attempt, job_timeout)?,
-                        Some(egress.attestation().clone()),
-                    ),
-                    (None, None) => (JobEgress::default(), None),
-                };
-                // Never run a job whose allowed hosts would be silently unreachable.
-                ensure!(
-                    authorization.run.is_some() == (job.network.run != Network::None {})
-                        && authorization.build.is_some() == (job.network.build != Network::None {}),
-                    "no egress authorization for this job's allowed hosts"
-                );
+                let (authorization, attestation) =
+                    self.authorize(granted, job, job_id, attempt, job_timeout)?;
                 let verify_proxy = (storage || authorization.needs_proxy())
                     .then(|| attestation.context("egress signer missing"))
                     .transpose()?;

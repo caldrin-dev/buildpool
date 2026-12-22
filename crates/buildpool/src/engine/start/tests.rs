@@ -1,7 +1,9 @@
 use super::*;
 use crate::{
     Config, ContainerSource, Job, Market, Network, Networks, Outcome, Pool, Provider, RunOptions,
+    config::LeasedEgressSettings,
     controller::StorageResult,
+    egress::{Egress, Pinned},
     ended::{outcome_of, timing_of},
     engine::Placement,
     engine_probe::answer,
@@ -10,6 +12,8 @@ use crate::{
     slots::Slot,
 };
 use axum::{Json, Router, routing::post};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use std::{
     os::unix::fs::PermissionsExt,
@@ -145,7 +149,10 @@ async fn execute(
 #[tokio::test]
 async fn a_leased_job_opens_its_session_once_the_engine_answers() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = pool(dir.path(), session_api().await, Duration::from_secs(60));
+    let mut pool = pool(dir.path(), session_api().await, Duration::from_secs(60));
+    // A loaded machine must not time out the probe that gets an answer: the
+    // count below is exact.
+    pool.start.probe = Duration::from_secs(60);
     let (url, connections) = engine(3).await;
     let (slot, target) = leased(&url);
     let ready = pool
@@ -210,4 +217,64 @@ async fn cancelling_ends_the_wait_for_an_engine() {
     let error = result.err().unwrap();
     assert_eq!(outcome_of(&error), Some(Outcome::Cancelled));
     assert!(timing_of(&error).unwrap().connection_ms.is_some());
+}
+
+#[tokio::test]
+async fn a_job_cancelled_before_connecting_reports_no_connection_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(dir.path(), 1, Duration::from_secs(600));
+    let (url, connections) = engine(usize::MAX).await;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let error = execute(&pool, dir.path(), &url, &cancel)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(outcome_of(&error), Some(Outcome::Cancelled));
+    assert_eq!(timing_of(&error).unwrap().connection_ms, None);
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_grant_the_agent_cannot_accept_is_refused_before_the_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let signer = Egress::load(crate::egress::tests::fixture(dir.path())).unwrap();
+    let mut pool = pool(dir.path(), 1, Duration::from_secs(600));
+    let (url, connections) = engine(usize::MAX).await;
+    let mut allowing = job(dir.path());
+    allowing.network.run = Network::Allow {
+        hosts: vec!["example.com".into()],
+    };
+    let timeout = Duration::from_secs(60);
+    let request = crate::egress::request(&allowing.network, timeout)
+        .unwrap()
+        .unwrap();
+    let grant = signer.grant(&request, 7).unwrap();
+    let other_key = Pinned::load(&LeasedEgressSettings {
+        public_key: STANDARD.encode(SigningKey::from_bytes(&[8; 32]).verifying_key().as_bytes()),
+        proxy: "http://10.87.0.1:3128".into(),
+    })
+    .unwrap();
+    for (pinned, refusal) in [
+        (None, "no [leased_egress] public_key"),
+        (Some(other_key), "egress key is not the [leased_egress]"),
+    ] {
+        pool.leased_egress = pinned;
+        let (slot, target) = leased(&url);
+        let connect = pool.connect(
+            slot,
+            Some(target),
+            &allowing,
+            "7",
+            1,
+            (timeout, false, Some(&grant)),
+        );
+        let error = tokio::time::timeout(Duration::from_secs(30), connect)
+            .await
+            .expect("refused only after the wait for the engine")
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains(refusal), "{error:#}");
+        assert_eq!(connections.load(Ordering::SeqCst), 0);
+    }
 }

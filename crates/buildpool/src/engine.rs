@@ -23,8 +23,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 mod admission;
+mod authorization;
 mod readiness;
 mod remote;
+mod setup;
 mod start;
 mod tart;
 
@@ -82,98 +84,6 @@ pub(crate) enum Placement<'a> {
 }
 
 impl Pool {
-    pub fn new(config: Config, state: &Path, dagger: PathBuf) -> Result<Self> {
-        config.validate()?;
-        Ok(Self {
-            config,
-            readiness: None,
-            egress: None,
-            leased_egress: None,
-            slots: Slots::open(state)?,
-            source_files: None,
-            storage: None,
-            dagger,
-            aws: OnceCell::new(),
-            tart: tart::Host::default(),
-            start: start::Start::default(),
-        })
-    }
-
-    /// Point Tart work at a test home and binary instead of the host's.
-    /// Dial `address` wherever a lease names an engine.
-    #[cfg(test)]
-    pub(crate) fn dial_leased_engines(&mut self, address: String) {
-        self.start.dial = Some(address);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_tart(mut self, home: PathBuf, binary: PathBuf) -> Self {
-        self.tart = tart::Host::new(home, binary);
-        self
-    }
-
-    /// Load worker settings and the optional egress signer from a config file.
-    pub fn from_config_file(path: &Path, state: &Path, dagger: PathBuf) -> Result<Self> {
-        let contents =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let config = Config::parse_file(&contents)
-            .with_context(|| format!("validating {}", path.display()))?;
-        let mut pool = Self::new(config.pool, state, dagger)?;
-        pool.egress = config.egress.map(Egress::load).transpose()?;
-        pool.leased_egress = config
-            .leased_egress
-            .as_ref()
-            .map(egress::Pinned::load)
-            .transpose()?;
-        Ok(pool)
-    }
-
-    pub(crate) fn managed(
-        contents: &str,
-        database: controller::Database,
-        dagger: PathBuf,
-        workspace_root: &Path,
-    ) -> Result<Self> {
-        let config = Config::parse_file(contents)?;
-        ensure!(
-            !config.pool.workers.iter().any(Worker::leases_aws),
-            "tailscale:// workers belong in a pull agent config, not a controller config"
-        );
-        let egress = config.egress.map(Egress::load).transpose()?;
-        let storage = config.storage.map(Storage::new).transpose()?;
-        ensure!(
-            storage.is_none() || egress.is_some(),
-            "controller storage requires an egress signing key"
-        );
-        if let Some(signer) = &egress {
-            signer.ensure_key_outside(workspace_root)?;
-        }
-        let source_files = if config.source_file_cache {
-            match SourceFiles::new(workspace_root) {
-                Ok(cache) => Some(cache),
-                Err(error) => {
-                    eprintln!("buildpool: source file cache unavailable: {error:#}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        Ok(Self {
-            readiness: readiness::Readiness::load(&config.pool, workspace_root)?,
-            config: config.pool,
-            egress,
-            leased_egress: None,
-            slots: Slots::Sqlite(database),
-            source_files,
-            storage,
-            dagger,
-            aws: OnceCell::new(),
-            tart: tart::Host::default(),
-            start: start::Start::default(),
-        })
-    }
-
     pub(crate) fn aws_config(&self) -> Option<&AwsConfig> {
         self.config.aws.as_ref()
     }
@@ -552,6 +462,8 @@ impl Pool {
             // A reserved slot is already held: failing to reach its engine is
             // a broken worker, not a wait for capacity.
             let held = reserved.is_some() && !expired;
+            // Stays false when a cancellation ends the job before this is polled.
+            let mut connecting = false;
             let connection = if expired {
                 Err(anyhow::anyhow!("job exceeded its queue deadline"))
             } else {
@@ -559,6 +471,7 @@ impl Pool {
                     biased;
                     _ = cancel.cancelled() => Err(anyhow::anyhow!("job cancelled while waiting for a slot")),
                     outcome = async {
+                        connecting = true;
                         if let Some(slot) = reserved.take() {
                             self.connect(slot, leased_target.take(), &job, &ticket.id, number, (options.timeout, false, granted.as_ref())).await
                         } else {
@@ -587,7 +500,7 @@ impl Pool {
                         Outcome::QueueDeadline
                     };
                     // Connecting is all a held slot did until now.
-                    if held {
+                    if held && connecting {
                         report.timing.connection_ms = Some(milliseconds(started.elapsed()));
                     }
                     return Err(self.fail(ticket, report, span, error));

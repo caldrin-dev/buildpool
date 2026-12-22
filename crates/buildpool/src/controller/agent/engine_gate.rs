@@ -234,10 +234,11 @@ mod tests {
         up.abort();
         let _ = up.await;
         std::fs::remove_file(&path).unwrap();
-        // Within the window the slot trusts the last answer.
-        tokio::time::advance(window - Duration::from_millis(1)).await;
+        // Within the window the slot trusts the last answer. The steps leave
+        // room for the real time that passed between the answer and the pause.
+        tokio::time::advance(window / 2).await;
         assert!(gate.ready().await);
-        tokio::time::advance(Duration::from_millis(1)).await;
+        tokio::time::advance(window).await;
         assert!(!gate.ready().await);
         tokio::time::resume();
         // A failure is never cached.
