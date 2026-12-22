@@ -20,6 +20,8 @@ mod engine;
 mod engine_probe;
 #[cfg(feature = "engine")]
 mod fleet;
+#[cfg(all(test, feature = "engine"))]
+mod frozen_clock;
 mod history;
 #[cfg(any(feature = "engine", test))]
 mod isolation;

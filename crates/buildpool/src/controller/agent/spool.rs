@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, TryLockError},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitStatus, Stdio},
     thread,
     time::Duration,
 };
@@ -172,11 +172,14 @@ fn wanted(stop: &CancellationToken) -> Result<()> {
     Ok(())
 }
 
+/// Copies `source` to `target`, until `stop` is cancelled. What rsync says
+/// about a copy that succeeds, such as a file it skipped, goes to `notice`.
 fn copy_tree(
     source: &Path,
     target: &Path,
     rules: &[String],
     stop: &CancellationToken,
+    notice: impl FnOnce(String),
 ) -> Result<()> {
     ensure!(
         !target.starts_with(source)
@@ -186,6 +189,8 @@ fn copy_tree(
     let mut path = source.as_os_str().to_owned();
     path.push("/");
     fs::create_dir(target)?;
+    // Files, because a full pipe would stop rsync while this waits for its end.
+    let (stdout, stderr) = (tempfile::tempfile()?, tempfile::tempfile()?);
     let mut copy = Command::new("rsync")
         .env_clear()
         .args(["--recursive", "--links", "--perms", "--times"])
@@ -193,7 +198,11 @@ fn copy_tree(
         .arg("--")
         .arg(path)
         .arg(target)
-        .spawn()?;
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()
+        .context("running rsync")?;
     let status = loop {
         if let Some(status) = copy.try_wait()? {
             break status;
@@ -205,9 +214,52 @@ fn copy_tree(
         }
         thread::sleep(COPY_POLL);
     };
-    ensure!(status.success(), "snapshot failed");
+    // Errors go to stderr, but openrsync names a skipped file on stdout, which
+    // is not this process's to write to. Errors come first, to survive the cut.
+    let mut said = Vec::new();
+    for mut output in [stderr, stdout] {
+        output.rewind()?;
+        output.read_to_end(&mut said)?;
+    }
+    if !status.success() {
+        bail!(snapshot_failure(status, &said));
+    }
+    if let Some(said) = excerpt(&said) {
+        notice(format!("copying a job snapshot, rsync said: {said}"));
+    }
     Ok(())
 }
+
+/// How much of rsync's output a message repeats. It names files, one or more
+/// lines for each that failed, but never holds their contents.
+const MAX_OUTPUT: usize = 1024;
+
+/// The start of what rsync said, safe to print, or nothing if it said nothing.
+fn excerpt(output: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(output);
+    // A file name may hold terminal control characters.
+    let text = text
+        .trim()
+        .replace(|c: char| c.is_control() && c != '\n', "?");
+    let shown = &text[..text.floor_char_boundary(MAX_OUTPUT)];
+    let cut = if shown.len() < text.len() {
+        " [truncated]"
+    } else {
+        ""
+    };
+    (!shown.is_empty()).then(|| format!("{shown}{cut}"))
+}
+
+/// Describes a failed copy by rsync's exit status, or the signal that ended
+/// it, and the start of its output, where the first failure is.
+fn snapshot_failure(status: ExitStatus, output: &[u8]) -> String {
+    let said = excerpt(output);
+    let said = said.as_deref().unwrap_or("no error output");
+    format!("snapshot failed: rsync ended with {status}: {said}")
+}
+
+#[cfg(test)]
+mod tests;
 
 fn digest(directory: &Path, manifest: &[u8], stop: &CancellationToken) -> Result<String> {
     let mut hash = Sha256::new();
@@ -315,11 +367,12 @@ impl Pending {
         let rules = filters::rules(&worktree, &job.exclude)?
             .context("cannot safely snapshot these source filters or tree size")?;
         job.source = dir.join("source");
-        copy_tree(&worktree, &job.source, &rules, stop)?;
+        let notice = |said| eprintln!("{said}");
+        copy_tree(&worktree, &job.source, &rules, stop, notice)?;
         if let ContainerSource::DockerContext(path) = &mut job.container {
             ensure!(!path.starts_with(base), "cannot submit local job state");
             let context = dir.join("context");
-            copy_tree(path, &context, &filters::private_rules(), stop)?;
+            copy_tree(path, &context, &filters::private_rules(), stop, notice)?;
             *path = context;
         }
         let destination = job
