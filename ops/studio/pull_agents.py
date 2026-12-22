@@ -575,8 +575,9 @@ def install(agent, agents, database, source, has_item=keychain_item):
     """Install the wrapper, one LaunchAgent per enrolled slot and the Linux agent's
     engine LaunchAgent; 1 when anything was left as it is.
 
-    While the shared binary is too old for these agents, the enrolled ones are
-    held, and the wrapper and scripts that their jobs read stay as they are.
+    While binary_version refuses the shared binary, install says why once, the
+    enrolled agents are held, and the wrapper and scripts that their jobs read
+    stay as they are. With no agent enrolled that is not a failure.
 
     agent(task, arguments, extra, hold) writes and loads dev.buildpool.<task>, and
     restarts one that runs with another plist inside the context hold() returns."""
@@ -587,7 +588,9 @@ def install(agent, agents, database, source, has_item=keychain_item):
     wrapper, guest_dns, engine_check = (
         (source / name).read_bytes() for name in ("pull-agent.sh", "guest-dns.sh", "pull-engine-check.sh"))
     outdated = binary_version.problem(ROOT / "buildpool")
-    if not outdated:
+    if outdated:
+        print(f"Pull agent binary: {outdated}; the wrapper and scripts are not updated")
+    else:
         WRAPPER.parent.mkdir(parents=True, exist_ok=True)
         backup = ROOT / BACKUP / WRAPPER.name
         if WRAPPER.exists() and not backup.exists() and "services.py install" not in WRAPPER.read_text():
@@ -602,7 +605,7 @@ def install(agent, agents, database, source, has_item=keychain_item):
         write(ROOT / "engine-check.sh", engine_check, 0o600)
     slots, skipped, held = plan(database, ROOT, has_item)
     if outdated:
-        held.update(dict.fromkeys(slots, outdated))
+        held.update(dict.fromkeys(slots, "waits for a usable binary"))
         slots = {}
     installed, errors = owned(agents)
     retiring = False
@@ -693,9 +696,11 @@ def check_egress(root=ROOT):
 
 
 def checks(agents, engine_probe, database, root=ROOT, alive=running):
-    """A health check for the shared binary's version, one per enrolled or installed pull-agent slot and bad plist, one per agent
-    for an invalid worker.toml or, for macOS, a Studio controller that can still run macOS jobs,
-    one for the trust in the Linux agent's egress key when it has one, and one for the Linux agent's engine, which all of its slots share."""
+    """A health check for the shared binary's version, one per enrolled or installed
+    pull-agent slot and bad plist, one per agent for an invalid worker.toml or, for
+    macOS, a Studio controller that can still run macOS jobs, one for the trust in
+    the Linux agent's egress key when it has one, and one for the Linux agent's
+    engine, which all of its slots share."""
     installed, bad = owned(agents)
     slots, found, problems = dict(installed), {}, {}
 

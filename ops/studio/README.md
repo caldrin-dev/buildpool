@@ -266,11 +266,12 @@ A new wrapper or origin reaches a running slot when install restarts it.
 The agents share the binary `~/.local/state/buildpool-ohio/buildpool`, which
 install does not write. It runs `buildpool --version` on it and needs
 `MINIMUM_VERSION` of `binary_version.py` or later. With an older binary, one
-that has no `--version` (0.13.0 and earlier) or one that does not run, install
-leaves the wrapper, the scripts and every enrolled agent as they are, says why
-and exits non-zero, and health fails `pull_binary`. Replace the binary, then run
-install. A binary built from a checkout also prints its commit, which for a
-release is the commit of its tag.
+that has no `--version` (0.13.0 and earlier), a pre-release, or one that
+crashes, hangs or does not run, install leaves the wrapper, the scripts and
+every enrolled agent as they are and says why in one `Pull agent binary:` line.
+With an enrolled agent it exits non-zero and health fails `pull_binary`; with
+none it exits zero. Replace the binary, then run install. A binary built from a
+checkout also prints its commit, which for a release is the commit of its tag.
 
 Install stops a slot only when its agent's `worker.toml` is removed or no
 longer configures that slot. When an enrolled agent has an error, such as an

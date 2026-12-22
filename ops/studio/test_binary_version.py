@@ -1,11 +1,13 @@
 """The version check of the pull agents' shared binary, in temporary directories only."""
+import os
 import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import binary_version
-from test_pull_agents import LINUX, PullCase
+from test_pull_agents import LINUX, MACOS, PullCase
 
 HERE = Path(__file__).resolve().parent
 SLOT = "dev.buildpool.pull-linux-1"
@@ -42,6 +44,50 @@ class Binary(unittest.TestCase):
     def test_a_binary_that_cannot_run_is_reported(self):
         self.assertIn("cannot run", self.problem("", mode=0o600))
 
+    def test_a_refusal_names_the_exit_code_and_the_output(self):
+        reason = self.problem("echo 'no such flag' >&2\nexit 2\n")
+        self.assertIn("exit code 2", reason)
+        self.assertIn("'no such flag'", reason)
+
+    def test_long_output_is_truncated(self):
+        reason = self.problem(f"echo {'x' * 500}\n")
+        self.assertIn("x" * 80 + "'...", reason)
+        self.assertNotIn("x" * 81, reason)
+
+    def test_a_pre_release_is_shown_as_printed(self):
+        reason = self.problem("echo 'buildpool 0.15.0-rc.1'\n")
+        self.assertIn("unknown version", reason)
+        self.assertIn("exit code 0", reason)
+        self.assertIn("'buildpool 0.15.0-rc.1'", reason)
+
+    def test_a_binary_killed_by_a_signal_has_crashed(self):
+        # What macOS does to a binary with a bad code signature.
+        reason = self.problem("kill -KILL $$\n")
+        self.assertIn("crashed with signal 9 (SIGKILL)", reason)
+        self.assertNotIn("unknown version", reason)
+
+    def test_a_binary_that_hangs_times_out(self):
+        with patch.object(binary_version, "TIMEOUT", 0.2):
+            reason = self.problem("exec sleep 30\n")
+        self.assertIn("cannot run", reason)
+        self.assertIn("timed out", reason)
+
+    def test_an_absurd_number_does_not_raise(self):
+        self.assertIn("unknown version", self.problem(f"echo 'buildpool {'9' * 5000}.0.0'\n"))
+
+    def test_the_binary_reads_nothing_from_the_caller(self):
+        reads, writes = os.pipe()
+        self.addCleanup(os.close, writes)
+        saved = os.dup(0)
+        self.addCleanup(os.close, saved)
+        os.dup2(reads, 0)
+        os.close(reads)
+        try:
+            with patch.object(binary_version, "TIMEOUT", 5):
+                self.assertIsNone(self.problem(f"cat >/dev/null\necho '{NEW}'\n"))
+        finally:
+            os.dup2(saved, 0)
+
     def test_the_minimum_is_not_beyond_what_this_repository_builds(self):
         manifest = tomllib.loads((HERE.parents[1] / "Cargo.toml").read_text())
         built = tuple(map(int, manifest["workspace"]["package"]["version"].split(".")))
@@ -61,7 +107,8 @@ class OldBinary(PullCase):
         self.launchd.calls.clear()
         self.launchd.version = None
         self.assertEqual(self.install(), 1)
-        self.assertIn("Pull agent linux: error, left as it is: unknown version", self.out.getvalue())
+        self.assertIn("Pull agent binary: unknown version", self.out.getvalue())
+        self.assertIn("Pull agent linux: error, left as it is: waits for a usable binary", self.out.getvalue())
         self.assertEqual(self.wrapper.read_text(), "the wrapper the slot runs")
         self.assertEqual((self.agents / (SLOT + ".plist")).read_bytes(), plist)
         self.assertIn(SLOT, self.launchd.loaded)
@@ -75,6 +122,31 @@ class OldBinary(PullCase):
         self.assertEqual(self.launchd.loaded, set())
         self.assertFalse(self.wrapper.exists())
         self.assertIn("is too old", self.health()["pull_binary"])
+
+    def binary_lines(self):
+        return [line for line in self.out.getvalue().splitlines() if "is too old" in line]
+
+    def test_the_binary_is_named_once_for_several_agents(self):
+        self.configure("macos", MACOS.format(slots=1))
+        self.launchd.version = "buildpool 0.13.0"
+        self.assertEqual(self.install(), 1)
+        self.assertEqual(len(self.binary_lines()), 1, self.out.getvalue())
+        self.assertEqual(self.out.getvalue().count("waits for a usable binary"), 2, self.out.getvalue())
+
+    def test_the_binary_is_named_when_no_agent_is_enrolled(self):
+        (self.root / "worker.toml").unlink()
+        self.launchd.version = "buildpool 0.13.0"
+        self.assertEqual(self.install(), 0, self.out.getvalue())
+        self.assertTrue(self.binary_lines()[0].startswith("Pull agent binary: "), self.out.getvalue())
+        self.assertEqual(len(self.binary_lines()), 1)
+        self.assertFalse(self.wrapper.exists())
+
+    def test_the_binary_is_named_when_the_only_agent_is_held_for_another_reason(self):
+        (self.root / "worker.toml").write_text("not = [toml")
+        self.launchd.version = "buildpool 0.13.0"
+        self.assertEqual(self.install(), 1)
+        self.assertEqual(len(self.binary_lines()), 1, self.out.getvalue())
+        self.assertNotIn("waits for a usable binary", self.out.getvalue())
 
     def test_an_agent_that_is_no_longer_enrolled_is_still_removed(self):
         self.assertEqual(self.install(), 0, self.out.getvalue())
