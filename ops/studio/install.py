@@ -1,4 +1,12 @@
 """Restore a stopped Studio installation from explicit binaries and a verified backup."""
+import shlex
+import sys
+
+if sys.version_info < (3, 11):
+    sys.exit("install.py needs Python 3.11 or later, and this is " + sys.version.split()[0]
+             + ". Run it with: uv run --no-project --python 3.13 python "
+             + shlex.join(["ops/studio/install.py", *sys.argv[1:]]))
+
 import argparse
 from contextlib import closing
 import os
@@ -59,6 +67,7 @@ def restore(args):
     copy(args.key, BASE / "egress.pem", 0o600)
     copy(args.snapshot, services.DB, 0o600)
     (BASE / "buildpool.toml").write_text(config)
+    (BASE / "workspace-root").write_text(str(workspace))
     (BASE / "current").symlink_to(BASE / "bin/buildpool")
     (LOCAL / "bin/buildpool").symlink_to(BASE / "current")
     (LOCAL / "state/buildpool/engine.sock").symlink_to(BASE / "engine.sock")
@@ -72,9 +81,8 @@ def restore(args):
         services.ROOT.mkdir(exist_ok=True)
         (services.ROOT / "macos-enabled").touch()
     services.agent("worker", [str(BASE / "run-worker.sh")])
-    services.agent("controller", [str(BASE / "run-controller.sh")],
-                   environ={"BUILDPOOL_WORKSPACE_ROOT": str(workspace)})
-    services.install()
+    services.agent("controller", [str(BASE / "run-controller.sh")])
+    return services.install()
 
 
 if __name__ == "__main__":
@@ -83,4 +91,4 @@ if __name__ == "__main__":
     for option in ("snapshot", "binaries", "key", "workspace"):
         parser.add_argument("--" + option, type=Path, required=True)
     parser.add_argument("--previous-stopped", action="store_true")
-    restore(parser.parse_args())
+    sys.exit(restore(parser.parse_args()))

@@ -110,10 +110,14 @@ jobs:
           "$RUNNER_TEMP/lint/bin/ruff" check . --exclude ops/studio
           "$RUNNER_TEMP/lint/bin/ruff" format --check .github/scripts
       - name: Lint the shell scripts
+        # Every .sh file, and every other file whose first line is a shell
+        # shebang, so a new or renamed script cannot drop out of the check.
         run: |
-          git ls-files -z -- '*.sh' ops/studio/buildpool-studio scripts/cut-release \
-            scripts/notify-homebrew scripts/verify-release-tag |
-            xargs -0 "$RUNNER_TEMP/lint/bin/shellcheck"
+          set -o pipefail
+          {
+            git ls-files -- '*.sh'
+            git grep -nE '^#!.*[ /](ba)?sh( |$)' | sed -n 's/:1:#!.*//p'
+          } | sort -u | tr '\n' '\0' | xargs -0 "$RUNNER_TEMP/lint/bin/shellcheck"
       - name: Test the Python
         run: |
           python3 -I -m unittest discover -s .github/scripts -p 'test_*.py'
@@ -122,6 +126,22 @@ jobs:
           done
       - name: Test the control UI's JavaScript
         run: node --test control-ui/test_console.mjs
+
+  worker-scripts:
+    # Linux: the worker bootstrap needs bash 4 or later, and macOS has 3.2.
+    # The other tests/*.sh take a real Dagger engine as an argument.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the worker bootstrap
+        run: |
+          for test in tests/worker-*.sh; do
+            echo "$test"
+            bash "$test"
+          done
 
   crate-age:
     # Compares Cargo.lock with the PR's base, so it only runs on pull requests.
