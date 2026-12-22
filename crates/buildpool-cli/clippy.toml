@@ -1,0 +1,13 @@
+# This crate's tests link the library as shipped, where AWS works. Only `run` in
+# src/main.rs may start an engine pool or a controller, and unit tests cannot
+# call it. Integration tests run the binary through tests/common, which gives it
+# an environment without AWS access. The root clippy.toml covers the library.
+disallowed-methods = [
+    { path = "buildpool::Pool::new", reason = "tests run the binary through tests/common instead" },
+    { path = "buildpool::Pool::from_config_file", reason = "tests run the binary through tests/common instead" },
+    { path = "buildpool::controller::serve", reason = "tests run the binary through tests/common instead" },
+    { path = "buildpool::controller::serve_with_maintenance", reason = "tests run the binary through tests/common instead" },
+    { path = "buildpool::controller::serve_with_observer", reason = "tests run the binary through tests/common instead" },
+    { path = "buildpool::controller::serve_with_pull", reason = "tests run the binary through tests/common instead" },
+    { path = "buildpool::controller::serve_with_startup_pause", reason = "tests run the binary through tests/common instead" },
+]

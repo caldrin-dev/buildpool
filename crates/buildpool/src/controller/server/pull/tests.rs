@@ -3,6 +3,7 @@ use crate::Timing;
 use crate::controller::{pull::PullClient, server::tests::test_state};
 
 mod egress;
+mod restart;
 mod stall;
 
 fn policy() -> PullListener {
@@ -56,7 +57,7 @@ async fn only_an_aws_identity_leases_aws_slots_and_only_to_remote_agents() {
     config.workers[0].placement = Placement::Aws;
     let bound = config.bind(&app.token, None, None).await.unwrap();
     let address = bound.socket.local_addr().unwrap();
-    tokio::spawn(serve(app.clone(), Some(bound)));
+    tokio::spawn(serve(app.clone(), Some(bound), app.shutdown.clone()));
     let worker = PullClient::new(&format!("http://{address}"), &"a".repeat(64)).unwrap();
     let submitter = PullClient::new(&format!("http://{address}"), &"b".repeat(64)).unwrap();
     let ticket = LocalTicket {
@@ -241,7 +242,7 @@ async fn a_local_identity_refuses_a_remote_poll() {
     let app = test_state(dir.path());
     let bound = policy().bind(&app.token, None, None).await.unwrap();
     let address = bound.socket.local_addr().unwrap();
-    tokio::spawn(serve(app.clone(), Some(bound)));
+    tokio::spawn(serve(app.clone(), Some(bound), app.shutdown.clone()));
     let worker = PullClient::new(&format!("http://{address}"), &"a".repeat(64)).unwrap();
     let request = Poll {
         session: "3".repeat(64),
@@ -288,7 +289,7 @@ async fn a_macos_identity_runs_only_its_own_platform_on_its_own_mac() {
     let app = test_state(dir.path());
     let bound = macos().bind(&app.token, None, None).await.unwrap();
     let address = bound.socket.local_addr().unwrap();
-    tokio::spawn(serve(app.clone(), Some(bound)));
+    tokio::spawn(serve(app.clone(), Some(bound), app.shutdown.clone()));
     let worker = PullClient::new(&format!("http://{address}"), &"a".repeat(64)).unwrap();
     let submitter = PullClient::new(&format!("http://{address}"), &"b".repeat(64)).unwrap();
     let mut ticket = LocalTicket {
@@ -345,7 +346,7 @@ async fn pull_listener_scopes_claims_and_receipts_to_authenticated_worker() {
     let admin_task =
         tokio::spawn(async move { axum::serve(admin_socket, admin_router).await.unwrap() });
     let url = format!("http://{}", bound.socket.local_addr().unwrap());
-    let task = tokio::spawn(serve(app.clone(), Some(bound)));
+    let task = tokio::spawn(serve(app.clone(), Some(bound), app.shutdown.clone()));
     let client = |symbol: &str| PullClient::new(&url, &symbol.repeat(64)).unwrap();
     let (worker, local, other, other_local) = (client("a"), client("b"), client("c"), client("d"));
     let ticket = LocalTicket {
