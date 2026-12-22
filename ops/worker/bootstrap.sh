@@ -71,10 +71,11 @@ fi
 # The trap never aborts itself, so a failing cleanup step does not hide the
 # original exit status.
 egress_download=
-# Dagger marks its cache clean only when it shuts down in order. After a kill,
-# the next start wipes the whole build cache before it opens its port. An idle
-# stop takes about 8 of Docker's default 10 seconds, so allow more. Docker's own
-# stop limit (TimeoutStopSec below) must stay longer than this.
+# On an orderly stop, Dagger first marks its cache clean and then releases its
+# network pool. A kill can leak network state, and one that lands before the
+# clean mark makes the next start discard the build cache. An idle stop takes
+# about 8 of Docker's default 10 seconds, so allow more. Docker's own stop limit
+# (TimeoutStopSec below) must stay longer than this.
 engine_stop_seconds=120
 engines=()
 stop_engines() {
@@ -269,6 +270,13 @@ apt_retry() {
   return 1
 }
 apt_retry apt-get -o DPkg::Lock::Timeout=300 update -qq
+# On a reapply, installing docker.io can restart Docker, and restarting the
+# firewall below always does. Both would stop the engines with the timeout they
+# were created with, 10 seconds on an older worker. Stop them here first: Docker
+# leaves an explicitly stopped `unless-stopped` container down when it restarts.
+# From here a failed apply leaves no engine, as the trap above does for any
+# failure. Reapplying replaces the stopped engines and keeps their caches.
+if systemctl is-active --quiet docker.service; then stop_engines; fi
 apt_retry apt-get -o DPkg::Lock::Timeout=300 install -y -qq curl docker.io nftables
 systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent.service
 
@@ -286,6 +294,8 @@ egress_download=
 nft -c -f /etc/buildpool/buildpool.nft
 systemctl daemon-reload
 systemctl enable buildpool-firewall
+# If Docker was down above, the install may have started it and its engines.
+if systemctl is-active --quiet docker.service; then stop_engines; fi
 systemctl restart buildpool-firewall
 sysctl --system >/dev/null
 systemctl restart systemd-resolved
@@ -360,9 +370,6 @@ withdraw_slot_forwards() {
 }
 withdraw_slot_forwards /etc/buildpool/tailscale-worker.env
 
-# Restarting Docker stops the engines with the timeout they were created with,
-# which is too short on workers from an older bootstrap. Stop them first.
-if systemctl is-active --quiet docker.service; then stop_engines; fi
 # A controlled reapply can follow a recent Docker start or rollback.
 systemctl reset-failed docker.service docker.socket
 systemctl restart docker
