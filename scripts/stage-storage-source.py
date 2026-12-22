@@ -1,10 +1,9 @@
 """Stage a Git commit, its trees, and its unique blobs for a Buildpool storage job."""
 
 import argparse
-from pathlib import Path
 import re
 import subprocess
-
+from pathlib import Path
 
 GIT = ["git", "--no-replace-objects"]
 OBJECT_ID = re.compile(r"[0-9a-f]{40}")

@@ -3,12 +3,11 @@ use crate::aws::Tunnel;
 use crate::config::Transport;
 use crate::controller::pull::EgressGrant;
 use crate::dagger::Session;
-use crate::egress::{self, JobEgress};
 use crate::fleet::{self, Candidate, Target};
 use crate::queue::{Request, Ticket, milliseconds};
 use crate::slots::Slot;
 use crate::source_files::SourceFiles;
-use crate::{Job, Market, Network, Provider};
+use crate::{Job, Market, Provider};
 use anyhow::{Context, Result, bail, ensure};
 use std::{collections::HashMap, time::Duration};
 use tokio::time::{Instant, sleep_until, timeout};
@@ -278,6 +277,23 @@ impl Pool {
                 network_checks_ms: None,
             });
         }
+        // A leased pull slot arrives with the endpoint its controller assigned,
+        // perhaps before the instance has booted.
+        let cold_start = if target.is_some() && slot.worker.engine.is_some() {
+            // Refuse egress this agent cannot accept now, not after the wait.
+            // It is checked again below, where less of its lifetime is left.
+            self.authorize(granted, job, job_id, attempt, job_timeout)?;
+            self.start.answered(&slot.worker, job_id).await?
+        } else {
+            None
+        };
+        // An engine that has just started may also be slow to open its first
+        // session and probes, so they may use the setup time that is left.
+        let allowed = |limit: Duration| {
+            cold_start.map_or(limit, |deadline| {
+                limit.max(deadline.saturating_duration_since(Instant::now()))
+            })
+        };
         let readiness = self
             .readiness
             .as_ref()
@@ -290,9 +306,8 @@ impl Pool {
             STATIC_CONNECTION_TIMEOUT
         };
         let (session, tunnel, verify_proxy, dagger_session_ms) =
-            timeout(connection_timeout, async {
+            timeout(allowed(connection_timeout), async {
                 let mut tunnel = None;
-                // A leased pull slot arrives with the endpoint its controller assigned.
                 if let Some(target) = &target
                     && slot.worker.engine.is_none()
                 {
@@ -314,30 +329,8 @@ impl Pool {
                         }
                     }
                 }
-                let (authorization, attestation) = match (granted, &self.egress) {
-                    (Some(grant), _) => {
-                        let (authorization, attestation) = egress::accept(
-                            grant,
-                            self.leased_egress.as_ref(),
-                            &job.network,
-                            job_id,
-                            attempt,
-                            job_timeout,
-                        )?;
-                        (authorization, Some(attestation))
-                    }
-                    (None, Some(egress)) => (
-                        egress.issue(&job.network, job_id, attempt, job_timeout)?,
-                        Some(egress.attestation().clone()),
-                    ),
-                    (None, None) => (JobEgress::default(), None),
-                };
-                // Never run a job whose allowed hosts would be silently unreachable.
-                ensure!(
-                    authorization.run.is_some() == (job.network.run != Network::None {})
-                        && authorization.build.is_some() == (job.network.build != Network::None {}),
-                    "no egress authorization for this job's allowed hosts"
-                );
+                let (authorization, attestation) =
+                    self.authorize(granted, job, job_id, attempt, job_timeout)?;
                 let verify_proxy = (storage || authorization.needs_proxy())
                     .then(|| attestation.context("egress signer missing"))
                     .transpose()?;
@@ -362,7 +355,7 @@ impl Pool {
             .await
             .context("engine connection timed out")??;
         let checks_start = Instant::now();
-        timeout(NETWORK_ADMISSION_TIMEOUT, async {
+        timeout(allowed(NETWORK_ADMISSION_TIMEOUT), async {
             let resources = target.as_ref().and_then(|target| target.slot_resources);
             if let Some(resources) = resources {
                 session.verify_slot_profile(slot.number, resources).await?;

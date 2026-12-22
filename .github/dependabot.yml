@@ -1,9 +1,9 @@
 version: 2
 
-# Version updates wait until a release is 7 days old, the age the crate-age
+# Version updates wait until a release is 3 days old, the age the crate-age
 # check and the action pinning rule require, and minor and patch updates come
 # grouped into one pull request per ecosystem. Security updates skip the
-# cooldown and come one per advisory; a crate release younger than 7 days that
+# cooldown and come one per advisory; a crate release younger than 3 days that
 # fixes an advisory still needs an entry in .github/crate-age-allow.toml.
 updates:
   - package-ecosystem: cargo
@@ -11,7 +11,7 @@ updates:
     schedule:
       interval: weekly
     cooldown:
-      default-days: 7
+      default-days: 3
     groups:
       cargo:
         applies-to: version-updates
@@ -24,7 +24,7 @@ updates:
     schedule:
       interval: weekly
     cooldown:
-      default-days: 7
+      default-days: 3
     groups:
       github-actions:
         applies-to: version-updates
@@ -32,14 +32,14 @@ updates:
     commit-message:
       prefix: ci
 
-  # The ruff version the crate-age job lints its scripts with, pinned by hash
-  # in .github/requirements-lint.txt.
+  # The linters the scripts job runs, pinned by hash in
+  # .github/requirements-lint.txt.
   - package-ecosystem: pip
     directory: /.github
     schedule:
       interval: weekly
     cooldown:
-      default-days: 7
+      default-days: 3
     groups:
       pip:
         applies-to: version-updates

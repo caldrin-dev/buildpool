@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# The fixtures at the end (slot_count, engine_port, tailnet_client, systemctl)
+# are read by withdraw_slot_forwards, sourced from the bootstrap at run time,
+# which ShellCheck cannot follow, so it reports them as unused.
+# shellcheck disable=SC2034,SC2329
 set -euo pipefail
 
 bootstrap=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../ops/worker" && pwd)/bootstrap.sh
@@ -19,6 +23,8 @@ for allocation in '0|4|7168|1234' '1||7168|1234' '1|4|0|1234' \
 done
 
 # Exercise reapply without starting systemd or touching the host's Tailscale state.
+# The source is one function cut out of the bootstrap, so there is no file to name.
+# shellcheck source=/dev/null
 source <(awk '/^withdraw_slot_forwards\(\) / {inside=1} inside {print} inside && /^}$/ {exit}' "$bootstrap")
 previous=$(mktemp)
 trap 'rm -f "$previous"' EXIT

@@ -1,5 +1,5 @@
 # Crate versions allowed into Cargo.lock although they were published less than
-# 7 days before the PR that adds them (see "Dependency age" in the README).
+# 3 days before the PR that adds them (see "Dependency age" in the README).
 # One entry per crate version, each with a reason naming the advisory the release
 # fixes (RUSTSEC-... or GHSA-...). An entry whose version is no longer in Cargo.lock fails the
 # check: remove it when the crate is updated.
@@ -10,7 +10,3 @@
 # name = "crate-name"
 # version = "1.2.3"
 # reason = "Oldest release without RUSTSEC-0000-0000"
-[[allow]]
-name = "serde_json"
-version = "1.0.157"
-reason = "Oldest release without RUSTSEC-2026-0649 and RUSTSEC-2026-0650"

@@ -23,8 +23,11 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 mod admission;
+mod authorization;
 mod readiness;
 mod remote;
+mod setup;
+mod start;
 mod tart;
 
 pub struct Pool {
@@ -39,6 +42,8 @@ pub struct Pool {
     dagger: PathBuf,
     aws: OnceCell<Aws>,
     tart: tart::Host,
+    /// How long a leased engine may take to start.
+    start: start::Start,
 }
 
 /// One controller observation of managed AWS capacity.
@@ -79,90 +84,6 @@ pub(crate) enum Placement<'a> {
 }
 
 impl Pool {
-    pub fn new(config: Config, state: &Path, dagger: PathBuf) -> Result<Self> {
-        config.validate()?;
-        Ok(Self {
-            config,
-            readiness: None,
-            egress: None,
-            leased_egress: None,
-            slots: Slots::open(state)?,
-            source_files: None,
-            storage: None,
-            dagger,
-            aws: OnceCell::new(),
-            tart: tart::Host::default(),
-        })
-    }
-
-    /// Point Tart work at a test home and binary instead of the host's.
-    #[cfg(test)]
-    pub(crate) fn with_tart(mut self, home: PathBuf, binary: PathBuf) -> Self {
-        self.tart = tart::Host::new(home, binary);
-        self
-    }
-
-    /// Load worker settings and the optional egress signer from a config file.
-    pub fn from_config_file(path: &Path, state: &Path, dagger: PathBuf) -> Result<Self> {
-        let contents =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let config = Config::parse_file(&contents)
-            .with_context(|| format!("validating {}", path.display()))?;
-        let mut pool = Self::new(config.pool, state, dagger)?;
-        pool.egress = config.egress.map(Egress::load).transpose()?;
-        pool.leased_egress = config
-            .leased_egress
-            .as_ref()
-            .map(egress::Pinned::load)
-            .transpose()?;
-        Ok(pool)
-    }
-
-    pub(crate) fn managed(
-        contents: &str,
-        database: controller::Database,
-        dagger: PathBuf,
-        workspace_root: &Path,
-    ) -> Result<Self> {
-        let config = Config::parse_file(contents)?;
-        ensure!(
-            !config.pool.workers.iter().any(Worker::leases_aws),
-            "tailscale:// workers belong in a pull agent config, not a controller config"
-        );
-        let egress = config.egress.map(Egress::load).transpose()?;
-        let storage = config.storage.map(Storage::new).transpose()?;
-        ensure!(
-            storage.is_none() || egress.is_some(),
-            "controller storage requires an egress signing key"
-        );
-        if let Some(signer) = &egress {
-            signer.ensure_key_outside(workspace_root)?;
-        }
-        let source_files = if config.source_file_cache {
-            match SourceFiles::new(workspace_root) {
-                Ok(cache) => Some(cache),
-                Err(error) => {
-                    eprintln!("buildpool: source file cache unavailable: {error:#}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        Ok(Self {
-            readiness: readiness::Readiness::load(&config.pool, workspace_root)?,
-            config: config.pool,
-            egress,
-            leased_egress: None,
-            slots: Slots::Sqlite(database),
-            source_files,
-            storage,
-            dagger,
-            aws: OnceCell::new(),
-            tart: tart::Host::default(),
-        })
-    }
-
     pub(crate) fn aws_config(&self) -> Option<&AwsConfig> {
         self.config.aws.as_ref()
     }
@@ -509,6 +430,7 @@ impl Pool {
             } else {
                 0
             };
+            let span = (started, prior_queue_ms);
             let mut report = Attempt {
                 job: ticket.id.clone(),
                 attempt: number,
@@ -531,9 +453,7 @@ impl Pool {
                     Outcome::InfrastructureError
                 };
                 report.timing.queue_ms = prior_queue_ms;
-                let outcome = report.outcome;
-                self.record(ticket, report, started, prior_queue_ms);
-                return Err(ended(error, outcome));
+                return Err(self.fail(ticket, report, span, error));
             }
             let wait = options.wait_for_slot.saturating_sub(Duration::from_millis(
                 prior_queue_ms.saturating_sub(ticket.paused_queue_ms),
@@ -542,6 +462,8 @@ impl Pool {
             // A reserved slot is already held: failing to reach its engine is
             // a broken worker, not a wait for capacity.
             let held = reserved.is_some() && !expired;
+            // Stays false when a cancellation ends the job before this is polled.
+            let mut connecting = false;
             let connection = if expired {
                 Err(anyhow::anyhow!("job exceeded its queue deadline"))
             } else {
@@ -549,6 +471,7 @@ impl Pool {
                     biased;
                     _ = cancel.cancelled() => Err(anyhow::anyhow!("job cancelled while waiting for a slot")),
                     outcome = async {
+                        connecting = true;
                         if let Some(slot) = reserved.take() {
                             self.connect(slot, leased_target.take(), &job, &ticket.id, number, (options.timeout, false, granted.as_ref())).await
                         } else {
@@ -576,9 +499,11 @@ impl Pool {
                     } else {
                         Outcome::QueueDeadline
                     };
-                    let outcome = report.outcome;
-                    self.record(ticket, report, started, prior_queue_ms);
-                    return Err(ended(error, outcome));
+                    // Connecting is all a held slot did until now.
+                    if held && connecting {
+                        report.timing.connection_ms = Some(milliseconds(started.elapsed()));
+                    }
+                    return Err(self.fail(ticket, report, span, error));
                 }
             };
             report.worker = Some(slot.worker.name.clone());
@@ -675,8 +600,8 @@ impl Pool {
             // disappears just after returning it. Only a missing result can retry.
             if cancel.is_cancelled() || execution.is_none() {
                 report.outcome = Outcome::Cancelled;
-                self.record(ticket, report, started, prior_queue_ms);
-                return Err(ended(anyhow::anyhow!("job cancelled"), Outcome::Cancelled));
+                let error = anyhow::anyhow!("job cancelled");
+                return Err(self.fail(ticket, report, span, error));
             }
             match execution.expect("no execution result is only possible on cancellation") {
                 Ok(Ok(mut result)) => {
@@ -694,7 +619,7 @@ impl Pool {
                     };
                     result.attempts = number;
                     result.timing = report.timing.clone();
-                    self.record(ticket, report, started, prior_queue_ms);
+                    self.record(ticket, report, span);
                     let storage_output_key = transfer
                         .as_ref()
                         .filter(|_| result.exit_code == 0)
@@ -706,8 +631,7 @@ impl Pool {
                 }
                 Err(error) => {
                     report.outcome = Outcome::Timeout;
-                    self.record(ticket, report, started, prior_queue_ms);
-                    return Err(ended(error.into(), Outcome::Timeout))
+                    return Err(self.fail(ticket, report, span, error.into()))
                         .context("job exceeded its execution deadline");
                 }
                 Ok(Err(error)) => {
@@ -719,8 +643,8 @@ impl Pool {
                             biased;
                             _ = cancel.cancelled() => {
                                 report.outcome = Outcome::Cancelled;
-                                self.record(ticket, report, started, prior_queue_ms);
-                                return Err(ended(anyhow::anyhow!("job cancelled"), Outcome::Cancelled));
+                                let error = anyhow::anyhow!("job cancelled");
+                                return Err(self.fail(ticket, report, span, error));
                             }
                             lost = self.confirm_worker_loss(target, &slot.worker.name) => lost,
                         }
@@ -730,8 +654,7 @@ impl Pool {
                     if lost {
                         report.outcome = Outcome::Interrupted;
                     }
-                    let outcome = report.outcome;
-                    self.record(ticket, report, started, prior_queue_ms);
+                    let error = self.fail(ticket, report, span, error);
                     if lost {
                         // A stale inventory can still list a reclaimed instance.
                         self.slots.mark_draining(&slot.worker.name)?;
@@ -739,7 +662,7 @@ impl Pool {
                             continue;
                         }
                     }
-                    return Err(ended(error, outcome));
+                    return Err(error);
                 }
             }
         }
@@ -770,12 +693,31 @@ impl Pool {
         .unwrap_or(false)
     }
 
-    fn record(&self, ticket: &Ticket, mut attempt: Attempt, start: Instant, queued_ms: u64) {
+    /// Record a failed attempt and tag its error with how the attempt ended.
+    fn fail(
+        &self,
+        ticket: &Ticket,
+        attempt: Attempt,
+        (start, queued_ms): (Instant, u64),
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        let outcome = attempt.outcome;
+        let timing = self.record(ticket, attempt, (start, queued_ms));
+        ended(error, outcome, timing)
+    }
+
+    fn record(
+        &self,
+        ticket: &Ticket,
+        mut attempt: Attempt,
+        (start, queued_ms): (Instant, u64),
+    ) -> Timing {
         attempt.finished_ms = now_ms();
         attempt.timing.total_ms = queued_ms.saturating_add(milliseconds(start.elapsed()));
         if let Err(error) = ticket.record(&attempt) {
             eprintln!("buildpool: could not record job timing: {error:#}");
         }
+        attempt.timing
     }
 }
 

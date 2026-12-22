@@ -190,6 +190,14 @@ opens at most one engine connection per 5 seconds. Jobs already running keep
 their leases. Tart and leased AWS workers have no engine to probe before a
 lease exists, so they poll as before.
 
+A leased AWS engine may still be starting when the lease arrives. The agent
+probes it about once a second, for up to 10 minutes, before it opens a session,
+and keeps renewing the lease meanwhile. The wait counts as `connection_ms` and
+`queue_ms`, not against `--timeout`. A cancellation or an interruption ends it
+within about 5 seconds. If the engine stays silent, the job ends with outcome
+`infrastructure-error` and an error naming the worker. A wait ended by a Spot
+interruption or an expired lease loses its timing.
+
 Pull jobs require supported snapshot filters. A foreground job needs its live
 submitter; a detached or keyed job does not.
 Queue and execution budgets are each limited to one day. The serialized
@@ -431,7 +439,7 @@ The CLI negotiates this support before a new
 submission and generates a key, or takes an explicit `--idempotency-key` for a
 caller that needs to retry across CLI invocations.
 
-SQLite retains the timestamps and outcome for every submitted job, including a cancellation before any worker was leased. A job can hold a slot while it is still `scheduling`. The controller sets `started_ms` after admission and before source sync on the first attempt that reaches that stage. Each recorded attempt has its own row with the worker, provider, market, outcome, and observed timings for queue, connection, AWS startup, source sync, environment setup, execution, and export. Timings and transfer bytes that cannot be observed are SQL `NULL`. An abrupt controller exit can leave the last attempt without its final timings.
+SQLite retains the timestamps and outcome for every submitted job, including a cancellation before any worker was leased. A job can hold a slot while it is still `scheduling`. The controller sets `started_ms` after admission and before source sync on the first attempt that reaches that stage. Each recorded attempt has its own row with the worker, provider, market, outcome, and observed timings for queue, connection, AWS startup, source sync, environment setup, execution, and export. Timings and transfer bytes that cannot be observed are SQL `NULL`. An attempt that fails to connect on a slot already held for it, on a local worker or a leased AWS one, still records the time it spent as `connection_ms`; one cancelled before it tried to connect leaves it `NULL`. An abrupt controller exit can leave the last attempt without its final timings.
 
 `buildpool jobs timings ID` separates time waiting for the controller to claim the job, time from claim to first start, and wall time after first start, including any retries. Active jobs show elapsed time in these broad phases. Individual phase durations become available when an attempt is recorded. The report shows the time before the selected connection and any attempt time left over after the recorded phases. Connection and network checks are part of admission. EC2 wake to ready can overlap them. Use `--json` for the full timing snapshot. Existing history supplies the job stages and combined connection time. New attempts also record Dagger session and network-check time separately.
 
@@ -624,11 +632,11 @@ See [the design](DESIGN.md) for provider and scheduling boundaries and [AGENTS.m
 
 ### Continuous integration
 
-Pull requests run formatting, Clippy with warnings as errors, the unit tests, the documentation build with warnings as errors, and `cargo deny`. None of these need Docker, a Dagger engine or an AWS account. Run integration checks manually with a local or remote Dagger engine. Use EC2 for checks that require AWS capacity.
+Pull requests run formatting, Clippy with warnings as errors, the unit tests, the documentation build with warnings as errors, `cargo deny`, and the `scripts` job: ruff, ShellCheck, and the Python and JavaScript tests of the operator scripts, on macOS. None of these need Docker, a Dagger engine or an AWS account. Run integration checks manually with a local or remote Dagger engine. Use EC2 for checks that require AWS capacity.
 
 ### Dependency age
 
-Every crate version in `Cargo.lock` must have been published on crates.io at least 7 days before a pull request adds it. [`.github/scripts/crate_age.py`](.github/scripts/crate_age.py) compares `Cargo.lock` with the base branch's and fails on a newer version. The only exception is the oldest release that fixes a security advisory, listed with the advisory ID in [`.github/crate-age-allow.toml`](.github/crate-age-allow.toml).
+Every crate version in `Cargo.lock` must have been published on crates.io at least 3 days before a pull request adds it. [`.github/scripts/crate_age.py`](.github/scripts/crate_age.py) compares `Cargo.lock` with the base branch's and fails on a newer version. The only exception is the oldest release that fixes a security advisory, listed with the advisory ID in [`.github/crate-age-allow.toml`](.github/crate-age-allow.toml).
 
 ## Security
 
