@@ -1,6 +1,8 @@
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 import importlib.util
+import io
 import json
+import plistlib
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +13,7 @@ from unittest.mock import patch
 
 import install
 import services
+from test_pull_agents import Launchd
 
 spec = importlib.util.spec_from_file_location("tart", Path(__file__).resolve().parents[2] /
                                              "crates/buildpool/src/engine/tart.py")
@@ -137,6 +140,66 @@ class Studio(unittest.TestCase):
         self.assertEqual((base / "guest-dns.sh").stat().st_mode & 0o777, 0o600)
         self.assertEqual((base / "aws-credentials.sh").stat().st_mode & 0o777, 0o700)
         self.assertEqual(sorted(p.name for p in base.iterdir()), ["aws-credentials.sh", "guest-dns.sh", "run-worker.sh"])
+
+    def installed(self, launchd):
+        """services.install() against launchd and directories of this test only; its exit code and output."""
+        out = io.StringIO()
+        self.assertFalse(self.root.is_relative_to(Path.home()), "a test must never install into the real home")
+        paths = dict(BASE=self.root, ROOT=self.root / "operations", AGENTS=self.root / "agents",
+                     LOG=self.root / "logs", BACKUPS=self.backups, DB=self.database)
+        with patch.multiple(services, **paths), patch.object(services.pull_agents, "ROOT", self.root / "ohio"), \
+                patch.object(services.pull_agents, "WRAPPER", self.root / "bin/buildpool-ohio"), \
+                launchd.patched(), redirect_stdout(out):
+            return services.install(), out.getvalue()
+
+    def test_install_refreshes_the_worker_scripts_below_the_patched_base(self):
+        # A default argument would keep the real BASE, and a test would write to the real installation.
+        (self.root / "run-worker.sh").write_text("old worker")
+        self.assertEqual(self.installed(Launchd())[0], 0)
+        self.assertNotEqual((self.root / "run-worker.sh").read_text(), "old worker")
+
+    def test_an_agent_that_does_not_stop_leaves_the_others_running(self):
+        # bp-0jo.23: a stuck console aborted install and left backup and health down.
+        launchd = Launchd()
+        self.assertEqual(self.installed(launchd)[0], 0)
+        launchd.stuck.add("dev.buildpool.console")
+        launchd.calls.clear()
+        code, out = self.installed(launchd)
+        self.assertEqual(code, 1)
+        self.assertIn("dev.buildpool.console: error, run services.py install again", out)
+        self.assertEqual([Path(c[-1]).stem for c in launchd.calls if c[1] == "bootstrap"],
+                         ["dev.buildpool.backup", "dev.buildpool.health"])
+
+    def test_install_may_run_under_another_interpreter_but_not_over_another_installation(self):
+        launchd = Launchd()
+        self.assertEqual(self.installed(launchd)[0], 0)
+        plist = self.root / "agents/dev.buildpool.health.plist"
+        spec = plistlib.loads(plist.read_bytes())
+        plist.write_bytes(plistlib.dumps(dict(spec, ProgramArguments=["/old/python3", *spec["ProgramArguments"][1:]])))
+        self.assertEqual(self.installed(launchd)[0], 0)
+        self.assertEqual(plistlib.loads(plist.read_bytes())["ProgramArguments"][0], sys.executable)
+        plist.write_bytes(plistlib.dumps(dict(spec, ProgramArguments=[sys.executable, "/other/services.py", "health"])))
+        code, out = self.installed(launchd)
+        self.assertEqual(code, 1)
+        self.assertIn("another installation owns dev.buildpool.health", out)
+
+    def test_the_installed_copy_runs_without_the_checkout(self):
+        self.assertEqual(self.installed(Launchd())[0], 0)
+        result = subprocess.run([sys.executable, "-B", "-c", "import services"], cwd=self.root / "operations",
+                                capture_output=True, text=True, env={"HOME": str(self.root)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_an_old_python_is_refused_with_the_command_to_use(self):
+        # bp-bab: macOS ships Python 3.9, which has no tomllib.
+        for name in ("services.py", "install.py"):
+            script = Path(services.__file__).with_name(name)
+            code = (f"import runpy, sys; sys.version_info = (3, 9, 6); sys.modules['tomllib'] = None; "
+                    f"runpy.run_path({str(script)!r}, run_name='__main__')")
+            result = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True,
+                                    env={"HOME": str(self.root)})
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("uv run --no-project --python 3.13 python ops/studio/" + name, result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
 
     def test_health_rejects_stale_snapshot(self):
         with patch.object(services, "BACKUPS", self.backups):

@@ -1,4 +1,10 @@
 """Install and run the Studio's local console, online snapshots and checks."""
+import sys
+
+if sys.version_info < (3, 11):
+    sys.exit("services.py needs Python 3.11 or later, and this is " + sys.version.split()[0]
+             + ". Run it with: uv run --no-project --python 3.13 python ops/studio/services.py")
+
 import getpass
 import json
 import os
@@ -7,14 +13,14 @@ import plistlib
 import shutil
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import time
 import tomllib
 import urllib.request
-from contextlib import closing
+from contextlib import closing, nullcontext
 
 import pull_agents
+import slot_locks
 
 HOME = Path.home()
 BASE = HOME / "Library/Application Support/Buildpool"
@@ -240,7 +246,18 @@ def health():
     return int(bool(errors))
 
 
-def agent(task, arguments, interval=None, environ=None, extra=None, restart=True):
+def same_owner(old, new):
+    """Whether two ProgramArguments start the same installed program.
+
+    For a services.py task the script decides: install may run under another
+    interpreter than last time."""
+    if new[1:2] == [str(ROOT / "services.py")]:
+        return old[1:3] == new[1:3]
+    return old[:2] == new[:2]
+
+
+def agent(task, arguments, interval=None, environ=None, extra=None, restart=True, hold=nullcontext):
+    """Write and load dev.buildpool.<task>, stopping a loaded one inside the context hold() returns."""
     label = "dev.buildpool." + task
     plist = AGENTS / (label + ".plist")
     spec = dict(Label=label, ProgramArguments=arguments, RunAtLoad=True,
@@ -256,19 +273,23 @@ def agent(task, arguments, interval=None, environ=None, extra=None, restart=True
     domain = f"gui/{os.getuid()}"
     if plist.exists():
         old = plistlib.loads(plist.read_bytes())
-        if old["ProgramArguments"][:2] != arguments[:2]:
+        if not same_owner(old["ProgramArguments"], arguments):
             raise RuntimeError(f"another installation owns {label}")
         # An unchanged job keeps running when asked to, rather than cancel its work.
         if not restart and old == spec and subprocess.run(
                 ["launchctl", "print", domain + "/" + label], capture_output=True).returncode == 0:
             return
-        # Wait for launchd to unload the old job: bootstrapping over it fails.
-        pull_agents.stop(label, plist)
-    plist.write_bytes(plistlib.dumps(spec))
-    subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
+    else:
+        hold = nullcontext
+    with hold():
+        if plist.exists():
+            # Wait for launchd to unload the old job: bootstrapping over it fails.
+            pull_agents.stop(label, plist)
+        plist.write_bytes(plistlib.dumps(spec))
+        subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
 
 
-def refresh_worker_scripts(source, base=BASE):
+def refresh_worker_scripts(source, base):
     # The worker LaunchAgent reads these at its next start, so an update
     # takes effect at the next restart or reboot without stopping the worker.
     if not (base / "run-worker.sh").exists():
@@ -282,13 +303,14 @@ def refresh_worker_scripts(source, base=BASE):
 
 
 def install():
+    """Install or update everything; 1 when a LaunchAgent was left as it is or did not start."""
     ui = Path(__file__).resolve().parents[2] / "control-ui"
     for path in [ROOT, AGENTS, LOG]:
         path.mkdir(mode=0o700, exist_ok=True, parents=True)
-    refresh_worker_scripts(Path(__file__).resolve().parent)
-    # services.py imports pull_agents.py, so that one goes first.
-    shutil.copy2(Path(pull_agents.__file__), ROOT / "pull_agents.py")
-    shutil.copy2(__file__, ROOT / "services.py")
+    refresh_worker_scripts(Path(__file__).resolve().parent, BASE)
+    # The health agent may start at any moment, so a module goes before the ones that import it.
+    for module in (slot_locks.__file__, pull_agents.__file__, __file__):
+        shutil.copy2(module, ROOT)
     shutil.copy2(ui / "serve.py", ROOT)
     shutil.copytree(ui / "static", ROOT / "static", dirs_exist_ok=True)
     (ROOT / "control.toml").write_text(f'''listen_port = {PORT}
@@ -297,15 +319,24 @@ label = "Studio"
 url = "http://127.0.0.1:7347"
 token_env = "BUILDPOOL_STUDIO_OBSERVER"
 ''')
+    failed = False
     for task, interval in [("console", None), ("backup", 86400), ("health", 300)]:
-        agent(task, [sys.executable, str(ROOT / "services.py"), task], interval)
+        try:
+            agent(task, [sys.executable, str(ROOT / "services.py"), task], interval)
+        except pull_agents.ERRORS as exc:
+            # The other agents do not depend on this one: never leave them down for it.
+            print(f"dev.buildpool.{task}: error, run services.py install again: {exc}")
+            failed = True
+            continue
         if task == "backup":
             for _ in range(30):
                 if any(BACKUPS.glob("controller-*.sqlite")):
                     break
                 time.sleep(1)
-    return pull_agents.install(lambda task, arguments, extra: agent(task, arguments, extra=extra, restart=False),
-                               AGENTS, DB, Path(__file__).resolve().parent)
+    pull = pull_agents.install(
+        lambda task, arguments, extra, hold: agent(task, arguments, extra=extra, restart=False, hold=hold),
+        AGENTS, DB, Path(__file__).resolve().parent)
+    return int(failed or bool(pull))
 
 
 if __name__ == "__main__":

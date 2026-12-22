@@ -1,3 +1,4 @@
+import fcntl
 from pathlib import Path
 import plistlib
 import sqlite3
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 import pull_agents
 import services
+import slot_locks
 
 HERE = Path(__file__).resolve().parent
 ENGINE = "dev.buildpool." + pull_agents.ENGINE
@@ -125,7 +127,7 @@ class PullAgents(unittest.TestCase):
                 patch.object(services, "AGENTS", self.agents), patch.object(services, "LOG", self.work / "logs"), \
                 self.launchd.patched(), redirect_stdout(self.out):
             return pull_agents.install(
-                lambda task, args, extra: services.agent(task, args, extra=extra, restart=False),
+                lambda task, args, extra, hold: services.agent(task, args, extra=extra, restart=False, hold=hold),
                 self.agents, database or self.work / "retired.sqlite", HERE, items)
 
     def health(self, probe=lambda _: None, database=None):
@@ -244,8 +246,8 @@ class PullAgents(unittest.TestCase):
         self.assertEqual(engine["ProgramArguments"],
                          [str(self.wrapper), "--agent", "linux", "engine", "bp-0jo", "dagger-test"],
                          "without colima.conf: today's profile and container")
-        self.assertEqual(engine["EnvironmentVariables"], dict(PATH=pull_agents.ENGINE_PATH,
-                                                              COLIMA_HOME=str(self.colima_home)))
+        self.assertEqual({key: engine["EnvironmentVariables"][key] for key in ("PATH", "COLIMA_HOME")},
+                         dict(PATH=pull_agents.ENGINE_PATH, COLIMA_HOME=str(self.colima_home)))
         starts = [Path(c[-1]).stem for c in self.launchd.calls if c[1] == "bootstrap"]
         self.assertLess(starts.index(ENGINE), starts.index("dev.buildpool.pull-linux-1"))
         spec = plistlib.loads((self.agents / "dev.buildpool.pull-linux-1.plist").read_bytes())
@@ -536,7 +538,8 @@ class PullAgents(unittest.TestCase):
 
     def test_bootout_gives_up_after_the_exit_timeout_and_keeps_the_plist(self):
         label = "dev.buildpool.pull-linux-1"
-        for spec, waited in [(dict(ExitTimeOut=60), 75), ({}, 35), (dict(ExitTimeOut="x"), 35)]:
+        for spec, waited in [(dict(ExitTimeOut=90), 105), (dict(ExitTimeOut=60), 75), (dict(ExitTimeOut=5), 75), ({}, 75),
+                             (dict(ExitTimeOut="x"), 75)]:
             with self.subTest(spec=spec):
                 self.launchd.now = 0
                 (self.agents / (label + ".plist")).write_bytes(plistlib.dumps(dict(Label=label, **spec)))
@@ -546,6 +549,22 @@ class PullAgents(unittest.TestCase):
                     pull_agents.bootout(self.agents, label)
                 self.assertEqual(self.launchd.now, waited)
                 self.assertTrue((self.agents / (label + ".plist")).exists())
+
+    def test_a_slow_bootout_counts_against_the_wait(self):
+        label = "dev.buildpool.pull-linux-1"
+        self.launchd.loaded.add(label)
+        self.launchd.stuck.add(label)
+        call = self.launchd.__call__
+
+        def slow(argv, **kwargs):
+            if argv[1] == "bootout":
+                self.launchd.sleep(50)
+            return call(argv, **kwargs)
+
+        with self.launchd.patched() as stack, self.assertRaisesRegex(RuntimeError, "still loaded"):
+            stack.enter_context(patch.object(subprocess, "run", slow))
+            pull_agents.stop(label, self.agents / (label + ".plist"))
+        self.assertEqual(self.launchd.now, 75)
 
     def test_launchctl_print_is_unloaded_only_on_113(self):
         self.launchd.loaded.add("dev.buildpool.a")
@@ -625,6 +644,98 @@ class PullAgents(unittest.TestCase):
         self.assertEqual(self.loaded(), {"dev.buildpool.pull-linux-1"})
         spec = plistlib.loads((self.agents / "dev.buildpool.pull-linux-1.plist").read_bytes())
         self.assertEqual(spec["ThrottleInterval"], 30)
+
+    def restarted(self):
+        """The labels the last install booted out."""
+        return [c[-1].rsplit("/", 1)[-1] for c in self.launchd.calls if c[1] == "bootout"]
+
+    def busy(self, state, name):
+        """Hold a slot's lock as the worker of a running job does."""
+        state.mkdir(exist_ok=True)
+        file = open(state / f"{name}.lock", "w")
+        self.addCleanup(file.close)
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return file
+
+    def scripts(self, **changed):
+        """A copy of the scripts install reads, with a line added to those in changed."""
+        source = self.work / "source"
+        source.mkdir(exist_ok=True)
+        for name in ("pull-agent.sh", "guest-dns.sh", "pull-engine-check.sh"):
+            (source / name).write_bytes((HERE / name).read_bytes() + changed.get(name[:5], "").encode())
+        return patch(f"{__name__}.HERE", source)
+
+    def test_a_new_wrapper_restarts_idle_slots_and_leaves_a_busy_one_with_its_job(self):
+        self.ready()
+        self.configure("macos", MACOS.format(slots=2))
+        self.assertEqual(self.install(), 0)
+        job = self.busy(self.root / "macos/state", "studio-macos-1")
+        self.launchd.calls.clear()
+        with self.scripts(**{"pull-": "# new"}):
+            self.assertEqual(self.install(), 1)
+            self.assertEqual(self.restarted(), ["dev.buildpool.pull-macos-2"])
+            self.assertIn("pull-macos-1: error, left as it is: not restarted: slot 1 is busy after 300s",
+                          self.out.getvalue())
+            self.assertGreaterEqual(self.launchd.now, 300)
+            self.assertLess(self.launchd.now, 310)
+            self.launchd.calls.clear()
+            job.close()
+            self.assertEqual(self.install(), 0, "the next install restarts the slot it could not")
+            self.assertEqual(self.restarted(), ["dev.buildpool.pull-macos-1"])
+            self.launchd.calls.clear()
+            self.assertEqual(self.install(), 0)
+            self.assertEqual(self.restarted(), [])
+
+    def test_a_slot_restarts_as_soon_as_its_job_ends_and_stays_locked_meanwhile(self):
+        self.ready()
+        self.configure("macos", MACOS.format(slots=1))
+        self.assertEqual(self.install(), 0)
+        state = self.root / "macos/state"
+        # The job was leased before the worker was renamed in worker.toml.
+        job = self.busy(state, "old-name-1")
+        seen = []
+        sleep, call = self.launchd.sleep, self.launchd.__call__
+
+        def finish(seconds):
+            sleep(seconds)
+            if self.launchd.now >= 20:
+                job.close()
+
+        def run(argv, **kwargs):
+            if argv[1] in ("bootout", "bootstrap"):
+                seen.append((argv[1], slot_locks.take(state, "studio-macos", 1)))
+            return call(argv, **kwargs)
+
+        start = self.launchd.now
+        with patch.object(self.launchd, "sleep", finish), self.scripts(**{"pull-": "# new"}):
+            patched = self.launchd.patched
+
+            def patches():
+                stack = patched()
+                stack.enter_context(patch.object(subprocess, "run", run))
+                return stack
+
+            with patch.object(self.launchd, "patched", patches):
+                self.assertEqual(self.install(), 0, self.out.getvalue())
+        self.assertEqual(seen, [("bootout", None), ("bootstrap", None)], "nothing can lease during the restart")
+        self.assertLess(self.launchd.now - start, 40)
+        self.assertIn("Waiting for pull-macos-1", self.out.getvalue())
+        with slot_locks.hold(state, "studio-macos", [1]):
+            pass  # install released the slot
+
+    def test_new_guest_scripts_restart_the_engine_only_when_no_linux_slot_is_busy(self):
+        self.ready()
+        self.configure("linux", LINUX.format(slots=2))
+        self.assertEqual(self.install(), 0)
+        job = self.busy(self.root / "state", "studio-2")
+        self.launchd.calls.clear()
+        with self.scripts(**{"guest": "# new"}):
+            self.assertEqual(self.install(), 1)
+            self.assertEqual(self.restarted(), [], "the engine serves a running job; the slots read no guest script")
+            self.assertIn("pull-linux-engine: error, left as it is: not restarted: slot 2 is busy", self.out.getvalue())
+            job.close()
+            self.assertEqual(self.install(), 0)
+            self.assertEqual(self.restarted(), [ENGINE])
 
     def test_retire_never_touches_a_pull_linux_plist_it_did_not_write(self):
         self.ready()
