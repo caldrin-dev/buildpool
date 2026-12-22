@@ -31,7 +31,7 @@ slots = 1
 engine = 'tailscale://tail.ts.net:1234'";
 
 /// A pull agent's pool whose `dagger` records that it ran in `opened`.
-pub(super) fn pool(dir: &Path, port: u16, limit: Duration) -> Pool {
+fn pool(dir: &Path, port: u16, limit: Duration) -> Pool {
     let dagger = fake::dagger(dir, port, "exit 0");
     let mut pool = Pool::new(Config::parse(CONFIG).unwrap(), dir, dagger).unwrap();
     pool.start = Start::quick(limit);
@@ -75,7 +75,7 @@ fn job(source: &Path) -> Job {
     }
 }
 
-pub(super) async fn execute(
+async fn execute(
     pool: &Pool,
     dir: &Path,
     engine: &str,

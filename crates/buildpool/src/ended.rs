@@ -35,18 +35,7 @@ impl fmt::Display for Unclosed {
     }
 }
 
-/// Added to the error of an execution whose source did not reach the engine,
-/// so none of the job's own code ran.
-#[derive(Debug)]
-pub(crate) struct NotStarted;
-
-impl fmt::Display for NotStarted {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("syncing the job's source to the engine")
-    }
-}
-
-/// The engine of a leased slot did not answer before the job's command started.
+/// The engine of a leased slot did not answer during the whole setup wait.
 #[derive(Debug)]
 pub(crate) struct EngineSilent {
     pub fault: EngineFault,
@@ -61,7 +50,7 @@ impl fmt::Display for EngineSilent {
 
 impl Error for EngineSilent {}
 
-/// How the leased engine failed the job of a tagged execution error, if it did.
+/// Why a tagged execution error calls the leased engine dead, if it does.
 pub(crate) fn engine_fault_of(error: &anyhow::Error) -> Option<EngineFault> {
     let ended = error.downcast_ref::<Ended>()?;
     ended

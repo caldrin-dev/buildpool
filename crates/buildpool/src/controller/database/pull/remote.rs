@@ -274,6 +274,7 @@ impl Database {
             };
             // A worker whose engine was found dead is the last choice, even
             // after its cool-down, until a job has worked there again.
+            engine_faults::prune(tx, now)?;
             let mut ranked = offers
                 .iter()
                 .filter(|offer| offer.usable())

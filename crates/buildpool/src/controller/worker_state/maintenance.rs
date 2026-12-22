@@ -118,6 +118,8 @@ impl Database {
                     "UPDATE worker_maintenance SET paused_ms=NULL WHERE worker=?1",
                     [worker],
                 )?;
+                // The operator says that the worker is fine.
+                engine_faults::forget(tx, worker)?;
             }
             Ok(Some(status(tx, worker)?))
         })?;

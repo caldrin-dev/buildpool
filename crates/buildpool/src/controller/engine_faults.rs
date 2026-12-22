@@ -1,28 +1,21 @@
 //! Engines of leased AWS slots that a pull agent found dead.
 //!
 //! The controller has no route to a leased engine, so it learns this only from
-//! the agent that leased it. A worker whose engine did not answer takes no new
-//! lease for [`COOLDOWN_MS`]. Nothing here stops or replaces an instance: its
+//! the agent that leased it, which reports an engine that did not answer during
+//! its whole setup wait. That worker takes no new lease for [`COOLDOWN_MS`], or
+//! until an operator resumes it from a maintenance pause. Nothing here stops or replaces an instance: its
 //! slots count as occupied meanwhile, so scaling, demand and idle stop act as
 //! they do for a busy worker.
 //!
 //! An agent whose own network is broken finds every engine dead. What limits
 //! the damage is written down at [`report`].
-use super::{
-    EngineCooldown, EngineFault,
-    database::timestamp_ms,
-    pull::{LEASE_MS, Remote},
-};
+use super::{EngineCooldown, EngineFault, database::timestamp_ms, pull::Remote};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 /// How long an engine found dead gets no job. Retrying one costs a job up to
 /// ten minutes, and a wrong report costs the pool a worker for this long.
 pub(super) const COOLDOWN_MS: u64 = 15 * 60 * 1000;
-
-/// How recently an agent must have finished a job on another AWS worker to
-/// show that its own network works.
-const PROOF_MS: u64 = 2 * LEASE_MS;
 
 /// A worker found dead is tried after the others until one of its engines
 /// answers, or for this long. An instance that is gone leaves its row behind.
@@ -89,6 +82,19 @@ pub(super) fn answered(conn: &Connection, worker: &str, slot: u16) -> Result<()>
     Ok(())
 }
 
+/// Drops reports too old to matter, and those from the future: the clock was set
+/// back, and they must not count again once it gets there.
+pub(super) fn prune(conn: &Connection, now: u64) -> Result<()> {
+    conn.execute(
+        "DELETE FROM engine_faults WHERE at_ms<=?1 OR at_ms>?2",
+        [
+            timestamp_ms(now.saturating_sub(REMEMBERED_MS)),
+            timestamp_ms(now),
+        ],
+    )?;
+    Ok(())
+}
+
 /// The worker starts afresh.
 pub(super) fn forget(conn: &Connection, worker: &str) -> Result<()> {
     conn.execute("DELETE FROM engine_faults WHERE worker=?1", [worker])?;
@@ -106,8 +112,11 @@ pub(super) fn forget(conn: &Connection, worker: &str) -> Result<()> {
 ///   host works. Then at most this one slot cools down, and only if it has an
 ///   engine of its own and the host itself refused the connection.
 /// - No answer at all may mean that the agent's own network is broken. Such
-///   reports by one agent identity cool down one worker at a time, unless the
-///   identity has just finished a job on another AWS worker.
+///   reports by one agent identity cool down one worker at a time. Each further
+///   one takes a job that the identity leased after the last such report and
+///   finished on another AWS worker.
+///
+/// A refusal has no such limit, so an agent is trusted not to invent one.
 pub(super) fn report(
     tx: &Transaction<'_>,
     reporter: &str,
@@ -116,6 +125,7 @@ pub(super) fn report(
     fault: EngineFault,
     now: u64,
 ) -> Result<String> {
+    prune(tx, now)?;
     let worker = &remote.worker;
     let shared = remote.slot_resources.is_none();
     let unanswered = fault == EngineFault::Unanswered;
@@ -136,32 +146,12 @@ pub(super) fn report(
             "{found}, but another job finished there meanwhile; still leasing it"
         ));
     }
-    if unanswered && !reaches_others(tx, reporter, now)? {
-        let other: Option<String> = tx
-            .query_row(
-                "SELECT worker FROM engine_faults WHERE reporter=?1 AND worker<>?2
-                 AND fault=?3 AND at_ms>?4 AND at_ms<=?5 LIMIT 1",
-                params![
-                    reporter,
-                    worker,
-                    fault.name(),
-                    since(now),
-                    timestamp_ms(now)
-                ],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(other) = other {
-            return Ok(format!(
-                "{found}, nor any on {other}, so its own network may be broken; \
-                 still leasing {worker}"
-            ));
-        }
+    if unanswered && let Some(other) = unproven(tx, reporter, worker, now)? {
+        return Ok(format!(
+            "{found}, nor any on {other}, so its own network may be broken; \
+             still leasing {worker}"
+        ));
     }
-    tx.execute(
-        "DELETE FROM engine_faults WHERE at_ms<?1",
-        [timestamp_ms(now.saturating_sub(REMEMBERED_MS))],
-    )?;
     tx.execute(
         "INSERT OR REPLACE INTO engine_faults(worker,slot,fault,reporter,shared,whole,at_ms)
          VALUES(?1,?2,?3,?4,?5,?6,?7)",
@@ -182,15 +172,33 @@ pub(super) fn report(
     ))
 }
 
-/// Whether `reporter` finished a job on an AWS worker a moment ago.
-fn reaches_others(tx: &Transaction<'_>, reporter: &str, now: u64) -> Result<bool> {
-    Ok(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM jobs JOIN pull_jobs p ON p.job_id=jobs.id
-             WHERE jobs.result IS NOT NULL AND jobs.finished_ms>=?1
-             AND p.worker=?2 AND p.remote IS NOT NULL)",
-        params![timestamp_ms(now.saturating_sub(PROOF_MS)), reporter],
-        |row| row.get(0),
-    )?)
+/// A worker other than `worker` that cools down because it did not answer
+/// `reporter`, which has not shown since then that its own network works. A job
+/// leased earlier may have ended just before that network broke.
+fn unproven(
+    tx: &Transaction<'_>,
+    reporter: &str,
+    worker: &str,
+    now: u64,
+) -> Result<Option<String>> {
+    Ok(tx
+        .query_row(
+            "SELECT worker FROM engine_faults AS silent
+             WHERE reporter=?1 AND worker<>?2 AND fault=?3 AND at_ms>?4
+             AND NOT EXISTS(SELECT 1 FROM jobs JOIN pull_jobs p ON p.job_id=jobs.id
+                 WHERE p.worker=?1 AND p.remote IS NOT NULL
+                 AND jobs.result IS NOT NULL AND jobs.started_ms>silent.at_ms
+                 AND json_extract(jobs.result,'$.worker')<>?2)
+             LIMIT 1",
+            params![
+                reporter,
+                worker,
+                EngineFault::Unanswered.name(),
+                since(now)
+            ],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 #[cfg(test)]

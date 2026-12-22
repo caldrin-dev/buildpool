@@ -360,7 +360,7 @@ impl Database {
             Ok((accepted, true, noted))
         })?;
         if let Some(noted) = noted {
-            eprintln!("buildpool: {noted}");
+            crate::log_line!("buildpool: {noted}");
         }
         if changed {
             self.notify().notify_waiters();

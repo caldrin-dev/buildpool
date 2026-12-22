@@ -494,7 +494,7 @@ impl Session {
             self.import_source(job, &excludes, fields, &settings).await
         };
         timing.source_sync_ms = Some(milliseconds(sync.elapsed()));
-        let (source, reused_source_path) = source.context(crate::ended::NotStarted)?;
+        let (source, reused_source_path) = source?;
         timing.source_file_cache = reused_source_path;
         let (mut operations, mut pointer, mut depth) = match &job.container {
             ContainerSource::Image(image) => (

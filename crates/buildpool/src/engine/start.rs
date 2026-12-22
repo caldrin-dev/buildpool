@@ -8,16 +8,10 @@
 //! the job's one attempt while the agent renews the lease, so a cancellation,
 //! an interruption notice or the agent stopping ends it early.
 //!
-//! A job that fails before its command started may have lost its engine, or
-//! have failed on this side, for example without a Dagger client. The agent
-//! asks the engine again to tell the two apart. Whether an engine is dead is
-//! only ever read from a probe, never from another error.
+//! Only a wait that ran to its end calls an engine dead. A job that fails later
+//! says nothing about its engine: the next job's own wait finds out.
 use crate::{
-    Worker,
-    controller::EngineFault,
-    egress::LEASED_SETUP,
-    ended::EngineSilent,
-    engine_probe::{Silence, probe},
+    Worker, controller::EngineFault, egress::LEASED_SETUP, ended::EngineSilent, engine_probe::probe,
 };
 use anyhow::{Context, Result};
 use std::time::Duration;
@@ -34,17 +28,12 @@ const LIMIT: Duration = Duration::from_secs(10 * 60);
 const _: () = assert!(LIMIT.as_secs() + 2 * 60 <= LEASED_SETUP.as_secs());
 
 #[cfg(test)]
-mod fault_tests;
-#[cfg(test)]
 mod tests;
 
 pub(super) struct Start {
     limit: Duration,
     probe: Duration,
     pause: Duration,
-    /// How long an engine that had answered may take to do so again, for
-    /// example while its service restarts.
-    again: Duration,
     /// Where tests dial instead of the leased name, so they need no network.
     #[cfg(test)]
     pub(super) dial: Option<String>,
@@ -56,20 +45,10 @@ impl Default for Start {
             limit: LIMIT,
             probe: Duration::from_secs(5),
             pause: Duration::from_secs(1),
-            again: Duration::from_secs(15),
             #[cfg(test)]
             dial: None,
         }
     }
-}
-
-fn silent(silence: &Silence, detail: String) -> EngineSilent {
-    let fault = if silence.refused {
-        EngineFault::Refused
-    } else {
-        EngineFault::Unanswered
-    };
-    EngineSilent { fault, detail }
 }
 
 impl Start {
@@ -79,12 +58,23 @@ impl Start {
             limit,
             probe: Duration::from_millis(100),
             pause: Duration::from_millis(10),
-            again: Duration::from_millis(50),
             dial: None,
         }
     }
 
-    fn address<'a>(&'a self, worker: &'a Worker) -> Result<&'a str> {
+    /// Gives a leased engine no time to start: one probe of this length decides.
+    #[cfg(test)]
+    pub(super) fn probe_once(&mut self, probe: Duration) {
+        self.limit = Duration::ZERO;
+        self.probe = probe;
+    }
+
+    /// Returns once the engine answers: `None` if it did at once, otherwise
+    /// the end of the setup time that a cold start may still use. Fails with
+    /// [`EngineSilent`] when the engine stays silent for the whole limit. The
+    /// last probe starts within the limit or one pause later, and gets its full
+    /// time, because it decides what is said about the engine.
+    pub(super) async fn answered(&self, worker: &Worker, job: &str) -> Result<Option<Instant>> {
         let address = worker
             .engine
             .as_deref()
@@ -92,21 +82,12 @@ impl Start {
             .context("a leased engine must use TCP")?;
         #[cfg(test)]
         let address = self.dial.as_deref().unwrap_or(address);
-        Ok(address)
-    }
-
-    /// Returns once the engine answers: `None` if it did at once, otherwise
-    /// the end of the setup time that a cold start may still use. Fails with
-    /// [`EngineSilent`] when the engine stays silent for the whole limit.
-    pub(super) async fn answered(&self, worker: &Worker, job: &str) -> Result<Option<Instant>> {
-        let address = self.address(worker)?;
         let name = &worker.name;
         let started = Instant::now();
         let deadline = started + self.limit;
         let mut cold = false;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let Err(error) = probe(TcpStream::connect(address), self.probe.min(left)).await else {
+            let Err(silence) = probe(TcpStream::connect(address), self.probe).await else {
                 if cold {
                     let waited = started.elapsed().as_secs();
                     crate::log_line!(
@@ -117,41 +98,22 @@ impl Start {
             };
             if !cold {
                 crate::log_line!(
-                    "buildpool: job {job}: waiting for the engine of {name} ({error})"
+                    "buildpool: job {job}: waiting for the engine of {name} ({silence})"
                 );
                 cold = true;
             }
-            if Instant::now() + self.pause >= deadline {
+            if Instant::now() >= deadline {
+                let fault = if silence.refused {
+                    EngineFault::Refused
+                } else {
+                    EngineFault::Unanswered
+                };
                 let detail = format!(
-                    "the engine of leased worker {name} did not start within {:?} ({error}); \
+                    "the engine of leased worker {name} did not start within {:?} ({silence}); \
                      check that worker's bootstrap and Tailscale connection",
                     self.limit
                 );
-                return Err(silent(&error, detail).into());
-            }
-            sleep(self.pause).await;
-        }
-    }
-
-    /// `error` ended a job before its command started, after the engine had
-    /// answered. Adds [`EngineSilent`] if the engine no longer does.
-    pub(super) async fn explain(&self, error: anyhow::Error, worker: &Worker) -> anyhow::Error {
-        if error.is::<EngineSilent>() {
-            return error;
-        }
-        let Ok(address) = self.address(worker) else {
-            return error;
-        };
-        let deadline = Instant::now() + self.again;
-        loop {
-            let Err(silence) = probe(TcpStream::connect(address), self.probe).await else {
-                return error;
-            };
-            if Instant::now() + self.pause >= deadline {
-                let name = &worker.name;
-                let detail =
-                    format!("the engine of leased worker {name} stopped answering ({silence})");
-                return error.context(silent(&silence, detail));
+                return Err(EngineSilent { fault, detail }.into());
             }
             sleep(self.pause).await;
         }
