@@ -411,10 +411,11 @@ impl Request<'_> {
         let id = link.submit(&ticket).await?;
         // An agent gives up on a job whose number does not arrive in time. The
         // key must not stay with a job that ended before anyone here learned
-        // its number. Whoever waits for the job reports a failure to ask.
+        // its number. Ask only once: an agent may be waiting for the number.
         let ended = key.is_some()
             && !last
-            && link
+            && self
+                .client
                 .status(&ticket)
                 .await
                 .is_ok_and(|status| matches!(status.as_str(), "failed" | "interrupted"));
