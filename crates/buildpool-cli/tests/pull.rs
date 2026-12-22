@@ -207,7 +207,7 @@ fn followed_output_is_printed_during_an_outage_and_only_once() {
             Answer::At("/v1/local/status", "\"running\""),
             Answer::Away(away),
             Answer::At("/v1/local/status", "\"running\""),
-            Answer::Lost,
+            Answer::Broken,
             Answer::At("/v1/local/status", "\"succeeded\""),
         ]);
         let logs = detached(&root, &server);
@@ -232,7 +232,7 @@ fn followed_output_is_printed_during_an_outage_and_only_once() {
         seen.extend(told.map(Result::unwrap));
         assert_eq!(follow.wait().unwrap().code(), Some(0), "{seen:?}");
         assert_eq!(texts(&lines, json), numbered(0..152));
-        // The lost request is a second outage.
+        // The request that failed is a second outage.
         assert_eq!(seen.len(), 4, "{seen:?}");
         assert!(seen[1].ends_with("the controller answers again"));
         fs::remove_dir_all(&root).unwrap();

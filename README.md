@@ -311,6 +311,14 @@ immediately, with exit code 130.
 cancellation but the state of the job could not be read after that. The error
 says which of the two failed.
 
+For jobs that the controller runs itself, `run --server`, `jobs watch`,
+`logs --follow` and `ci logs --follow` ask again in the same way, for the same
+60 seconds and with the same lines on stderr. `logs --follow` continues after the
+last line it printed. Such a job does not depend on its submitter. If Ctrl-C
+could not cancel it, the command names the job, which may still run, and exits
+with 125, or with 130 if a further Ctrl-C ended the wait. A `run --server`
+interrupted before it has a job number ends at once and cancels nothing.
+
 ### Pull job outcome
 
 `buildpool jobs watch --pull --json ID` waits like `watch --pull`, then prints

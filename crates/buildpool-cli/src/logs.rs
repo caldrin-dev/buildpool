@@ -1,5 +1,9 @@
 use anyhow::Result;
-use buildpool::controller::{Client, LogEntry, LogPage, agent::PullJob, pull::PullClient};
+use buildpool::controller::{
+    Client, LogEntry, LogPage,
+    agent::{Link, PullJob},
+    pull::PullClient,
+};
 use std::{
     collections::VecDeque,
     io::{self, Write},
@@ -18,15 +22,23 @@ pub(super) enum Source<'a> {
 }
 
 impl Source<'_> {
-    async fn page(&self, id: i64, after: i64) -> Result<LogPage> {
+    /// The next page, for a reader that follows also through an outage.
+    async fn page(&self, options: &Options, printer: &mut Printer) -> Result<LogPage> {
+        let (id, after) = (options.id, printer.cursor);
         match self {
+            Self::Controller(client) if options.follow => Link::new(*client).logs(id, after).await,
             Self::Controller(client) => client.logs(id, after).await,
+            Self::Pull(client, job) if options.follow => follow(client, job, printer).await,
             Self::Pull(client, job) => job.logs(client, after).await,
         }
     }
 
-    async fn error(&self, id: i64) -> Result<Option<String>> {
+    async fn error(&self, options: &Options) -> Result<Option<String>> {
+        let id = options.id;
         match self {
+            Self::Controller(client) if options.follow => {
+                Ok(Link::new(*client).job(id).await?.error)
+            }
             Self::Controller(client) => Ok(client.job(id).await?.error),
             Self::Pull(_, job) => job.error(),
         }
@@ -163,11 +175,7 @@ pub(super) async fn run(source: &Source<'_>, options: Options) -> Result<u8> {
         tail: VecDeque::new(),
     };
     loop {
-        let page = match source {
-            Source::Pull(client, job) if options.follow => follow(client, job, &mut printer).await,
-            _ => source.page(options.id, printer.cursor).await,
-        };
-        let page = match page {
+        let page = match source.page(&options, &mut printer).await {
             Ok(page) => page,
             Err(error) => {
                 printer.print_tail()?;
@@ -181,7 +189,7 @@ pub(super) async fn run(source: &Source<'_>, options: Options) -> Result<u8> {
                 return Ok(0);
             }
             printer.print_tail()?;
-            if let Some(error) = source.error(options.id).await? {
+            if let Some(error) = source.error(&options).await? {
                 eprintln!("{error}");
             }
             return Ok(match page.status.as_str() {

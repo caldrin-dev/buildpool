@@ -13,6 +13,7 @@ pub enum Answer {
     /// JSON for a request with this path, which must be the next one.
     At(&'static str, &'static str),
     Unknown,
+    Broken,
     Lost,
     /// Loses every request until the test drops the sender. The request that
     /// arrives next gets the next answer.
@@ -59,6 +60,7 @@ pub fn controller(answers: Vec<Answer>) -> String {
                     ("200 OK", body)
                 }
                 Answer::Unknown => ("404 Not Found", ""),
+                Answer::Broken => ("500 Internal Server Error", ""),
                 Answer::Lost => continue,
                 Answer::Away(back) => {
                     let mut request = (stream, path);

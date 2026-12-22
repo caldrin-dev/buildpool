@@ -10,9 +10,10 @@ use reqwest::{Method, StatusCode, Url};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{fmt, num::NonZeroU32};
 
+/// A controller's non-success reply.
 #[derive(Debug)]
-struct HttpError {
-    status: StatusCode,
+pub(super) struct HttpError {
+    pub(super) status: StatusCode,
     message: String,
 }
 
@@ -114,7 +115,10 @@ impl Client {
             }
             .into());
         }
-        Ok(response.json().await?)
+        // Unlike a reply that was cut short, one that is not what was asked for
+        // is an answer, and repeating the request would not change it.
+        let body = response.bytes().await?;
+        serde_json::from_slice(&body).context("reading the reply of the Buildpool controller")
     }
 
     pub async fn submit(&self, job: &Submission) -> Result<JobView> {
@@ -167,20 +171,6 @@ impl Client {
             Some(key),
         )
         .await
-    }
-
-    /// Whether a read or an idempotent request may be retried after this failure.
-    pub fn reconnectable(error: &anyhow::Error) -> bool {
-        error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
-            error.is_connect() || error.is_timeout() || error.is_body() || error.is_request()
-        }) || error.downcast_ref::<HttpError>().is_some_and(|error| {
-            matches!(
-                error.status,
-                StatusCode::BAD_GATEWAY
-                    | StatusCode::SERVICE_UNAVAILABLE
-                    | StatusCode::GATEWAY_TIMEOUT
-            )
-        })
     }
 
     pub async fn list(&self, before: Option<i64>, limit: u32) -> Result<Vec<JobView>> {

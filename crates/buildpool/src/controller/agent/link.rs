@@ -2,9 +2,14 @@
 //!
 //! A controller that restarts keeps the leases of running jobs, and an agent
 //! keeps its job going meanwhile. The submitter must be as patient, because a
-//! foreground job ends with it.
-use super::super::pull::{LEASE_MS, LocalStatus, LocalTicket, PullClient, not_found, unanswered};
+//! foreground job ends with it. The commands for jobs that the controller runs
+//! itself wait as long, so an outage looks the same to every caller.
+use super::super::{
+    Client, JobView, LogPage, Submission,
+    pull::{LEASE_MS, LocalStatus, LocalTicket, PullClient, not_found, unanswered},
+};
 use super::engine_gate::Sink;
+use crate::JobResult;
 use anyhow::{Context, Result};
 use std::{
     sync::{Mutex, PoisonError},
@@ -36,21 +41,46 @@ struct Silence {
     log: Sink,
 }
 
-pub(super) struct Link<'a> {
-    client: &'a PullClient,
+/// A client whose requests are repeated for up to 60 seconds while the
+/// controller does not answer or fails. It tells on standard error when an
+/// outage begins and ends. A refusal ends a request at once.
+pub struct Link<'a, C = PullClient> {
+    client: &'a C,
     silence: Mutex<Silence>,
 }
 
-impl<'a> Link<'a> {
-    pub(super) fn new(client: &'a PullClient) -> Self {
-        Self::with_sink(client, Box::new(|line| eprintln!("{line}")))
+/// The requests about jobs that the controller runs itself.
+impl Link<'_, Client> {
+    /// See [`Client::supports_submission_replay`].
+    pub async fn supports_submission_replay(&self) -> Result<bool> {
+        self.ask(|| self.client.supports_submission_replay()).await
     }
 
-    fn with_sink(client: &'a PullClient, log: Sink) -> Self {
-        let silence = Mutex::new(Silence { since: None, log });
-        Self { client, silence }
+    /// See [`Client::submit_with_key`]. The key makes repeating it safe.
+    pub async fn submit_with_key(&self, job: &Submission, key: &str) -> Result<JobView> {
+        self.ask(|| self.client.submit_with_key(job, key)).await
     }
 
+    pub async fn job(&self, id: i64) -> Result<JobView> {
+        self.ask(|| self.client.job(id)).await
+    }
+
+    /// The entries after a cursor. A page arrives whole or not at all, so
+    /// repeating the request neither loses nor repeats an entry.
+    pub async fn logs(&self, id: i64, after: i64) -> Result<LogPage> {
+        self.ask(|| self.client.logs(id, after)).await
+    }
+
+    pub async fn result(&self, id: i64) -> Result<JobResult> {
+        self.ask(|| self.client.result(id)).await
+    }
+
+    pub async fn cancel(&self, id: i64) -> Result<JobView> {
+        self.ask(|| self.client.cancel(id)).await
+    }
+}
+
+impl Link<'_> {
     /// Queues the ticket and returns its job number. Repeating it is safe: the
     /// controller stores one job per ticket handle, before it answers.
     pub(super) async fn submit(&self, ticket: &LocalTicket) -> Result<i64> {
@@ -98,6 +128,17 @@ impl<'a> Link<'a> {
              which ends without its submitter: {error:#}"
         ));
         Ok(())
+    }
+}
+
+impl<'a, C> Link<'a, C> {
+    pub fn new(client: &'a C) -> Self {
+        Self::with_sink(client, Box::new(|line| eprintln!("{line}")))
+    }
+
+    fn with_sink(client: &'a C, log: Sink) -> Self {
+        let silence = Mutex::new(Silence { since: None, log });
+        Self { client, silence }
     }
 
     /// Repeats `request` until the controller answers it, if only to refuse

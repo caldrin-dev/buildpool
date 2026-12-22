@@ -1,4 +1,5 @@
 //! Opaque local job tickets and outbound execution leases.
+use super::client::HttpError;
 use serde::{Deserialize, Serialize};
 
 /// Worker must stop before this interval has elapsed since its last acknowledged request began.
@@ -193,8 +194,12 @@ impl std::error::Error for Refused {}
 /// request it rejects gets a 4xx status.
 #[cfg(feature = "engine")]
 pub(crate) fn unanswered(error: &anyhow::Error) -> bool {
-    match error.downcast_ref::<Refused>() {
-        Some(Refused(status)) => status.is_server_error(),
+    let status = match error.downcast_ref::<Refused>() {
+        Some(Refused(status)) => Some(*status),
+        None => error.downcast_ref::<HttpError>().map(|error| error.status),
+    };
+    match status {
+        Some(status) => status.is_server_error(),
         None => error
             .downcast_ref::<reqwest::Error>()
             .is_some_and(|error| !error.is_builder()),
