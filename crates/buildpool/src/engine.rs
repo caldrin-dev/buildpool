@@ -181,7 +181,7 @@ impl Pool {
         let Some(config) = &self.config.aws else {
             return Ok(Inventory::default());
         };
-        fleet::refresh(config, self.aws(config).await, &self.slots).await
+        fleet::refresh(config, self.aws(config), &self.slots).await
     }
 
     pub fn history(&self, since: Duration) -> Result<Vec<Attempt>> {

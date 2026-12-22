@@ -333,7 +333,17 @@ fn startup_pause(path: &std::path::Path) -> Result<Option<controller::StartupPau
     ))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the only way to a pool or controller, closed to unit tests"
+)]
 async fn run(cli: Cli) -> Result<u8> {
+    if cfg!(test) {
+        panic!(
+            "unit tests cannot run a command: it could act on the developer's AWS account. Start \
+             the binary with common::buildpool() in an integration test"
+        );
+    }
     let state = cli
         .state_dir
         .unwrap_or_else(|| cli.config.with_file_name(".buildpool-state"));

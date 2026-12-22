@@ -3,6 +3,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+mod common;
+
 /// A user who interrupts `run --pull` while no controller answers is told that
 /// the cancellation is still under way, and can leave without it.
 #[test]
@@ -19,7 +21,10 @@ fn a_second_interruption_leaves_without_the_controller() {
          platform = 'linux/arm64'\nengine = 'unix:///nonexistent/engine.sock'\nslots = 1\n",
     )
     .unwrap();
-    let mut submitter = Command::new(env!("CARGO_BIN_EXE_buildpool"))
+    // Copying the source is all that needs a program from the PATH.
+    std::os::unix::fs::symlink("/usr/bin/rsync", root.join("rsync")).unwrap();
+    let mut submitter = common::buildpool()
+        .env("PATH", &root)
         .arg("--config")
         .arg(&config)
         .arg("--state-dir")
@@ -82,7 +87,7 @@ fn pull_commands_report_a_missing_job_with_exit_code_125() {
         &["jobs", "cancel", "--pull", "7"],
         &["logs", "--pull", "7"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_buildpool"))
+        let output = common::buildpool()
             .arg("--state-dir")
             .arg(&state)
             .args(["--server", "http://127.0.0.1:9"])
