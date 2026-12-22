@@ -30,6 +30,9 @@ mod setup;
 mod start;
 mod tart;
 
+/// How long a finished or cancelled job waits for its engine session to close.
+pub(crate) const SESSION_STOP: Duration = Duration::from_secs(5);
+
 pub struct Pool {
     readiness: Option<readiness::Readiness>,
     config: Config,
@@ -589,7 +592,7 @@ impl Pool {
                 (Err(error), _) => Some(Ok(Err(error))),
             };
             if let Some(session) = session {
-                let stopped = timeout(Duration::from_secs(5), session.shutdown()).await;
+                let stopped = timeout(SESSION_STOP, session.shutdown()).await;
                 if let Some(path) = quarantine {
                     stopped.context("worker cleanup timed out")??;
                     std::fs::remove_file(path)?;

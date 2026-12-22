@@ -42,7 +42,7 @@ A v0.11.0 controller rejects a pull policy containing `placement` or `spot` (`de
 
 ## Failure handling
 
-- **Lost renewals.** The existing 30 s lease expiry interrupts the job and frees both slots.
+- **Lost renewals.** The existing 30 s lease expiry interrupts the job and frees both slots. The agent retries a renewal that got no answer (a timeout, a connection error or a 5xx status) every second, and stops the job 20 s after it sent the last accepted renewal (bp-0jo.41). That leaves 10 s to close the engine session, which may take 5 s. A `false` or 4xx answer stops the job at once.
 - **Interruption.** An EC2 interruption notice or a confirmed worker loss marks the worker draining. The same step expires every pull lease on that worker. The next renewal fails, the agent cancels execution, and expiry then marks the job interrupted. Pull work is never retried implicitly, so the submitter reports the interruption.
 - **Cancellation.** This works as for local leases: renewal fails while the job is cancelling, the agent stops, and completion records `cancelled`.
 - **Controller restart.** Startup interrupts every leased pull job and frees both slots. An old session can never be awarded a second job.

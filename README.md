@@ -175,8 +175,12 @@ buildpool --config studio.toml --state-dir "$state" run --pull --fresh --platfor
 ```
 
 Run one supervised worker per slot. Polls only claim work while the slot
-is locked locally. Renewals stop on cancellation or lease loss. If cleanup
-is uncertain, the slot stays quarantined. Verify the dedicated engine is
+is locked locally. Renewals stop on cancellation or lease loss. A worker renews
+the 30-second lease of its job every 5 seconds. When the controller does not
+answer or replies with a 5xx status, the worker logs it and retries every second.
+It stops the job 20 seconds after it sent the last accepted renewal, before the
+lease expires. A controller that restarts ends the job, so the worker stops it
+at the next answer. If cleanup is uncertain, the slot stays quarantined. Verify the dedicated engine is
 idle and the old worker has exited before clearing its `.unclean` marker.
 Use the maintenance API with the name `pull:studio` to drain the example worker.
 
@@ -253,8 +257,9 @@ one JSON object on one line instead of the command's output (read that with
 with outcome `timeout`. The controller never runs a pull job a second time
 (Spot retries are for controller-run jobs), so resubmit an `interrupted` job
 yourself. A pull job is `interrupted` when its worker's lease lapses, the
-controller restarts, the agent fences the attempt itself (a failed lease
-renewal, a clock jump or the agent stopping), or a leased Spot instance is
+controller restarts, the agent fences the attempt itself (a refused lease
+renewal, 20 seconds without an accepted one, a clock jump or the agent
+stopping), or a leased Spot instance is
 reclaimed after its interruption notice reached the controller. A Spot engine
 that disappears before the notice is processed reports `infrastructure`.
 

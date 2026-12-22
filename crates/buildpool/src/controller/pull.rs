@@ -168,7 +168,7 @@ pub(crate) fn identifier(value: &str) -> bool {
 
 /// A controller's non-success reply to a pull request.
 #[derive(Debug)]
-struct Refused(reqwest::StatusCode);
+pub(super) struct Refused(pub(super) reqwest::StatusCode);
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -177,6 +177,20 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// Whether a failed request says nothing about what it asked: the controller
+/// could not be reached, its reply was lost, or it (or the proxy in front of
+/// it) failed. A lease it no longer holds is `false`, not an error, and a
+/// request it rejects gets a 4xx status.
+#[cfg(feature = "engine")]
+pub(crate) fn unanswered(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<Refused>() {
+        Some(Refused(status)) => status.is_server_error(),
+        None => error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|error| !error.is_builder()),
+    }
+}
 
 /// A controller that rejects a ticket asking for egress (400 from a release
 /// that does not know the field, 422 from one without a signer) gets an

@@ -402,6 +402,20 @@ fn a_leased_job_may_wait_for_its_engine_on_top_of_its_own_budgets() -> Result<()
 
 #[tokio::test]
 async fn a_lease_stays_renewed_while_its_engine_starts_and_ends_when_withdrawn() -> Result<()> {
+    renewed_until_withdrawn(|_, _| true).await
+}
+
+#[tokio::test]
+async fn a_job_outlives_renewals_that_the_controller_could_not_answer() -> Result<()> {
+    // The very first renewal fails, and the second one during the wait.
+    renewed_until_withdrawn(|waiting, number| number != u64::from(waiting)).await
+}
+
+/// Leases a job whose engine never starts and withdraws it during the wait.
+/// `answers` says whether the controller answers a renewal or fails, from
+/// whether the job already waits and how many renewals came before in that
+/// phase.
+async fn renewed_until_withdrawn(answers: fn(bool, u64) -> bool) -> Result<()> {
     use crate::controller::pull::Remote;
     use axum::{Json, Router, routing::post};
     let tmp = fixture()?;
@@ -451,10 +465,17 @@ async fn a_lease_stays_renewed_while_its_engine_starts_and_ends_when_withdrawn()
     // by a cancellation or an interruption notice.
     let renewals = Arc::new(AtomicU64::new(0));
     let renewed = renewals.clone();
+    let before = Arc::new(AtomicU64::new(0));
     let renew = move || {
         let waiting = probed.load(Ordering::SeqCst);
-        let held = !waiting || renewed.fetch_add(1, Ordering::SeqCst) < 4;
-        async move { Json(held) }
+        let phase = if waiting { &renewed } else { &before };
+        let number = phase.fetch_add(1, Ordering::SeqCst);
+        let reply = if answers(waiting, number) {
+            Ok(Json(!waiting || number < 4))
+        } else {
+            Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+        };
+        async move { reply }
     };
     let stop = CancellationToken::new();
     let signal = stop.clone();

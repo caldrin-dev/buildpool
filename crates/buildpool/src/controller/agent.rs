@@ -1,7 +1,7 @@
 //! Outbound Studio worker and paired foreground submitter.
 use super::{
     Submission,
-    pull::{Completion, LEASE_MS, Lease, LocalTicket, Poll, PullClient},
+    pull::{Completion, Lease, LocalTicket, Poll, PullClient},
 };
 use crate::{
     ContainerSource, JobResult, Pool, Provider, Worker, egress::LEASED_SETUP, ended::timing_of,
@@ -12,7 +12,7 @@ use std::{
     fs::File,
     io::Read,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 mod durable;
 mod engine_gate;
+mod hold;
 mod logs;
 mod remote;
 mod report;
@@ -34,8 +35,12 @@ pub use durable::{KeyConflict, PullJob, RETENTION, submit_durable};
 pub(crate) use logs::append_log;
 pub use report::{PullOutcome, PullReport, PullStatus};
 
-/// How often an agent renews the lease of the job it runs.
-const RENEWAL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { LEASE_MS / 6 });
+/// How often this agent renews the lease of the job it runs.
+const RENEWAL: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    hold::RENEWAL
+};
 
 fn random_id() -> Result<String> {
     let mut bytes = [0_u8; 32];
@@ -247,13 +252,18 @@ pub async fn serve(
                     platform: worker.platform.clone(),
                     remote: worker.leases_aws(),
                 };
+                // A repeated poll also renews the lease it returns.
+                let mut claimed = hold::Moment::now();
                 let lease = match client.poll(&poll).await {
                     Ok(lease) => lease,
-                    Err(_) => client.poll(&poll).await?,
+                    Err(_) => {
+                        claimed = hold::Moment::now();
+                        client.poll(&poll).await?
+                    }
                 };
                 if let Some(lease) = lease {
                     let dir = spool::locate(&root, &durable, &lease.ticket.handle);
-                    assigned(client, pool, worker, dir, slot, lease, &stopping).await?;
+                    assigned(client, pool, worker, dir, slot, (lease, claimed), &stopping).await?;
                     return Ok::<_, anyhow::Error>(());
                 }
             }
@@ -278,21 +288,26 @@ async fn assigned(
     worker: &Worker,
     dir: PathBuf,
     slot: Slot,
-    lease: Lease,
+    (lease, claimed): (Lease, hold::Moment),
     stopping: &CancellationToken,
 ) -> Result<()> {
-    let _hold = slot.hold_until_receipt()?;
-    let last = AtomicU64::new(crate::queue::now_ms());
-    let fresh = |start: u64| {
-        crate::queue::now_ms()
-            .checked_sub(start)
-            .is_some_and(|ms| ms < LEASE_MS / 2)
+    let _locks = slot.hold_until_receipt()?;
+    let leased = hold::Leased {
+        client,
+        lease: &lease,
+        dir: &dir,
     };
+    let hold = hold::Hold::new(leased, claimed);
     let cancellation = stopping.child_token();
+    // A stopping agent does not wait for a controller that is out of reach.
+    let confirmed = async || {
+        let renewed = cancellation.run_until_cancelled(hold.renew()).await;
+        renewed == Some(true)
+    };
     let run = async {
         let active = File::open(dir.join("executing"))?;
         let _active = spool::SpoolLock::acquire(active)?;
-        ensure!(client.renew(&lease).await?, "lease withdrawn");
+        ensure!(confirmed().await, "lease withdrawn");
         // Submission and poll may race. Never trust a controller-supplied job
         // number until the originating process has bound its local ticket.
         timeout(Duration::from_secs(12), async {
@@ -307,10 +322,7 @@ async fn assigned(
         let manifest = spawn_blocking(move || spool::consume(&local, &ticket, id)).await??;
         let Submission { mut job, options } = manifest.submission;
         pool.prepare_for(&mut job, &options, worker.leases_aws())?;
-        ensure!(
-            !cancellation.is_cancelled() && spool::alive(&dir) && client.renew(&lease).await?,
-            "lease no longer valid"
-        );
+        ensure!(confirmed().await, "lease no longer valid");
         let ticket = Ticket::reserved(id, pool.request(&options), dir.join("logs"));
         // The local slot lock stays held while a leased AWS slot executes.
         let mut held = None;
@@ -354,28 +366,13 @@ async fn assigned(
         })
         .await?
     };
-    let monitor = async {
-        loop {
-            sleep(RENEWAL).await;
-            let start = crate::queue::now_ms();
-            let previous = last.load(Ordering::Relaxed);
-            if !fresh(previous)
-                || !spool::alive(&dir)
-                || !matches!(client.renew(&lease).await, Ok(true))
-                || !fresh(start)
-                || !fresh(previous)
-            {
-                return;
-            }
-            last.store(start, Ordering::Relaxed);
-        }
-    };
+    let monitor = hold.keep(RENEWAL);
     let ended = {
         tokio::pin!(run);
         // macOS monotonic timers may pause during sleep. Fence execution
         // on the first poll after a wall-clock jump in either direction.
         let guarded = std::future::poll_fn(|cx| {
-            if !fresh(last.load(Ordering::Relaxed)) {
+            if !hold.valid() {
                 cancellation.cancel();
             }
             run.as_mut().poll(cx)
