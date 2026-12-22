@@ -65,6 +65,7 @@ def restore(args):
     copy(args.key, BASE / "egress.pem", 0o600)
     copy(args.snapshot, services.DB, 0o600)
     (BASE / "buildpool.toml").write_text(config)
+    (BASE / "workspace-root").write_text(str(workspace))
     (BASE / "current").symlink_to(BASE / "bin/buildpool")
     (LOCAL / "bin/buildpool").symlink_to(BASE / "current")
     (LOCAL / "state/buildpool/engine.sock").symlink_to(BASE / "engine.sock")
@@ -78,8 +79,7 @@ def restore(args):
         services.ROOT.mkdir(exist_ok=True)
         (services.ROOT / "macos-enabled").touch()
     services.agent("worker", [str(BASE / "run-worker.sh")])
-    services.agent("controller", [str(BASE / "run-controller.sh")],
-                   environ={"BUILDPOOL_WORKSPACE_ROOT": str(workspace)})
+    services.agent("controller", [str(BASE / "run-controller.sh")])
     return services.install()
 
 

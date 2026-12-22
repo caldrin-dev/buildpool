@@ -158,6 +158,78 @@ class Studio(unittest.TestCase):
         self.assertEqual(self.installed(Launchd())[0], 0)
         self.assertNotEqual((self.root / "run-worker.sh").read_text(), "old worker")
 
+    def controller(self, script, environ=None):
+        """An installed controller with that run-controller.sh; its LaunchAgent."""
+        plist = self.root / "agents/dev.buildpool.controller.plist"
+        plist.parent.mkdir(exist_ok=True)
+        plist.write_bytes(plistlib.dumps(dict(Label=plist.stem, EnvironmentVariables=environ or {},
+                                              ProgramArguments=[str(self.root / "run-controller.sh")])))
+        (self.root / "workspace-root").unlink(missing_ok=True)
+        (self.root / "run-controller.sh").write_text(script)
+        return plist
+
+    def test_install_refreshes_the_controller_script_with_its_workspace_root(self):
+        # bp-aux: the installed script named the directory, and the new one needed it from the LaunchAgent.
+        trees = self.root / "work trees"
+        trees.mkdir()
+        repo = Path(services.__file__).with_name("run-controller.sh").read_bytes()
+        inherited = 'serve --workspace-root "${BUILDPOOL_WORKSPACE_ROOT:?workspace root missing}" --max-in-flight 8'
+        for script, environ in [(f'serve --workspace-root "{trees}" --max-in-flight 8', None),
+                                ('serve --workspace-root "$HOME/work trees" --max-in-flight 8', None),
+                                (inherited, {"BUILDPOOL_WORKSPACE_ROOT": str(trees)})]:
+            with self.subTest(script=script):
+                plist = self.controller(script, environ)
+                before, launchd = plist.read_bytes(), Launchd()
+                launchd.loaded.add(plist.stem)
+                with patch.object(services, "HOME", self.root):
+                    code, out = self.installed(launchd)
+                    self.assertEqual((code, (self.root / "run-controller.sh").read_bytes()), (0, repo), out)
+                    self.assertEqual(self.installed(launchd)[0], 0, "a second install reads the recorded root")
+                self.assertEqual((self.root / "workspace-root").read_text(), str(trees))
+                self.assertEqual((self.root / "run-controller.sh").stat().st_mode & 0o777, 0o700)
+                self.assertEqual(plist.read_bytes(), before)
+                self.assertFalse([c for c in launchd.calls if "dev.buildpool.controller" in c[-1]
+                                  and c[1] in ("bootout", "bootstrap", "kickstart")], "never restarts the controller")
+
+    def test_install_keeps_a_controller_script_whose_workspace_root_it_cannot_tell(self):
+        gone = self.root / "gone"
+        for script in ("serve", f'serve --workspace-root "{gone}"', 'serve --workspace-root "$OTHER/x"',
+                       'serve --workspace-root "${BUILDPOOL_WORKSPACE_ROOT:?}"'):
+            with self.subTest(script=script):
+                self.controller(script)
+                code, out = self.installed(Launchd())
+                self.assertEqual((code, (self.root / "run-controller.sh").read_text()), (1, script))
+                self.assertIn("run-controller.sh: error, left as it is", out)
+                self.assertFalse((self.root / "workspace-root").exists())
+                self.assertTrue((self.root / "agents/dev.buildpool.health.plist").exists(), "the rest is installed")
+
+    def test_the_controller_starts_without_a_workspace_root_in_its_environment(self):
+        # launchd restarts a loaded job with the environment it was loaded with, whatever its plist says now.
+        base = self.root / "Library/Application Support/Buildpool"
+        base.mkdir(parents=True)
+        trees = self.root / "work trees"
+        trees.mkdir()
+        security = self.root / "security"
+        security.write_text("#!/bin/sh\necho token\n")
+        (base / "current").write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        for path in (security, base / "current"):
+            path.chmod(0o700)
+        # Never the real Keychain: the script names security by its full path.
+        script = Path(services.__file__).with_name("run-controller.sh").read_text()
+        self.assertIn("/usr/bin/security", script)
+        copy = base / "run-controller.sh"
+        copy.write_text(script.replace("/usr/bin/security", f'"{security}"'))
+
+        def start():
+            return subprocess.run(["/bin/bash", str(copy)], capture_output=True, text=True, env={"HOME": str(self.root)})
+
+        self.assertNotEqual(start().returncode, 0, "no recorded root")
+        (base / "workspace-root").write_text(str(trees))
+        result = start()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = result.stdout.splitlines()
+        self.assertEqual(argv[argv.index("--workspace-root") + 1], str(trees))
+
     def test_an_agent_that_does_not_stop_leaves_the_others_running(self):
         # bp-0jo.23: a stuck console aborted install and left backup and health down.
         launchd = Launchd()

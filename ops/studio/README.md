@@ -273,6 +273,17 @@ provisioner runs it before the bootstrap writes the firewall.
 `services.py install` copies the current worker scripts to an installed
 Studio. The worker uses them at its next start.
 
+## Controller start script
+
+`services.py install` also copies `run-controller.sh` to an installed Studio
+controller, which uses it at its next start. Install never restarts the
+controller. The script reads the directory that holds the submitted worktrees
+from `~/Library/Application Support/Buildpool/workspace-root`. To change it,
+write an absolute path there and restart the controller when it is idle. An
+older installation has that path in its LaunchAgent or its own copy of the
+script: install takes it from there once. When it finds none, or the path is not
+a directory, it leaves the old script in place, says so and exits non-zero.
+
 ## AWS credentials
 
 The controller uses the `buildpool` AWS profile, which assumes the

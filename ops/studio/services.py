@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -256,7 +257,7 @@ def same_owner(old, new):
     return old[:2] == new[:2]
 
 
-def agent(task, arguments, interval=None, environ=None, extra=None, restart=True, hold=nullcontext):
+def agent(task, arguments, interval=None, extra=None, restart=True, hold=nullcontext):
     """Write and load dev.buildpool.<task>, stopping a loaded one inside the context hold() returns."""
     label = "dev.buildpool." + task
     plist = AGENTS / (label + ".plist")
@@ -267,8 +268,6 @@ def agent(task, arguments, interval=None, environ=None, extra=None, restart=True
         spec["StartInterval"] = interval
     else:
         spec.update(KeepAlive=True, ThrottleInterval=15)
-    if environ:
-        spec["EnvironmentVariables"] = environ
     spec.update(extra or {})
     domain = f"gui/{os.getuid()}"
     if plist.exists():
@@ -302,6 +301,39 @@ def refresh_worker_scripts(source, base):
         staged.replace(base / name)
 
 
+def workspace_root(base, agents):
+    """The workspace root the installed controller uses, for run-controller.sh to read.
+
+    An installation from before the workspace-root file has it in the controller's
+    LaunchAgent or written into its run-controller.sh. Raises when it is in neither
+    or is not a directory."""
+    recorded = base / "workspace-root"
+    script = (base / "run-controller.sh").read_text()
+    if recorded.exists():
+        value = recorded.read_text().strip()
+    elif "BUILDPOOL_WORKSPACE_ROOT" in script:
+        plist = agents / "dev.buildpool.controller.plist"
+        value = plistlib.loads(plist.read_bytes()).get("EnvironmentVariables", {}).get("BUILDPOOL_WORKSPACE_ROOT", "")
+    else:
+        match = re.search(r'--workspace-root "([^"]+)"', script)
+        value = re.sub(r"^\$HOME(?=/)", lambda _: str(HOME), match[1]) if match else ""
+    if not os.path.isabs(value) or not os.path.isdir(value):
+        raise RuntimeError(f"cannot tell the controller's workspace root ({value or 'none found'}); "
+                           f"write its absolute path to {recorded}")
+    return value
+
+
+def refresh_controller_script(source, base, agents):
+    """Update run-controller.sh of an installed controller, which reads it at its next start.
+
+    The file it reads goes first, so that a start at any moment works. The
+    running controller is never stopped, and its LaunchAgent stays as it is."""
+    if not (base / "run-controller.sh").exists():
+        return
+    pull_agents.write(base / "workspace-root", workspace_root(base, agents).encode(), 0o600)
+    pull_agents.write(base / "run-controller.sh", (source / "run-controller.sh").read_bytes(), 0o700)
+
+
 def install():
     """Install or update everything; 1 when a LaunchAgent was left as it is or did not start."""
     ui = Path(__file__).resolve().parents[2] / "control-ui"
@@ -320,6 +352,11 @@ url = "http://127.0.0.1:7347"
 token_env = "BUILDPOOL_STUDIO_OBSERVER"
 ''')
     failed = False
+    try:
+        refresh_controller_script(Path(__file__).resolve().parent, BASE, AGENTS)
+    except pull_agents.ERRORS as exc:
+        print(f"run-controller.sh: error, left as it is: {exc}")
+        failed = True
     for task, interval in [("console", None), ("backup", 86400), ("health", 300)]:
         try:
             agent(task, [sys.executable, str(ROOT / "services.py"), task], interval)

@@ -1,6 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 base="$HOME/Library/Application Support/Buildpool"
+# services.py install and install.py write the workspace root here. It is not in the
+# LaunchAgent: launchd restarts a loaded job with the environment it was loaded with,
+# so a value added to the plist would be missing until someone reloads the job.
+workspace_root=$(<"$base/workspace-root")
+test -d "$workspace_root"
 export PATH="$base/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin"
 export AWS_PROFILE=buildpool
 export DAGGER_NO_NAG=1
@@ -17,4 +22,4 @@ fi
 exec "$base/current" --config "$base/buildpool.toml" --dagger "$base/bin/dagger" \
     --state-dir "$base/state" serve --listen 127.0.0.1:7347 \
     --database "$base/state/controller.sqlite" --startup-pause-file "$base/startup-pause.json" \
-    --workspace-root "${BUILDPOOL_WORKSPACE_ROOT:?workspace root missing}" --max-in-flight 8
+    --workspace-root "$workspace_root" --max-in-flight 8
