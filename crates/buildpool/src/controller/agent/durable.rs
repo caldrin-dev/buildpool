@@ -1,7 +1,7 @@
 //! Detached and keyed pull submissions. A durable entry outlives its
 //! submitting process, so any local process of the same user can later watch,
 //! read logs from or cancel the job by number. Ohio still sees only the ticket.
-use super::{LocalTicket, PullClient, Submission, logs, random_id, spool};
+use super::{Link, LocalTicket, PullClient, Submission, logs, spool};
 use crate::{
     JobResult, Outcome, Pool,
     controller::{
@@ -10,20 +10,23 @@ use crate::{
         pull::{LocalStatus, PullTiming},
     },
     queue::now_ms,
+    slots::FileLock,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fmt,
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::{self, Read},
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
     time::Duration,
 };
 use tempfile::NamedTempFile;
 use tokio::{task::spawn_blocking, time::sleep};
+use tokio_util::sync::CancellationToken;
 
 /// How long a finished detached job stays available to watchers and to
 /// replays of its idempotency key.
@@ -86,34 +89,26 @@ pub(super) struct Unfinished {
 
 /// Wait until the controller reports a terminal state, and for a job whose
 /// command ran until the executor's local receipt is present.
-pub(super) async fn settle(
-    client: &PullClient,
-    ticket: &LocalTicket,
-    dir: &Path,
-) -> Result<Settled> {
-    settle_timed(client, ticket, dir)
+pub(super) async fn settle(link: &Link<'_>, ticket: &LocalTicket, dir: &Path) -> Result<Settled> {
+    settle_timed(link, ticket, dir)
         .await
         .map(|(settled, _)| settled)
 }
 
 /// [`settle`], also returning the timing the controller sent with the
 /// terminal status reply.
-pub(super) async fn settle_timed(
-    client: &PullClient,
+async fn settle_timed(
+    link: &Link<'_>,
     ticket: &LocalTicket,
     dir: &Path,
 ) -> Result<(Settled, Option<PullTiming>)> {
     loop {
-        let reply = match client.local_status(ticket).await {
-            Ok(reply) => reply,
-            Err(_) => client.local_status(ticket).await?,
-        };
         let LocalStatus {
             status,
             outcome,
             error,
             timing,
-        } = reply;
+        } = link.local_status(ticket).await?;
         match status.as_str() {
             "queued" | "scheduling" | "running" | "cancelling" => {
                 sleep(Duration::from_millis(250)).await
@@ -233,19 +228,31 @@ impl PullJob {
         self.detached
     }
 
+    /// The controller's state of the job, asked for through a short outage.
     pub async fn status(&self, client: &PullClient) -> Result<String> {
-        client.status(&self.ticket).await
+        Link::new(client).status(&self.ticket).await
     }
 
-    /// Request cancellation; true once the controller has accepted it.
+    /// Request cancellation; true once the controller has accepted it. A
+    /// request without an answer is repeated through a short outage.
     pub async fn cancel(&self, client: &PullClient) -> Result<bool> {
-        client.cancel(&self.ticket).await
+        let accepted = Link::new(client).cancel(&self.ticket).await;
+        accepted.with_context(|| format!("job {} was not cancelled and may still run", self.id))
     }
 
     /// The same page contract as the controller's job log endpoint. A page is
     /// complete once the job is terminal and no executor still writes.
     pub async fn logs(&self, client: &PullClient, after: i64) -> Result<LogPage> {
-        let status = self.status(client).await?;
+        self.page(client.status(&self.ticket).await?, after)
+    }
+
+    /// The next [`logs`](Self::logs) page for a reader that follows the job,
+    /// also through a short outage of the controller.
+    pub async fn follow(&self, client: &PullClient, after: i64) -> Result<LogPage> {
+        self.page(self.status(client).await?, after)
+    }
+
+    fn page(&self, status: String, after: i64) -> Result<LogPage> {
         let terminal = matches!(
             status.as_str(),
             "succeeded" | "failed" | "cancelled" | "interrupted"
@@ -260,8 +267,10 @@ impl PullJob {
     }
 
     /// Wait for the job, then publish its output once. `None` means cancelled.
+    /// This fails if the controller stays away for too long, and the job then
+    /// stays as it is: whoever waits for it may ask again.
     pub async fn wait(&self, client: &PullClient) -> Result<Option<JobResult>> {
-        match settle(client, &self.ticket, &self.dir).await? {
+        match settle(&Link::new(client), &self.ticket, &self.dir).await? {
             Settled::Cancelled => Ok(None),
             Settled::Interrupted(reason) => Err(JobInterrupted(reason).into()),
             Settled::Finished(succeeded) => self.collect(succeeded).await.map(Some),
@@ -273,7 +282,7 @@ impl PullJob {
         &self,
         client: &PullClient,
     ) -> Result<(Settled, Option<PullTiming>)> {
-        settle_timed(client, &self.ticket, &self.dir).await
+        settle_timed(&Link::new(client), &self.ticket, &self.dir).await
     }
 
     pub(super) async fn collect(&self, succeeded: bool) -> Result<JobResult> {
@@ -296,50 +305,182 @@ pub async fn submit_durable(
     key: Option<&str>,
     detached: bool,
 ) -> Result<PullJob> {
-    let spool = spool::root(state)?;
-    ensure!(
-        spool::durable_supported(&spool),
-        "the pull worker for {} has not run this version; upgrade and restart it \
-         before submitting detached or keyed jobs",
-        spool.display()
-    );
-    let root = spool::durable_root(state)?;
-    let submission = super::normalize(pool, submission)?;
-    let scope = client.identity();
-    let key = key
-        .map(|key| Key::new(&root, &scope, key, &submission))
-        .transpose()?;
-    if let Some(key) = &key
-        && let Some(handle) = key.replay()?
-    {
-        return number(client, &root, &handle).await;
-    }
-    let (submission, platform, wait_ms, budget) = super::admit(pool, submission)?;
-    let keep_until = now_ms().saturating_add(u64::try_from((budget + RETENTION).as_millis())?);
-    let stage_root = root.clone();
-    let leased = super::local(pool)?.leases_aws();
-    let pending = spawn_blocking(move || {
-        let pending = spool::Pending::stage(&stage_root, submission, platform, wait_ms, leased)?;
-        pending.persist(keep_until, scope, detached)?;
-        Ok::<_, anyhow::Error>(pending)
-    })
-    .await??;
-    let handle = pending.ticket.handle.clone();
-    let dir = pending.release();
-    if let Some(key) = &key {
-        match key.claim(&handle) {
-            Ok(None) => {}
-            Ok(Some(winner)) => {
-                fs::remove_dir_all(&dir)?;
-                return number(client, &root, &winner).await;
-            }
-            Err(error) => return Err(discard(&dir, error)),
-        }
-    }
-    match number(client, &root, &handle).await {
+    let request = Request {
+        client,
+        pool,
+        state,
+        submission,
+        key,
+        detached,
+    };
+    let sent = Mutex::new(None);
+    match request.submit(&Link::new(client), &sent).await {
         // Without a key, nothing can find this entry again.
-        Err(error) if key.is_none() => Err(discard(&dir, error)),
-        numbered => numbered,
+        Err(error) if key.is_none() => Err(match taken(&sent) {
+            Some(dir) => discard(&dir, error),
+            None => error,
+        }),
+        submitted => submitted,
+    }
+}
+
+/// Submit a keyed job for a caller that stays to wait for it. `None` once
+/// `shutdown` ended the submission: the job is then cancelled, unless it was
+/// first submitted detached. This fails if the job could not be cancelled and
+/// may still run.
+pub async fn submit_keyed(
+    client: &PullClient,
+    pool: &Pool,
+    state: &Path,
+    submission: Submission,
+    key: &str,
+    shutdown: impl Future<Output = ()>,
+) -> Result<Option<PullJob>> {
+    let request = Request {
+        client,
+        pool,
+        state,
+        submission,
+        key: Some(key),
+        detached: false,
+    };
+    let link = Link::new(client);
+    let sent = Mutex::new(None);
+    tokio::select! {
+        biased;
+        () = shutdown => {}
+        job = request.submit(&link, &sent) => return job.map(Some),
+    }
+    let Some(dir) = taken(&sent) else {
+        // The controller was not asked for anything yet.
+        return Ok(None);
+    };
+    if !spool::durable(&dir).is_some_and(|value| value.detached) {
+        // No agent starts the job without its number. Another submitter with
+        // the same key may have learned that, and the job then runs on.
+        let outlives = || spool::bound(&dir);
+        link.withdraw(&spool::ticket(&dir)?, outlives).await?;
+    }
+    Ok(None)
+}
+
+fn taken(sent: &Mutex<Option<PathBuf>>) -> Option<PathBuf> {
+    sent.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+/// One call to submit a durable job.
+struct Request<'a> {
+    client: &'a PullClient,
+    pool: &'a Pool,
+    state: &'a Path,
+    submission: Submission,
+    key: Option<&'a str>,
+    detached: bool,
+}
+
+struct Entry {
+    dir: PathBuf,
+    key: Option<Key>,
+}
+
+impl Request<'_> {
+    /// Submits the job of the request's entry and binds its number. `sent` is
+    /// the entry whose ticket the controller may have seen.
+    async fn submit(&self, link: &Link<'_>, sent: &Mutex<Option<PathBuf>>) -> Result<PullJob> {
+        // A second entry only follows one whose job can never run any more.
+        for last in [false, true] {
+            let entry = self.entry().await?;
+            *sent.lock().unwrap_or_else(PoisonError::into_inner) = Some(entry.dir.clone());
+            if let Some(job) = self.number(link, entry, last).await? {
+                return Ok(job);
+            }
+            taken(sent);
+        }
+        bail!("the number of the job arrived too late, and the job will not run; submit it again")
+    }
+
+    /// Submit an entry's ticket (idempotent by handle) and bind its number,
+    /// without which no agent starts the job. `None` if it must stay without
+    /// one, because the entry expired or its key was given to another.
+    async fn number(&self, link: &Link<'_>, entry: Entry, last: bool) -> Result<Option<PullJob>> {
+        let Entry { dir, key } = entry;
+        if let Some(id) = spool::bound(&dir)? {
+            return PullJob::at(id, dir).map(Some);
+        }
+        let ticket = spool::ticket(&dir)?;
+        let id = link.submit(&ticket).await?;
+        // An agent gives up on a job whose number does not arrive in time. The
+        // key must not stay with a job that ended before anyone here learned
+        // its number. Ask only once: an agent may be waiting for the number.
+        let ended = key.is_some()
+            && !last
+            && self
+                .client
+                .status(&ticket)
+                .await
+                .is_ok_and(|status| matches!(status.as_str(), "failed" | "interrupted"));
+        let keys = KeysLock::wait(&spool::durable_root(self.state)?).await?;
+        if !spool::replayable(&dir) {
+            return Ok(None);
+        }
+        if let Some(key) = &key {
+            if !key.names(&keys, &ticket.handle)? {
+                return Ok(None);
+            }
+            if ended && spool::bound(&dir)?.is_none() {
+                key.release(&keys, &ticket.handle)?;
+                return Ok(None);
+            }
+        }
+        spool::bind(&dir, ticket.wait_ms, id)?;
+        drop(keys);
+        PullJob::at(id, dir).map(Some)
+    }
+
+    /// The durable entry of a submission: the one its key names, or a new one.
+    async fn entry(&self) -> Result<Entry> {
+        let spool = spool::root(self.state)?;
+        ensure!(
+            spool::durable_supported(&spool),
+            "the pull worker for {} has not run this version; upgrade and restart it \
+             before submitting detached or keyed jobs",
+            spool.display()
+        );
+        let root = spool::durable_root(self.state)?;
+        let submission = super::normalize(self.pool, self.submission.clone())?;
+        let scope = self.client.identity();
+        let key = self
+            .key
+            .map(|key| Key::new(&root, &scope, key, &submission))
+            .transpose()?;
+        if let Some(named) = &key
+            && let Some(dir) = named.replay(&KeysLock::wait(&root).await?)?
+        {
+            return Ok(Entry { dir, key });
+        }
+        let (submission, platform, wait_ms, budget) = super::admit(self.pool, submission)?;
+        let keep_until = now_ms().saturating_add(u64::try_from((budget + RETENTION).as_millis())?);
+        let stage_root = root.clone();
+        let leased = super::local(self.pool)?.leases_aws();
+        let detached = self.detached;
+        let staging = CancellationToken::new();
+        let _abandoned = staging.clone().drop_guard();
+        let pending = spawn_blocking(move || {
+            let root = &stage_root;
+            let pending =
+                spool::Pending::stage(root, submission, platform, wait_ms, leased, &staging)?;
+            pending.persist(keep_until, scope, detached)?;
+            Ok::<_, anyhow::Error>(pending)
+        })
+        .await??;
+        // Until the key names the entry, it goes with `pending`.
+        let mut winner = None;
+        if let Some(key) = &key {
+            let keys = KeysLock::wait(&root).await?;
+            winner = key.claim(&keys, &pending.ticket.handle)?;
+        }
+        let dir = winner.unwrap_or_else(|| pending.release());
+        Ok(Entry { dir, key })
     }
 }
 
@@ -350,22 +491,41 @@ fn discard(dir: &Path, error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// Submit a staged ticket (idempotent by handle) and bind its number.
-async fn number(client: &PullClient, root: &Path, handle: &str) -> Result<PullJob> {
-    let dir = root.join(handle);
-    let ticket = spool::ticket(&dir)?;
-    let id = match spool::bound(&dir)? {
-        Some(id) => id,
-        None => {
-            let id = match client.submit(&ticket).await {
-                Ok(id) => id,
-                Err(_) => client.submit(&ticket).await?,
-            };
-            spool::bind(&dir, ticket.wait_ms, id)?;
-            id
+/// How often a submitter tries to lock the keys while another process does.
+const LOCK_POLL: Duration = Duration::from_millis(10);
+
+/// The lock on all keys of a spool. Whoever decides which entry a key names,
+/// binds the number of an entry or removes one holds it, and reads what the
+/// decision depends on only then. It ends with the process that holds it.
+struct KeysLock {
+    _lock: FileLock,
+}
+
+impl KeysLock {
+    /// `None` while another process holds the lock.
+    fn acquire(root: &Path) -> Result<Option<Self>> {
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join("keys.lock"))?;
+        match FileLock::acquire(file) {
+            Ok(lock) => Ok(Some(Self { _lock: lock })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error.into()),
         }
-    };
-    PullJob::at(id, dir)
+    }
+
+    /// Waits for the lock without blocking the task, which also has to notice
+    /// an interruption.
+    async fn wait(root: &Path) -> Result<Self> {
+        loop {
+            if let Some(lock) = Self::acquire(root)? {
+                return Ok(lock);
+            }
+            sleep(LOCK_POLL).await;
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -410,60 +570,56 @@ impl Key {
         })
     }
 
-    /// The handle a previous identical submission staged, if it is retained.
-    fn replay(&self) -> Result<Option<String>> {
+    fn record(&self) -> Result<Option<Record>> {
         let mut bytes = Vec::new();
-        let seen = match File::open(&self.path) {
-            Ok(file) => {
-                let seen = file.metadata()?;
-                file.take(4096).read_to_end(&mut bytes)?;
-                seen
-            }
+        match File::open(&self.path) {
+            Ok(file) => file.take(4096).read_to_end(&mut bytes)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let record: Record = serde_json::from_slice(&bytes)?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    fn names(&self, _keys: &KeysLock, handle: &str) -> Result<bool> {
+        Ok(self.record()?.is_some_and(|record| record.handle == handle))
+    }
+
+    /// The entry of a previous identical submission, if its job may still run
+    /// or has ended within its retention. Frees the key of any other entry.
+    fn replay(&self, keys: &KeysLock) -> Result<Option<PathBuf>> {
+        let Some(record) = self.record()? else {
+            return Ok(None);
+        };
         if record.fingerprint != self.fingerprint {
             return Err(KeyConflict.into());
         }
+        ensure!(
+            crate::controller::pull::identifier(&record.handle),
+            "invalid idempotency key record"
+        );
         let dir = self.root.join(&record.handle);
-        if crate::controller::pull::identifier(&record.handle) && spool::retained(&dir) {
-            return Ok(Some(record.handle));
+        if spool::replayable(&dir) {
+            return Ok(Some(dir));
         }
-        // The entry has passed its retention and the reaper owns it.
-        self.forget(&seen)?;
+        self.release(keys, &record.handle)?;
         Ok(None)
     }
 
-    /// Remove the record read as `seen`, never one a concurrent submitter
-    /// has claimed since.
-    ///
-    /// Accepted window, at expiry only: if B forgets the expired record and
-    /// claims the key after this caller read it, the rename below moves B's
-    /// record aside. A third submitter C that looks before the restoring link
-    /// finds no record and claims the key, and the restore yields to C. B's job
-    /// still runs, but the key now names C's job, so one key started two jobs.
-    /// This needs three submissions of one key within that instant of its
-    /// expiry, and is accepted rather than locking every replay.
-    fn forget(&self, seen: &fs::Metadata) -> Result<()> {
-        let aside = self.path.with_extension(random_id()?);
-        match fs::rename(&self.path, &aside) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            result => result?,
-        }
-        let moved = aside.symlink_metadata()?;
-        if (moved.dev(), moved.ino()) != (seen.dev(), seen.ino()) {
-            match fs::hard_link(&aside, &self.path) {
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                result => result?,
-            }
-        }
-        fs::remove_file(&aside)?;
-        Ok(())
+    /// Free the key, which names `handle`. No agent starts that job from then
+    /// on, whatever its controller or the clock says later. A crash in between
+    /// leaves an entry that is not [`spool::replayable`], and the next
+    /// submitter frees the key.
+    fn release(&self, _keys: &KeysLock, handle: &str) -> Result<()> {
+        spool::forbid(&self.root.join(handle))?;
+        Ok(fs::remove_file(&self.path)?)
     }
 
-    /// Bind the key to `handle`, or return the handle a concurrent caller bound.
-    fn claim(&self, handle: &str) -> Result<Option<String>> {
+    /// Give the key to the entry `handle`, or return the entry a concurrent
+    /// caller gave it to.
+    fn claim(&self, keys: &KeysLock, handle: &str) -> Result<Option<PathBuf>> {
+        if let Some(winner) = self.replay(keys)? {
+            return Ok(Some(winner));
+        }
         let record = Record {
             handle: handle.into(),
             fingerprint: self.fingerprint.clone(),
@@ -472,22 +628,25 @@ impl Key {
         let mut file = NamedTempFile::new_in(dir)?;
         serde_json::to_writer(file.as_file_mut(), &record)?;
         file.as_file().sync_all()?;
-        match file.persist_noclobber(&self.path) {
-            Ok(_) => {
-                File::open(dir)?.sync_all()?;
-                Ok(None)
-            }
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => self
-                .replay()?
-                .context("idempotency key released concurrently")
-                .map(Some),
-            Err(error) => Err(error.error.into()),
-        }
+        // A v0.13.0 submitter does not take the lock and may claim the key now.
+        file.persist_noclobber(&self.path)
+            .context("claiming the idempotency key; submit again")?;
+        File::open(dir)?.sync_all()?;
+        Ok(None)
     }
 }
 
-/// Drop key records whose entry the reaper has removed.
-pub(super) fn reap_keys(root: &Path) -> Result<()> {
+/// Remove the expired entries of a durable spool, and then the key records
+/// without an entry. While a submitter holds the lock this leaves them for the
+/// next round, so that one that was stopped then cannot hold up the agent.
+pub(super) fn reap(root: &Path) -> Result<()> {
+    let Some(_keys) = KeysLock::acquire(root)? else {
+        return Ok(());
+    };
+    spool::reap(root).and(reap_keys(root))
+}
+
+fn reap_keys(root: &Path) -> Result<()> {
     let entries = match fs::read_dir(root.join("keys")) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -495,9 +654,14 @@ pub(super) fn reap_keys(root: &Path) -> Result<()> {
     };
     for entry in entries {
         let path = entry?.path();
-        let handle = fs::read(&path)
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            // The record may name a job that still runs.
+            Err(error) => return Err(error.into()),
+        };
+        let handle = serde_json::from_slice::<Record>(&bytes)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
             .map(|record| record.handle);
         let live = handle.is_some_and(|handle| {
             crate::controller::pull::identifier(&handle) && root.join(handle).is_dir()

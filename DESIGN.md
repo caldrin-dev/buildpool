@@ -28,6 +28,23 @@ listed at bootstrap time. Reapply the bootstrap after a private resolver
 address changes. The existing forwarding policy stays active until
 default-deny and the Foreman client can deploy together.
 
+**[call]** The engine gets 120 seconds to stop, and Docker's systemd unit 150.
+On an orderly stop, Dagger first marks its cache clean and then releases 128
+pooled network namespaces one by one. A kill can leak network state, and one
+that lands before the clean mark makes the next start discard the build cache.
+Docker's default of 10 seconds barely fits an idle engine. A reapplied bootstrap
+stops the engines before anything that restarts Docker. EC2 powers an instance
+off after "a few minutes", so both limits stay below that. The records of those
+namespaces and their address leases live in tmpfs, because on disk they would
+outlive a kill and use up the job network. A host crash still costs the build
+cache.
+
+**[call]** The Studio's Colima engine takes these options and limits from the
+worker bootstrap. `ops/studio/linux.sh` replaces an engine whose definition
+changed and keeps its cache volume. `colima stop` stops Docker before the VM.
+Shutting down the Mac or the VM by another path gives the engine less time:
+Lima stops waiting for a VM after 30 seconds.
+
 ## First available slot
 
 **[call]** First available means the first *ready, compatible* slot that the scheduler can claim. A stopped instance contributes no ready slots. A worker with the wrong architecture or missing execution capability cannot take the job. If all compatible slots are busy, the submission waits for a slot until its queue deadline.
@@ -55,7 +72,9 @@ owned by a dedicated LaunchAgent. It is accepted for this single-owner Mac,
 where all jobs come from the owner's own worktrees; private writable caches
 keep their worktree scope. See [Studio operations](ops/studio/README.md).
 
-**[call]** In controller mode, one HTTP process persists jobs and coordinates slot leases in SQLite. It can dispatch to remote workers from a single workspace host, including a Mac. It resumes queued jobs after restart and records jobs already in progress as interrupted. Keep the controller reachable independently of any worker pool that can scale to zero.
+**[call]** In controller mode, one HTTP process persists jobs and coordinates slot leases in SQLite. It can dispatch to remote workers from a single workspace host, including a Mac. It resumes queued jobs after restart and records the jobs it was running itself as interrupted. A pull agent runs its job outside the controller, so its lease outlives the process: the successor holds the agent slot and any EC2 slot for one full lease period from its start, and the agent can renew or complete the lease as before. The period is counted afresh because the recorded deadline is a wall-clock time and the clock may have changed. If the controller restarts again before the agent renews, the period continues from the first start, measured by the time since boot, so a restart loop cannot hold the slots of a dead agent. A lease that a start finds past its deadline, by expiry or because its worker was fenced, keeps its slots for that period but can no longer be renewed. A lease also ends before the period does when its EC2 instance is found gone or reclaimed: that worker takes no new job, and the agent slot goes only to an agent process that has locked it. A stopping controller assigns nothing, but goes on renewing, completing and expiring leases until its own jobs have ended. Keep the controller reachable independently of any worker pool that can scale to zero.
+
+A database call can wait seconds for a lock, so it never runs on an async runtime thread. A handler passes each unit of work to a blocking thread. That work finishes even when the client disconnects, so steps that belong together go in one unit. The exception is an agent's poll: if the agent has gone by the time its poll holds the database, the poll claims nothing, because no one would run the job. The scheduler, its jobs, reconciliation and telemetry share one blocking thread of their own.
 
 For a distributed worker protocol, have workers enforce local slot limits, renew leased jobs, and drain on shutdown. Give each lease an attempt ID so a lost worker's late completion cannot overwrite a newer attempt. On lost capacity, retry only when the caller declared the job retryable.
 

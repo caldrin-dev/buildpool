@@ -19,15 +19,21 @@ for allocation in '0|4|7168|1234' '1||7168|1234' '1|4|0|1234' \
 done
 
 # Exercise reapply without starting systemd or touching the host's Tailscale state.
+# The source is one function cut out of the bootstrap, so there is no file to name.
+# shellcheck source=/dev/null
 source <(awk '/^withdraw_slot_forwards\(\) / {inside=1} inside {print} inside && /^}$/ {exit}' "$bootstrap")
 previous=$(mktemp)
 trap 'rm -f "$previous"' EXIT
 printf '%s\n' 'BUILDPOOL_TAILSCALE_SLOT_COUNT=2' 'BUILDPOOL_TAILSCALE_SLOT_PORT=1300' \
     'BUILDPOOL_TAILSCALE_ENGINE_PORT=1364' >"$previous"
+# The sourced function uses the fixtures below. ShellCheck cannot follow it, so
+# it reports some of them as unused.
+# shellcheck disable=SC2329
 systemctl() { return 0; }
 tailscale() { printf '%s\n' "$serve_status"; }
 
 tailnet_client=fixture
+# shellcheck disable=SC2034
 slot_count=2
 engine_port=1301
 serve_status='{}'
@@ -36,6 +42,7 @@ if withdraw_slot_forwards "$previous" >/dev/null 2>&1; then
     exit 1
 fi
 
+# shellcheck disable=SC2034
 engine_port=1434
 serve_status='{"Foreground":{"admin":{"TCP":{"2345":{"TCPForward":"127.0.0.1:1435"}}}}}'
 if withdraw_slot_forwards "$previous" >/dev/null 2>&1; then
@@ -45,6 +52,7 @@ fi
 serve_status='{"TCP":{"2345":{"TCPForward":"127.0.0.1:1436"}}}'
 withdraw_slot_forwards "$previous"
 
+# shellcheck disable=SC2034
 tailnet_client=
 systemctl() { [[ "$1" == is-enabled ]]; }
 if withdraw_slot_forwards "$previous.absent" >/dev/null 2>&1; then

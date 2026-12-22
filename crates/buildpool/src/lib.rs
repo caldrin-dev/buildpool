@@ -17,11 +17,16 @@ mod ended;
 #[cfg(feature = "engine")]
 mod engine;
 #[cfg(feature = "engine")]
+mod engine_probe;
+#[cfg(feature = "engine")]
 mod fleet;
+#[cfg(all(test, feature = "engine"))]
+mod frozen_clock;
 mod history;
 #[cfg(any(feature = "engine", test))]
 mod isolation;
 mod job;
+pub mod log;
 #[cfg(feature = "engine")]
 mod observer_telemetry;
 #[cfg(feature = "engine")]

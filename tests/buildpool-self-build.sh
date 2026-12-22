@@ -57,6 +57,15 @@ git -C "$repository" archive HEAD | tar -xf - -C "$source_dir"
     mv vendor "$root/vendor"
 )
 
+# Registries drop requests now and then, and docker run does not retry a pull.
+for pause in 5 15 45 0; do
+    if timeout 180 docker pull --quiet "$engine_image" >/dev/null; then break; fi
+    if [[ "$pause" == 0 ]]; then
+        printf 'Could not pull %s.\n' "$engine_image" >&2
+        exit 1
+    fi
+    sleep "$pause"
+done
 docker run -d --name "$namespace" --publish 127.0.0.1::1234 \
     --entrypoint sleep "$engine_image" infinity >/dev/null
 namespace_pid=$(docker inspect --format '{{.State.Pid}}' "$namespace")

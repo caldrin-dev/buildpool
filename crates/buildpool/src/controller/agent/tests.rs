@@ -6,6 +6,8 @@ use std::{
     sync::{Arc, atomic::AtomicU64},
 };
 
+mod leased;
+
 const CONFIG: &str = r#"default_platform = "linux/arm64"
 [[workers]]
 name = "studio"
@@ -54,6 +56,21 @@ fn fixture() -> Result<tempfile::TempDir> {
 }
 
 #[test]
+fn a_snapshot_nobody_waits_for_is_abandoned() -> Result<()> {
+    let tmp = fixture()?;
+    let root = tmp.path().canonicalize()?;
+    let spool = spool::root(&root)?;
+    let stop = CancellationToken::new();
+    stop.cancel();
+    let platform = "linux/arm64".into();
+    let staged = spool::Pending::stage(&spool, submission(&root), platform, 60_000, false, &stop);
+    let error = staged.err().context("went on")?;
+    assert_eq!(error.to_string(), "the submission was interrupted");
+    assert!(spool::entries(&spool)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn local_authorization_binds_snapshot_and_job_once() -> Result<()> {
     let tmp = fixture()?;
     let root = tmp.path().canonicalize()?;
@@ -64,6 +81,7 @@ fn local_authorization_binds_snapshot_and_job_once() -> Result<()> {
         "linux/arm64".into(),
         60_000,
         false,
+        &CancellationToken::new(),
     )?;
     let dir = spool.join(&pending.ticket.handle);
     pending.bind(13)?;
@@ -99,9 +117,23 @@ fn a_leased_ticket_carries_the_largest_allowlist_through_the_spool() -> Result<(
         job.job.network = network.clone();
         job
     };
-    let local = spool::Pending::stage(&spool, job(), "linux/arm64".into(), 60_000, false)?;
+    let local = spool::Pending::stage(
+        &spool,
+        job(),
+        "linux/arm64".into(),
+        60_000,
+        false,
+        &CancellationToken::new(),
+    )?;
     assert!(local.ticket.egress.is_none());
-    let leased = spool::Pending::stage(&spool, job(), "linux/arm64".into(), 60_000, true)?;
+    let leased = spool::Pending::stage(
+        &spool,
+        job(),
+        "linux/arm64".into(),
+        60_000,
+        true,
+        &CancellationToken::new(),
+    )?;
     let timeout = RunOptions::default().timeout;
     assert_eq!(
         leased.ticket.egress,
@@ -126,6 +158,7 @@ fn changed_snapshot_or_manifest_cannot_be_consumed() -> Result<()> {
             "linux/arm64".into(),
             60_000,
             false,
+            &CancellationToken::new(),
         )?;
         let dir = spool.join(&pending.ticket.handle);
         pending.bind(13)?;
@@ -146,6 +179,7 @@ fn a_receipt_for_a_submitter_that_removed_its_spool_is_not_an_error() -> Result<
         "linux/arm64".into(),
         60_000,
         false,
+        &CancellationToken::new(),
     )?;
     let dir = spool.join(&pending.ticket.handle);
     super::receipt(&dir, Some(0))?;
@@ -175,6 +209,7 @@ fn publication_requires_matching_success_and_never_clobbers() -> Result<()> {
             "linux/arm64".into(),
             60_000,
             false,
+            &CancellationToken::new(),
         )?;
         let dir = spool.join(&pending.ticket.handle);
         let existing = output.exists();
@@ -315,8 +350,14 @@ async fn worker_releases_the_slot_but_withholds_unaccepted_results() -> Result<(
     let durable = spool::durable_root(&root)?;
     // The worker serves leases for foreground and durable entries alike.
     for (accepted, base) in [(false, &spool), (true, &spool), (true, &durable)] {
-        let pending =
-            spool::Pending::stage(base, submission(&root), "linux/arm64".into(), 60_000, false)?;
+        let pending = spool::Pending::stage(
+            base,
+            submission(&root),
+            "linux/arm64".into(),
+            60_000,
+            false,
+            &CancellationToken::new(),
+        )?;
         pending.bind(13)?;
         let ticket = pending.ticket.clone();
         let stop = CancellationToken::new();
@@ -459,10 +500,10 @@ fn only_abandoned_spools_are_reclaimed() -> Result<()> {
     // bp-7xe: a concurrent fork can retain both descriptors until exec.
     let _inherited_owner = owner.try_clone()?;
     let _inherited_executor = executing.try_clone()?;
-    let owner = spool::SpoolLock::acquire(owner)?;
+    let owner = FileLock::acquire(owner)?;
     spool::reap(&root)?;
     assert!(dir.exists());
-    let executing = spool::SpoolLock::acquire(executing)?;
+    let executing = FileLock::acquire(executing)?;
     drop(owner);
     assert!(!spool::alive(&dir));
     spool::reap(&root)?;
@@ -470,6 +511,28 @@ fn only_abandoned_spools_are_reclaimed() -> Result<()> {
     drop(executing);
     spool::reap(&root)?;
     assert!(!dir.exists());
+    Ok(())
+}
+
+/// A removal that was cut short may already have removed the lock files.
+#[test]
+fn what_is_left_of_a_spool_without_its_lock_files_is_reclaimed() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = spool::root(tmp.path())?;
+    let [neither, executed, fresh] = ["a", "b", "c"].map(|name| root.join(name.repeat(64)));
+    for dir in [&neither, &executed, &fresh] {
+        fs::create_dir_all(dir.join("source"))?;
+    }
+    let executing = FileLock::acquire(File::create_new(executed.join("executing"))?)?;
+    for dir in [&neither, &executed] {
+        File::open(dir)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+    }
+    spool::reap(&root)?;
+    assert!(!neither.exists());
+    assert!(executed.exists() && fresh.exists());
+    drop(executing);
+    spool::reap(&root)?;
+    assert!(!executed.exists() && fresh.exists());
     Ok(())
 }
 

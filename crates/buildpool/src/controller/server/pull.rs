@@ -1,7 +1,10 @@
 use super::{ApiError, ApiResult, App, authentication_required, not_found, unavailable};
 use crate::{
     config::valid_name,
-    controller::pull::{Completion, Lease, LocalTicket, Poll, identifier},
+    controller::{
+        Admission,
+        pull::{Completion, Lease, LocalTicket, Poll, identifier},
+    },
     queue::now_ms,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -18,6 +21,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashSet, net::SocketAddr, num::NonZeroU16, sync::Arc};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 
 /// Only expose this listener to the tailnet. The administrative router stays separate.
 #[derive(Deserialize)]
@@ -61,7 +65,7 @@ impl Identity {
 }
 
 pub(super) struct Bound {
-    socket: TcpListener,
+    pub(super) socket: TcpListener,
     workers: Vec<Arc<Identity>>,
 }
 
@@ -163,12 +167,18 @@ impl PullListener {
     }
 }
 
-pub(super) async fn serve(app: App, listener: Option<Bound>) -> Result<()> {
+/// Serve agents and submitters until `stop`. A controller that is shutting
+/// down leases nothing, but still renews and completes the leases it gave out.
+pub(super) async fn serve(
+    app: App,
+    listener: Option<Bound>,
+    stop: CancellationToken,
+) -> Result<()> {
     let Some(Bound { socket, workers }) = listener else {
         return Ok(());
     };
     let result = axum::serve(socket, routes(app.clone(), workers))
-        .with_graceful_shutdown(app.shutdown.clone().cancelled_owned())
+        .with_graceful_shutdown(stop.cancelled_owned())
         .await;
     app.shutdown.cancel();
     Ok(result?)
@@ -276,13 +286,25 @@ async fn submit(
     Json(ticket): Json<LocalTicket>,
 ) -> ApiResult<Json<i64>> {
     id.ticket(&ticket)?;
-    if ticket.egress.is_some() && app.pool.read().await.egress().is_none() {
+    // Held until the ticket is stored, so the signer it needs cannot be removed in between.
+    let signing = match &ticket.egress {
+        Some(_) => Some(app.current_pool().await),
+        None => None,
+    };
+    if signing.as_ref().is_some_and(|pool| pool.egress().is_none()) {
         return Err(ApiError(
             StatusCode::UNPROCESSABLE_ENTITY,
             "this controller has no egress signing key for jobs that allow hosts".into(),
         ));
     }
-    match app.database.submit_local(&id.name, &ticket, id.market()) {
+    let submitted = app
+        .database
+        .run(move |db| {
+            let _signing = signing;
+            db.submit_local(&id.name, &ticket, id.market())
+        })
+        .await;
+    match submitted {
         Ok(job) => Ok(Json(job)),
         Err(error) if error.is::<crate::controller::database::LocalConflict>() => Err(ApiError(
             StatusCode::CONFLICT,
@@ -311,7 +333,8 @@ async fn status(
     id.ticket(&ticket)?;
     let status = app
         .database
-        .local_status(&id.name, &ticket)?
+        .run(move |db| db.local_status(&id.name, &ticket))
+        .await?
         .ok_or_else(not_found)?;
     Ok(if query.detail {
         Json(status).into_response()
@@ -328,7 +351,8 @@ async fn cancel(
     id.ticket(&ticket)?;
     let job = app
         .database
-        .local_job(&id.name, &ticket, true)?
+        .run(move |db| db.local_job(&id.name, &ticket, true))
+        .await?
         .ok_or_else(not_found)?;
     Ok(Json(matches!(
         job.status.as_str(),
@@ -347,23 +371,39 @@ async fn poll(
             && id.platform == poll.platform
             && poll.remote == (id.placement == Placement::Aws),
     )?;
+    // Axum drops this future when the agent disconnects, for example because its request timed
+    // out during a stall. The agent then retries with the same nonce, which recovers a lease
+    // claimed before it left and otherwise claims afresh.
+    let caller_gone = CancellationToken::new();
+    let _caller = caller_gone.clone().drop_guard();
+    let state = app.clone();
     if id.placement == Placement::Aws {
-        return remote::claim(&app, &id.name, id.slots.get(), &poll)
+        let pool = app.current_pool().await;
+        return app
+            .database
+            .run(move |db| {
+                let slots = id.slots.get();
+                remote::claim(&state, db, &pool, &id.name, slots, &poll, caller_gone)
+            })
             .await
             .map(Json);
     }
-    let limit = app.max_in_flight.lock().map_err(|_| unavailable())?;
-    if app.shutdown.is_cancelled() {
-        return Ok(Json(None));
-    }
-    Ok(Json(app.database.claim_pull(
-        &id.name,
-        &poll,
-        limit.get(),
-        now_ms,
-    )?))
+    app.database
+        .run(move |db| {
+            let limit = state.max_in_flight.lock().map_err(|_| unavailable())?;
+            if state.shutdown.is_cancelled() {
+                return Ok(Json(None));
+            }
+            let admission = Admission {
+                limit: limit.get(),
+                caller_gone,
+            };
+            Ok(Json(db.claim_pull(&id.name, &poll, admission, now_ms)?))
+        })
+        .await
 }
 
+/// Also while the controller stops: its successor honours the renewed lease.
 async fn renew(
     State(app): State<App>,
     Extension(id): Principal,
@@ -371,7 +411,9 @@ async fn renew(
 ) -> ApiResult<Json<bool>> {
     id.lease(&lease)?;
     Ok(Json(
-        !app.shutdown.is_cancelled() && app.database.renew_pull(&id.name, &lease, now_ms)?,
+        app.database
+            .run(move |db| db.renew_pull(&id.name, &lease, now_ms))
+            .await?,
     ))
 }
 
@@ -381,11 +423,11 @@ async fn complete(
     Json(completion): Json<Completion>,
 ) -> ApiResult<Json<bool>> {
     id.lease(&completion.lease)?;
-    Ok(Json(app.database.complete_pull(
-        &id.name,
-        &completion,
-        now_ms,
-    )?))
+    Ok(Json(
+        app.database
+            .run(move |db| db.complete_pull(&id.name, &completion, now_ms))
+            .await?,
+    ))
 }
 
 mod remote;

@@ -1,18 +1,23 @@
 //! Outbound Studio worker and paired foreground submitter.
 use super::{
     Submission,
-    pull::{Completion, LEASE_MS, Lease, LocalTicket, Poll, PullClient},
+    pull::{Completion, Lease, LocalTicket, Poll, PullClient, REQUEST_LIMIT, unanswered},
 };
 use crate::{
-    ContainerSource, JobResult, Pool, Provider, Worker, engine::Placement, queue::Ticket,
-    slots::Slot,
+    ContainerSource, JobResult, Pool, Provider, Worker,
+    egress::LEASED_SETUP,
+    ended::{Unclosed, timing_of},
+    engine::Placement,
+    log::Failures,
+    queue::Ticket,
+    slots::{FileLock, Slot},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::File,
     io::Read,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -23,16 +28,35 @@ use tokio_util::sync::CancellationToken;
 
 mod durable;
 mod engine_gate;
+mod hold;
+mod link;
 mod logs;
+mod outage;
 mod remote;
 mod report;
 mod spool;
 #[cfg(test)]
 mod tests;
 
-pub use durable::{KeyConflict, PullJob, RETENTION, submit_durable};
+pub use durable::{KeyConflict, PullJob, RETENTION, submit_durable, submit_keyed};
+#[cfg(test)]
+pub(super) use hold::Terms;
+use link::Link;
 pub(crate) use logs::append_log;
 pub use report::{PullOutcome, PullReport, PullStatus};
+
+/// The timing of this agent's leases.
+const TERMS: hold::Terms = if cfg!(test) {
+    hold::Terms {
+        renewal: Duration::from_millis(50),
+        retry: Duration::from_millis(50),
+        lease: Duration::from_secs(6),
+        margin: Duration::from_secs(2),
+        binding: hold::TERMS.binding,
+    }
+} else {
+    hold::TERMS
+};
 
 fn random_id() -> Result<String> {
     let mut bytes = [0_u8; 32];
@@ -112,13 +136,25 @@ fn admit(pool: &Pool, submission: Submission) -> Result<(Submission, String, u64
         options.timeout <= Duration::from_secs(86_400),
         "local timeout exceeds one day"
     );
-    let budget = options.wait_for_slot + options.timeout + Duration::from_secs(60);
+    // A job may get its AWS slot at its queue deadline and then wait for the
+    // engine to start, before its own timeout begins.
+    let setup = if worker.leases_aws() {
+        LEASED_SETUP
+    } else {
+        Duration::ZERO
+    };
+    let budget = options.wait_for_slot + setup + options.timeout + Duration::from_secs(60);
     pool.prepare_for(&mut submission.job, options, worker.leases_aws())?;
     Ok((submission, platform, wait_ms, budget))
 }
 
 /// Queue one locally authorized job. The caller owns the only copy of the
 /// output destination and publishes it only after accepted completion.
+///
+/// `shutdown` ends the wait at once and cancels the job. While the controller
+/// is away this goes on trying to deliver that, for as long as it would have
+/// waited for the job. Dropping the future stops that too, and the job ends
+/// without its submitter.
 pub async fn submit(
     client: &PullClient,
     pool: &Pool,
@@ -129,8 +165,11 @@ pub async fn submit(
     let (submission, platform, wait_ms, budget) = admit(pool, submission)?;
     let root = spool::root(state)?;
     let leased = local(pool)?.leases_aws();
-    let stage =
-        spawn_blocking(move || spool::Pending::stage(&root, submission, platform, wait_ms, leased));
+    let staging = CancellationToken::new();
+    let _abandoned = staging.clone().drop_guard();
+    let stage = spawn_blocking(move || {
+        spool::Pending::stage(&root, submission, platform, wait_ms, leased, &staging)
+    });
     tokio::pin!(shutdown);
     let pending = tokio::select! {
         biased;
@@ -138,34 +177,30 @@ pub async fn submit(
         pending = stage => pending??,
     };
     let ticket = &pending.ticket;
+    let link = Link::new(client);
     // Set once the controller reported a terminal state: nothing is left to cancel.
     let ended = AtomicBool::new(false);
     let wait = async {
-        let id = match client.submit(ticket).await {
-            Ok(id) => id,
-            Err(_) => client.submit(ticket).await?,
-        };
+        let id = link.submit(ticket).await?;
         pending.bind(id)?;
         use durable::{JobInterrupted, Settled};
-        Ok(
-            match durable::settle(client, ticket, pending.dir()).await? {
-                Settled::Cancelled => None,
-                Settled::Finished(succeeded) => Some(succeeded),
-                Settled::Interrupted(reason) => {
-                    ended.store(true, Ordering::Relaxed);
-                    return Err(JobInterrupted(reason).into());
-                }
-                Settled::Unfinished(unfinished) => {
-                    ended.store(true, Ordering::Relaxed);
-                    return Err(unfinished.error);
-                }
-            },
-        )
+        Ok(match durable::settle(&link, ticket, pending.dir()).await? {
+            Settled::Cancelled => None,
+            Settled::Finished(succeeded) => Some(succeeded),
+            Settled::Interrupted(reason) => {
+                ended.store(true, Ordering::Relaxed);
+                return Err(JobInterrupted(reason).into());
+            }
+            Settled::Unfinished(unfinished) => {
+                ended.store(true, Ordering::Relaxed);
+                return Err(unfinished.error);
+            }
+        })
     };
     let outcome = tokio::select! {
         biased;
         () = &mut shutdown => {
-            client.cancel(ticket).await?;
+            link.withdraw(ticket, || Ok(None)).await?;
             return Ok(None);
         }
         outcome = timeout(budget, wait) => outcome.context("local controller deadline elapsed").and_then(|result| result),
@@ -177,7 +212,14 @@ pub async fn submit(
         Ok(None) => Ok(None),
         Err(error) => {
             if !ended.load(Ordering::Relaxed) {
-                let _ = client.cancel(ticket).await;
+                // The error says why the job ends. An interruption leaves the
+                // cancellation to the agent, which stops a job on its own once
+                // the submitter is gone.
+                tokio::select! {
+                    biased;
+                    () = &mut shutdown => {}
+                    _ = link.cancel(ticket) => {}
+                }
             }
             Err(error)
         }
@@ -201,18 +243,43 @@ pub async fn serve(
     number: u16,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
+    serve_on(client, pool, state, number, TERMS, shutdown).await
+}
+
+/// [`serve`] with leases on other terms.
+pub(super) async fn serve_on(
+    client: &PullClient,
+    pool: &Pool,
+    state: &Path,
+    number: u16,
+    terms: hold::Terms,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
     let worker = local(pool)?;
+    let agent = Agent {
+        client,
+        pool,
+        worker,
+        terms,
+    };
     let root = spool::root(state)?;
     let durable = spool::durable_root(state)?;
     spool::advertise_durable(&root)?;
     let stopping = CancellationToken::new();
     let mut gate = engine_gate::EngineGate::new(worker);
     let mut cleanup = Instant::now();
+    let mut reaping = Failures::new("buildpool: removing old local jobs", "failed");
+    let mut outage = outage::Outage::new();
+    // A poll that got no answer may have leased a job. Repeating that same
+    // poll recovers the lease, and a new one could not.
+    let mut open: Option<Poll> = None;
     tokio::pin!(shutdown);
     loop {
         if Instant::now() >= cleanup {
-            let paths = [root.clone(), durable.clone()];
-            spawn_blocking(move || paths.iter().try_for_each(|path| spool::reap(path))).await??;
+            let (root, durable) = (root.clone(), durable.clone());
+            let reaped =
+                spawn_blocking(move || spool::reap(&root).and(durable::reap(&durable))).await?;
+            reaping.report(&reaped);
             cleanup = Instant::now() + Duration::from_secs(60);
         }
         let next = async {
@@ -230,20 +297,32 @@ pub async fn serve(
                 return Ok(());
             }
             if let Some(slot) = pool.reserve_local(worker, number)? {
-                let poll = Poll {
-                    session: random_id()?,
-                    nonce: random_id()?,
-                    slot: number,
-                    platform: worker.platform.clone(),
-                    remote: worker.leases_aws(),
+                let poll = match open.take() {
+                    Some(poll) => poll,
+                    None => Poll {
+                        session: random_id()?,
+                        nonce: random_id()?,
+                        slot: number,
+                        platform: worker.platform.clone(),
+                        remote: worker.leases_aws(),
+                    },
                 };
-                let lease = match client.poll(&poll).await {
-                    Ok(lease) => lease,
-                    Err(_) => client.poll(&poll).await?,
+                let claimed = match hold::claim(client, &poll).await {
+                    // Keep serving through an outage.
+                    Err(error) if unanswered(&error) => {
+                        outage.failed(&error);
+                        open = Some(poll);
+                        None
+                    }
+                    claimed => {
+                        let claimed = claimed?;
+                        outage.answered();
+                        claimed
+                    }
                 };
-                if let Some(lease) = lease {
+                if let Some((lease, claimed)) = claimed {
                     let dir = spool::locate(&root, &durable, &lease.ticket.handle);
-                    assigned(client, pool, worker, dir, slot, lease, &stopping).await?;
+                    assigned(&agent, dir, slot, (lease, claimed), &stopping).await?;
                     return Ok::<_, anyhow::Error>(());
                 }
             }
@@ -262,30 +341,48 @@ pub async fn serve(
     }
 }
 
+struct Agent<'a> {
+    client: &'a PullClient,
+    pool: &'a Pool,
+    worker: &'a Worker,
+    terms: hold::Terms,
+}
+
 async fn assigned(
-    client: &PullClient,
-    pool: &Pool,
-    worker: &Worker,
+    agent: &Agent<'_>,
     dir: PathBuf,
     slot: Slot,
-    lease: Lease,
+    (lease, claimed): (Lease, hold::Moment),
     stopping: &CancellationToken,
 ) -> Result<()> {
-    let _hold = slot.hold_until_receipt()?;
-    let last = AtomicU64::new(crate::queue::now_ms());
-    let fresh = |start: u64| {
-        crate::queue::now_ms()
-            .checked_sub(start)
-            .is_some_and(|ms| ms < LEASE_MS / 2)
+    let Agent {
+        client,
+        pool,
+        worker,
+        terms,
+    } = *agent;
+    let _locks = slot.hold_until_receipt()?;
+    let leased = hold::Leased {
+        client,
+        lease: &lease,
+        dir: &dir,
     };
+    let hold = hold::Hold::new(leased, terms, claimed);
     let cancellation = stopping.child_token();
+    // Set if the job's work may still run on a leased engine.
+    let unclosed = AtomicBool::new(false);
+    // A stopping agent does not wait for a controller that is out of reach.
+    let confirmed = async || {
+        let renewed = cancellation.run_until_cancelled(hold.renew()).await;
+        renewed == Some(true)
+    };
     let run = async {
         let active = File::open(dir.join("executing"))?;
-        let _active = spool::SpoolLock::acquire(active)?;
-        ensure!(client.renew(&lease).await?, "lease withdrawn");
+        let _active = FileLock::acquire(active)?;
+        ensure!(confirmed().await, "lease withdrawn");
         // Submission and poll may race. Never trust a controller-supplied job
         // number until the originating process has bound its local ticket.
-        timeout(Duration::from_secs(12), async {
+        timeout(terms.binding, async {
             while !dir.join("job").is_file() && spool::alive(&dir) {
                 sleep(Duration::from_millis(25)).await;
             }
@@ -297,10 +394,7 @@ async fn assigned(
         let manifest = spawn_blocking(move || spool::consume(&local, &ticket, id)).await??;
         let Submission { mut job, options } = manifest.submission;
         pool.prepare_for(&mut job, &options, worker.leases_aws())?;
-        ensure!(
-            !cancellation.is_cancelled() && spool::alive(&dir) && client.renew(&lease).await?,
-            "lease no longer valid"
-        );
+        ensure!(confirmed().await, "lease no longer valid");
         let ticket = Ticket::reserved(id, pool.request(&options), dir.join("logs"));
         // The local slot lock stays held while a leased AWS slot executes.
         let mut held = None;
@@ -326,6 +420,9 @@ async fn assigned(
             .execute_ticket(job, options, &ticket, &cancellation, placement)
             .await
             .map(|result| result.command);
+        if result.as_ref().is_err_and(|error| error.is::<Unclosed>()) {
+            unclosed.store(true, Ordering::Relaxed);
+        }
         drop(held);
         let local = dir.clone();
         spawn_blocking(move || {
@@ -335,7 +432,7 @@ async fn assigned(
             // turn a finished job into a failure. The reaper removes the
             // whole entry later.
             if let Err(error) = spool::release_snapshot(&local) {
-                eprintln!(
+                crate::log_line!(
                     "buildpool: releasing the snapshot in {} failed: {error:#}",
                     local.display()
                 );
@@ -344,54 +441,37 @@ async fn assigned(
         })
         .await?
     };
-    let monitor = async {
-        loop {
-            sleep(Duration::from_millis(LEASE_MS / 6)).await;
-            let start = crate::queue::now_ms();
-            let previous = last.load(Ordering::Relaxed);
-            if !fresh(previous)
-                || !spool::alive(&dir)
-                || !matches!(client.renew(&lease).await, Ok(true))
-                || !fresh(start)
-                || !fresh(previous)
-            {
-                return;
-            }
-            last.store(start, Ordering::Relaxed);
-        }
-    };
-    let result = {
-        tokio::pin!(run);
-        // macOS monotonic timers may pause during sleep. Fence execution
-        // on the first poll after a wall-clock jump in either direction.
-        let guarded = std::future::poll_fn(|cx| {
-            if !fresh(last.load(Ordering::Relaxed)) {
-                cancellation.cancel();
-            }
-            run.as_mut().poll(cx)
-        });
-        tokio::select! {
-            biased;
-            () = monitor => {
-                cancellation.cancel();
-                let _ = run.await;
-                None
-            }
-            result = guarded => result.ok().filter(|_| !cancellation.is_cancelled()),
-        }
-    };
+    // Boxed, because the compiler limits how deeply futures may nest.
+    let ended = hold.guard(&cancellation, Box::pin(run)).await.ok();
+    if unclosed.load(Ordering::Relaxed) {
+        // A completion would free the leased slot at once. The controller
+        // frees it when the lease expires, which nothing renews any more.
+        crate::log_line!(
+            "buildpool: job {}: its engine session did not close, leaving its slot to the lease",
+            lease.job_id
+        );
+        return Ok(());
+    }
+    // An attempt without a result still reports what it spent, such as the
+    // wait for a leased engine that never started.
+    let timing = match &ended {
+        Some(Ok(result)) => Some(&result.timing),
+        Some(Err(error)) => timing_of(error),
+        None => None,
+    }
+    .cloned()
+    .unwrap_or_default();
+    // A command that finished before the job had to stop keeps its result. The
+    // controller refuses it if the lease is gone.
+    let result = ended.filter(|ended| ended.is_ok() || !cancellation.is_cancelled());
     let staged = result.is_some();
     let result = result.and_then(Result::ok);
     let completion = Completion {
-        lease,
+        lease: lease.clone(),
         exit_code: result.as_ref().map(|result| result.exit_code),
-        timing: result.map(|result| result.timing).unwrap_or_default(),
+        timing,
     };
-    let accepted = match client.complete(&completion).await {
-        Ok(accepted) => accepted,
-        Err(_) => client.complete(&completion).await?,
-    };
-    if accepted && staged {
+    if hold.complete(&completion, stopping).await? && staged {
         receipt(&dir, completion.exit_code)?;
     }
     Ok(())

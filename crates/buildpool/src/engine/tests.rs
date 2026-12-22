@@ -263,6 +263,9 @@ fn tart_host(dir: &Path) -> (PathBuf, PathBuf) {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_held_tart_slot_leaves_the_other_slot_to_the_scheduler() {
+    // Readiness starts a real Python and shell. On a busy machine they can
+    // outlast the wait, which is not what this test is about.
+    let _clock = crate::frozen_clock::FrozenClock::new();
     let dir = tempfile::tempdir().unwrap();
     let (home, bin) = tart_host(dir.path());
     let pool = Pool::new(Config::parse(TART).unwrap(), dir.path(), "dagger".into())
@@ -275,9 +278,7 @@ async fn a_held_tart_slot_leaves_the_other_slot_to_the_scheduler() {
     let held = |slot: u16| {
         let path = home.join(format!("buildpool-slots/buildpool-golden-gate-{slot}.lock"));
         std::fs::write(&path, &clone).unwrap();
-        let lock = std::fs::File::open(path).unwrap();
-        lock.lock().unwrap();
-        lock
+        crate::slots::lock(&path, false).unwrap().unwrap()
     };
     let acquire = |wait| pool.acquire(&macos, &ticket, 1, wait, Duration::from_secs(60), false);
 

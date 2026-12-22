@@ -13,9 +13,10 @@ pub(super) enum Source<'a> {
 }
 
 impl Source<'_> {
-    async fn page(&self, id: i64, after: i64) -> Result<LogPage> {
+    async fn page(&self, id: i64, after: i64, follow: bool) -> Result<LogPage> {
         match self {
             Self::Controller(client) => client.logs(id, after).await,
+            Self::Pull(client, job) if follow => job.follow(client, after).await,
             Self::Pull(client, job) => job.logs(client, after).await,
         }
     }
@@ -76,7 +77,7 @@ pub(super) async fn run(source: &Source<'_>, options: Options) -> Result<u8> {
     let mut cursor = options.after;
     let mut tail = VecDeque::new();
     loop {
-        let page = source.page(options.id, cursor).await?;
+        let page = source.page(options.id, cursor, options.follow).await?;
         let more = page.entries.len() == 64;
         for entry in page.entries {
             anyhow::ensure!(entry.cursor > cursor, "non-advancing log cursor");

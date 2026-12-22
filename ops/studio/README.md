@@ -5,6 +5,29 @@ while the screen is locked. After a reboot, unlock the encrypted Containers
 volume and log in to the account that owns the Keychain items. The controller
 must be the sole owner of the AWS pool.
 
+## Linux engine
+
+`bash ops/studio/linux.sh` provisions the private `buildpool` Colima profile.
+Run it again after a change to the engine pin, its options or `engine.sh`, and
+once on a profile provisioned before the engine had a 120 second stop timeout.
+Run it from a checkout whose `ops/worker/bootstrap.sh` is committed, during an
+idle window: when the engine's definition changed, it stops the engine, removes
+the container and creates a new one, which fails the jobs still running. The
+`dagger-engine-cache` volume and its build cache stay. If creating the new
+container fails after the old one was removed, there is no engine until
+`linux.sh` is rerun successfully.
+
+When the definition is the same, the container is kept. The run still rewrites
+Docker's systemd drop-in, which gives the unit 150 seconds to stop, and starts a
+stopped engine. It may also restart a running engine whose DNS settings are
+stale, which fails its jobs, so use an idle window then too. It does not touch
+other profiles, such as a hand-made `bp-0jo`.
+
+Stop the VM with `colima stop buildpool`, which stops Docker and waits for the
+engine first. `colima stop --force` kills it. `limactl stop` and a Mac shutdown
+or logout with the VM running do not stop Docker first, and Lima waits only 30
+seconds for the VM, so a busy engine can be killed and lose its cache.
+
 ## macOS jobs
 
 Install Tart with `brew install openai/tools/tart`. Run `bash ops/studio/macos.sh`
@@ -54,9 +77,18 @@ delete a running clone or the configured base.
 
 ## Console, backups and checks
 
-With Python 3.11 or later, run `python3 ops/studio/services.py install` to
-install or update these three LaunchAgents. This leaves the controller and
-worker running. Use a persistent Python installation. The console only reads
+Run this to install or update these three LaunchAgents:
+
+```sh
+uv run --no-project --python 3.13 python ops/studio/services.py install
+```
+
+The scripts need Python 3.11 or later and refuse an older one, such as the
+Python 3.9 that macOS ships as `python3`. The LaunchAgents keep running under
+the interpreter that ran install, so use a persistent Python installation, as
+this command does. A later install may use another interpreter. When one of the
+three does not stop or start, install says so, goes on with the others and
+exits non-zero. Install leaves the controller and worker running. The console only reads
 the Studio controller, including its AWS inventory, and binds to
 [127.0.0.1:7380](http://127.0.0.1:7380). It uses the observer Keychain item.
 The separate CI controller and tailnet publishing are outside this setup.
@@ -76,6 +108,30 @@ also checks the Tart base after `operations/macos-enabled` is present. It
 sends a local notification on changes in failed checks. Inspect
 `~/Library/Application Support/Buildpool/operations/health.json` for the
 timestamp and current errors and `~/Library/Logs/Buildpool` for service logs.
+
+### Retiring the Studio controller
+
+Take a last snapshot, stop the controller, and move
+`dev.buildpool.controller.plist` out of `~/Library/LaunchAgents`. While that
+plist is there, a stopped controller counts as down: launchd starts it again at
+the next login, and health fails until then. Once it is gone and the job is not
+loaded, the controller is retired. Run install: it removes the console and
+backup LaunchAgents and keeps the snapshots. From then on
+
+- health skips the controller, console and backup checks and reports
+  `"controller": "retired"` in `health.json`. It goes on checking the Linux
+  engine while `dev.buildpool.worker` is installed, the Tart base and the pull
+  agents;
+- the workers still listed in the old controller database no longer hold a pull
+  agent, and install leaves `run-controller.sh` as it is;
+- `services.py backup` takes no snapshot and exits zero, so the last snapshots
+  are never rotated out.
+
+To bring the controller back, first stop each pull agent that would share a
+Tart home or Linux engine with a worker in its old configuration: remove the
+agent's `worker.toml` and run install. Install does not stop a running agent for
+you once the controller is loaded. Then put the controller's plist back, load it
+and run install.
 
 ## Pull agents for the cloud controller
 
@@ -98,9 +154,9 @@ The agents share the binary `~/.local/state/buildpool-ohio/buildpool`.
 Install skips them all until it exists. An agent is enrolled when its
 `worker.toml` exists. Install runs one LaunchAgent per configured slot and
 says why it skips each agent that is not enrolled. The macOS agent uses the
-Tart home of the Studio controller. It does not start while the Studio
-controller's configuration still has a `darwin/arm64` worker or cannot be
-read. Drain that worker and remove it from the configuration first.
+Tart home of the Studio controller. Until that controller is retired, the agent
+does not start while the controller's configuration still has a `darwin/arm64`
+worker or cannot be read. Drain that worker and remove it from the configuration first.
 
 The Linux agent's slots share one Dagger engine in one Colima VM, the same
 shared-engine model as the Studio controller's own `studio` worker (slot
@@ -141,8 +197,8 @@ letters, digits, `_`, `.` and `-`. Blank lines and lines that start with `#`
 are ignored. Install and health refuse any other line, Colima's `default`
 profile and a profile without `colima.yaml` under
 `/Volumes/Containers/colima`. Install passes the checked names to the engine
-agent and restarts it for a new choice, which cuts its running jobs, so drain
-the agent first. Editing the file changes nothing until install runs. The
+agent and restarts it for a new choice once no Linux slot runs a job (see
+"Restarts after an update"). Editing the file changes nothing until install runs. The
 engine container must run the pinned engine image and serve
 `/var/lib/buildpool-engine/engine.sock` in the guest. Only a profile
 provisioned by `linux.sh` does: a profile from `ops/worker/bootstrap.sh`
@@ -158,9 +214,33 @@ LaunchAgents for the change.
 Install writes the wrapper before `guest-dns.sh` and `engine-check.sh`. Slots
 read neither script, and only the engine agent does, which install starts or
 restarts after both are in place, so no running wrapper reads scripts newer
-than itself. A slot whose LaunchAgent is unchanged keeps running its old
-wrapper; with the previous wrapper it kept its own tunnel, which still reaches
-the same engine, until its next restart.
+than itself.
+
+### Restarts after an update
+
+Install records a digest of the scripts each LaunchAgent reads in its plist, as
+`BUILDPOOL_SCRIPTS`: the wrapper and controller URL for a slot, and the wrapper,
+`guest-dns.sh` and `engine-check.sh` for the engine agent. An unchanged one keeps
+running across installs. A changed one restarts between jobs. A slot's worker
+holds `state/<worker>-<slot>.lock` while it polls or runs a job, so install takes
+that lock first, which also keeps the slot from leasing during the restart. The
+engine agent restarts only while install holds the lock of every Linux slot. It
+keeps those locks until the new engine answers, and for at least six seconds,
+because an idle slot trusts its last engine probe for five. When the engine does
+not answer within five minutes, install releases the slots, reports it, leaves
+the Linux slots as they are and exits non-zero. The slots lease nothing until the
+engine answers.
+
+Install waits up to five minutes for the engine and then up to five minutes for
+the slots, and restarts idle slots without waiting for busy ones. It never cuts
+a job to restart. It leaves a slot or engine that stays busy on its old scripts,
+prints it and exits non-zero: run install again later. If install is killed, the
+system releases its locks and the slots go on leasing.
+
+A LaunchAgent plist that install cannot read, or that has no `ProgramArguments`,
+stays as it is, because install cannot tell whose it is. Install prints it, goes
+on with the other agents and exits non-zero. Move the file away and run install
+again.
 
 For jobs that allow build or run hosts, add the worker's egress signing key to
 `worker.toml`, after the `[[workers]]` table:
@@ -173,8 +253,11 @@ For jobs that allow build or run hosts, add the worker's egress signing key to
 `proxy`, an HTTP URL with a host and optional port (default
 `http://10.87.0.1:3128`). The engine's local egress proxy must trust the matching public key, as it
 does in the Studio's `buildpool` profile (`linux.sh`); a profile bootstrapped
-with another key refuses the jobs. Install and health check only the path and
-its mode. The key is never read, copied to the agent directory or logged, and
+with another key refuses the jobs. Install and health check the path and its
+mode. Health also compares fingerprints of public keys, as `pull_linux_egress`:
+Homebrew's `openssl` derives the agent's public key from the file, and the proxy
+in the guest answers `/attest` with the key it trusts. The private key is never
+copied to the agent directory or the guest, or logged, and
 an invalid `[egress]` table holds the agent like any other `worker.toml` error.
 
 To enroll the macOS or AWS agent, the cloud controller's pull policy needs
@@ -201,8 +284,17 @@ that submitted the job: another agent's state directory does not have the job.
 Do not add `--pull`; the wrapper does. Like `run`, they refuse every option that
 starts with `--server`, `--config`, `--state-dir` or `--dagger`, deliberately
 including longer names. `-h` and `--help` print usage without reading the Keychain.
-A slot whose LaunchAgent is unchanged keeps running
-across installs, so a new wrapper or origin reaches it at its next restart.
+A new wrapper or origin reaches a running slot when install restarts it.
+
+The agents share the binary `~/.local/state/buildpool-ohio/buildpool`, which
+install does not write. It runs `buildpool --version` on it and needs
+`MINIMUM_VERSION` of `binary_version.py` or later. With an older binary, one
+that has no `--version` (0.13.0 and earlier), a pre-release, or one that
+crashes, hangs or does not run, install leaves the wrapper, the scripts and
+every enrolled agent as they are and says why in one `Pull agent binary:` line.
+With an enrolled agent it exits non-zero and health fails `pull_binary`; with
+none it exits zero. Replace the binary, then run install. A binary built from a
+checkout also prints its commit, which for a release is the commit of its tag.
 
 Install stops a slot only when its agent's `worker.toml` is removed or no
 longer configures that slot. When an enrolled agent has an error, such as an
@@ -212,7 +304,7 @@ leaves that agent's slots as they are, prints the error and exits non-zero.
 It does the same for a slot that launchd does not stop or start, and for a
 `dev.buildpool.pull-*` plist it did not write. After `launchctl bootout`,
 install waits until launchd reports the job unloaded, up to the job's
-`ExitTimeOut` (launchd's default is 20 seconds) plus 15 seconds, before it
+`ExitTimeOut`, or 60 seconds if that is longer, plus 15 seconds, before it
 removes a plist or starts a replacement.
 
 Install retires the earlier hand-made `dev.buildpool.ohio` LaunchAgent when
@@ -251,6 +343,17 @@ provisioner runs it before the bootstrap writes the firewall.
 `services.py install` copies the current worker scripts to an installed
 Studio. The worker uses them at its next start.
 
+## Controller start script
+
+`services.py install` also copies `run-controller.sh` to an installed Studio
+controller, which uses it at its next start. Install never restarts the
+controller. The script reads the directory that holds the submitted worktrees
+from `~/Library/Application Support/Buildpool/workspace-root`. To change it,
+write an absolute path there and restart the controller when it is idle. An
+older installation has that path in its LaunchAgent or its own copy of the
+script: install takes it from there once. When it finds none, or the path is not
+a directory, it leaves the old script in place, says so and exits non-zero.
+
 ## AWS credentials
 
 The controller uses the `buildpool` AWS profile, which assumes the
@@ -280,7 +383,8 @@ pause admissions, restart the controller and check its log for
 ## Recovery on a clean Studio
 
 1. Drain the original controller, verify zero active jobs and leases, take
-   a snapshot with `python3 ops/studio/services.py backup`, and stop the
+   a snapshot with
+   `uv run --no-project --python 3.13 python ops/studio/services.py backup`, and stop the
    original controller. Keep its state for rollback. A snapshot with
    unfinished jobs needs manual reconciliation before use.
 2. Restore a trusted matching binary set under one directory with names
@@ -297,7 +401,7 @@ pause admissions, restart the controller and check its log for
 4. With the previous controller stopped, run
 
 ```sh
-python3 ops/studio/install.py --previous-stopped \
+uv run --no-project --python 3.13 python ops/studio/install.py --previous-stopped \
   --snapshot "$HOME/Library/Application Support/Buildpool Backups/last-drained.sqlite" \
   --binaries /path/to/verified-binaries --key /path/to/egress.pem \
   --workspace /path/to/worktrees
@@ -310,7 +414,7 @@ active configuration with the newer binary before switching versions.
 
 ## Verification
 
-Run `python3 -B -m unittest discover -s ops/studio` and
+Run `uv run --no-project --python 3.13 python -B -m unittest discover -s ops/studio` and
 `shellcheck ops/studio/*.sh ops/studio/buildpool-studio`. The acceptance
 script requires a real Mac and two free VM slots. It uses an isolated
 database, compiles Swift, checks Xcode and resource limits, tests filtering,

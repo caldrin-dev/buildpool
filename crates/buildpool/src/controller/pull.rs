@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 /// Worker must stop before this interval has elapsed since its last acknowledged request began.
 pub const LEASE_MS: u64 = 30_000;
 
+/// How long one pull request may wait for its answer.
+pub(crate) const REQUEST_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LocalTicket {
@@ -168,7 +171,7 @@ pub(crate) fn identifier(value: &str) -> bool {
 
 /// A controller's non-success reply to a pull request.
 #[derive(Debug)]
-struct Refused(reqwest::StatusCode);
+pub(super) struct Refused(pub(super) reqwest::StatusCode);
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -177,6 +180,40 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// Whether a failed request says nothing about what it asked: the controller
+/// could not be reached, its reply was lost, or it (or the proxy in front of
+/// it) failed. A lease it no longer holds is `false`, not an error, and a
+/// request it rejects gets a 4xx status.
+#[cfg(feature = "engine")]
+pub(crate) fn unanswered(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<Refused>() {
+        Some(Refused(status)) => status.is_server_error(),
+        None => error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|error| !error.is_builder()),
+    }
+}
+
+/// Whether the controller denies this client's credential. Repeating a
+/// request cannot help then.
+#[cfg(feature = "engine")]
+pub(crate) fn denied(error: &anyhow::Error) -> bool {
+    use reqwest::StatusCode;
+    error
+        .downcast_ref::<Refused>()
+        .is_some_and(|Refused(status)| {
+            matches!(*status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        })
+}
+
+/// Whether the controller does not know the job a request names.
+#[cfg(feature = "engine")]
+pub(crate) fn not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<Refused>()
+        .is_some_and(|Refused(status)| *status == reqwest::StatusCode::NOT_FOUND)
+}
 
 /// A controller that rejects a ticket asking for egress (400 from a release
 /// that does not know the field, 422 from one without a signer) gets an
@@ -226,7 +263,7 @@ impl PullClient {
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(5))
+            .timeout(REQUEST_LIMIT)
             .build()?;
         Ok(Self {
             base,
@@ -280,19 +317,35 @@ impl PullClient {
             .map_err(|error| explain_refusal(ticket, error))
     }
 
+    /// Asks something about the job that `ticket` was submitted for.
+    async fn about<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        ticket: &LocalTicket,
+    ) -> Result<T> {
+        self.post(path, ticket)
+            .await
+            .map_err(|error| match error.downcast_ref() {
+                Some(Refused(reqwest::StatusCode::NOT_FOUND)) => {
+                    error.context("the controller does not know this job")
+                }
+                _ => error,
+            })
+    }
+
     pub async fn status(&self, ticket: &LocalTicket) -> Result<String> {
-        self.post("/v1/local/status", ticket).await
+        self.about("/v1/local/status", ticket).await
     }
 
     /// The job's state with the controller's outcome and error, which an
     /// older controller does not report.
     pub async fn local_status(&self, ticket: &LocalTicket) -> Result<LocalStatus> {
-        let reply: StatusReply = self.post("/v1/local/status?detail=true", ticket).await?;
+        let reply: StatusReply = self.about("/v1/local/status?detail=true", ticket).await?;
         Ok(reply.into())
     }
 
     pub async fn cancel(&self, ticket: &LocalTicket) -> Result<bool> {
-        self.post("/v1/local/cancel", ticket).await
+        self.about("/v1/local/cancel", ticket).await
     }
 
     pub async fn poll(&self, poll: &Poll) -> Result<Option<Lease>> {

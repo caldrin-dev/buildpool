@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Serve the read-only Buildpool control UI on the Mac."""
 
+import json
+import os
+import re
+import sqlite3
+import tomllib
 from argparse import ArgumentParser
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -9,19 +14,13 @@ from dataclasses import dataclass, field
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
-import json
 from math import isfinite
-import os
 from pathlib import Path
-import re
-import sqlite3
 from threading import Lock
 from time import monotonic, time_ns
-import tomllib
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
-
 
 MINUTE_MS = 60_000
 DAY_MS = 24 * 60 * MINUTE_MS

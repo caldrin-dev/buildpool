@@ -1,0 +1,150 @@
+//! Stand-ins for a Dagger engine and the `dagger` command that connects to it.
+use crate::engine_probe::answer;
+use axum::{Json, Router, routing::post};
+use serde_json::{Value, json};
+use std::{
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+
+/// An engine behind a forward that accepts every connection. It drops the
+/// first `refusals` and answers later ones. Returns its URL and the number of
+/// connections so far.
+pub(crate) async fn engine(refusals: usize) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("tcp://{}", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let seen = connections.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            if seen.fetch_add(1, Ordering::SeqCst) >= refusals {
+                tokio::spawn(answer(stream));
+            }
+        }
+    });
+    (url, connections)
+}
+
+/// How a job on a stand-in engine goes.
+#[derive(Clone)]
+pub(crate) enum Run {
+    /// Importing its source fails, so it ends without a command result.
+    Fails,
+    /// It cancels the token and then runs until it is stopped.
+    Endless(CancellationToken),
+    /// Its command ends with this exit code. An exported output is empty.
+    Exits(u8),
+    /// It cancels `running` and ends with `exit` once `finish` is cancelled.
+    Held {
+        running: CancellationToken,
+        finish: CancellationToken,
+        exit: u8,
+    },
+}
+
+/// What an engine answers to `query` for a job whose command ends with `exit`:
+/// one value for every selected field, nested as the query nests them.
+fn answered(query: &str, exit: u8) -> Value {
+    // Only the names are left without the strings and the arguments.
+    let unquoted: String = query.split('"').step_by(2).collect();
+    let mut depth = 0;
+    let names: String = unquoted
+        .chars()
+        .filter(|character| {
+            depth += i32::from(*character == '(');
+            let argument = depth > 0;
+            depth -= i32::from(*character == ')');
+            !argument
+        })
+        .collect();
+    let mut levels: Vec<&str> = names.split('{').skip(1).map(str::trim).collect();
+    let leaf = levels.pop().unwrap().split('}').next().unwrap();
+    let leaves: serde_json::Map<_, _> = leaf
+        .split_whitespace()
+        .map(|field| {
+            let value = match field {
+                "exitCode" => json!(exit),
+                "exists" => json!(true),
+                "export" => {
+                    let (_, path) = query.split_once("export(path: \"").unwrap();
+                    std::fs::write(path.split('"').next().unwrap(), "").unwrap();
+                    json!("exported")
+                }
+                _ => json!("x"),
+            };
+            (field.to_owned(), value)
+        })
+        .collect();
+    levels.into_iter().rfold(
+        Value::Object(leaves),
+        |inner, level| json!({ (level): inner }),
+    )
+}
+
+/// A Dagger session API whose isolation probe finds every route rejected, and
+/// on which a job goes as `run` says.
+pub(crate) async fn session_api(run: Run) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let reply = move |Json(body): Json<Value>| {
+        let run = run.clone();
+        async move {
+            let query = body["query"].as_str().unwrap();
+            let data = if query == "{ defaultPlatform }" {
+                json!({"defaultPlatform": "linux/amd64"})
+            } else if query.contains("BUILDPOOL_ISOLATION_PROBE") {
+                let stdout = "internet=rejected\nengine=rejected\nssh=rejected\n\
+                              metadata=rejected\ndns=rejected\n";
+                let exec = json!({"id": "x", "exitCode": 0, "stdout": stdout, "stderr": ""});
+                json!({"container": {"from": {"withEnvVariable": {"withExec": exec}}}})
+            } else {
+                match run {
+                    Run::Fails => Value::Null,
+                    Run::Endless(running) => {
+                        running.cancel();
+                        std::future::pending().await
+                    }
+                    Run::Exits(exit) => answered(query, exit),
+                    Run::Held {
+                        running,
+                        finish,
+                        exit,
+                    } => {
+                        running.cancel();
+                        finish.cancelled().await;
+                        answered(query, exit)
+                    }
+                }
+            };
+            Json(json!({ "data": data }))
+        }
+    };
+    let app = Router::new().route("/query", post(reply));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    port
+}
+
+/// A `dagger` in `dir` that connects its sessions to the API at `port` and
+/// records in `dir/opened` that it ran. Once a session is asked to close it
+/// runs the shell command `closing`.
+pub(crate) fn dagger(dir: &Path, port: u16, closing: &str) -> PathBuf {
+    let dagger = dir.join("dagger");
+    let opened = dir.join("opened");
+    std::fs::write(
+        &dagger,
+        format!(
+            "#!/bin/sh\n: >'{}'\necho '{{\"port\":{port},\"session_token\":\"t\"}}'\n\
+             read -r _\n{closing}\n",
+            opened.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&dagger, std::fs::Permissions::from_mode(0o700)).unwrap();
+    dagger
+}

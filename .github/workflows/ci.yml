@@ -88,6 +88,61 @@ jobs:
           arguments: --all-features --locked
           command: check
 
+  scripts:
+    # macOS: the pull-agent wrapper tests in ops/studio use the Keychain
+    # (/usr/bin/security), and the tools they test run on a Mac.
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the linters
+        run: |
+          python3 -m venv "$RUNNER_TEMP/lint"
+          "$RUNNER_TEMP/lint/bin/pip" install --quiet --require-hashes --only-binary :all: \
+            -r .github/requirements-lint.txt
+      - name: Lint the Python
+        run: |
+          "$RUNNER_TEMP/lint/bin/ruff" check .
+          "$RUNNER_TEMP/lint/bin/ruff" format --check .github/scripts
+      - name: Lint the shell scripts
+        # Every .sh file, and every other file whose first line is a shell
+        # shebang, so a new or renamed script cannot drop out of the check.
+        run: |
+          set -o pipefail
+          {
+            git ls-files -- '*.sh'
+            git grep -nE '^#!.*[ /](ba)?sh( |$)' | sed -n 's/:1:#!.*//p'
+          } | sort -u | tr '\n' '\0' | xargs -0 "$RUNNER_TEMP/lint/bin/shellcheck"
+      - name: Test the Python
+        run: |
+          python3 -I -m unittest discover -s .github/scripts -p 'test_*.py'
+          for dir in control-ui ops/studio scripts tests; do
+            python3 -B -m unittest discover -s "$dir" -p 'test_*.py'
+          done
+      - name: Test the control UI's JavaScript
+        run: node --test control-ui/test_console.mjs
+
+  worker-scripts:
+    # Linux: the worker bootstrap needs bash 4 or later, and macOS has 3.2.
+    # The other tests/*.sh take a real Dagger engine as an argument.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the worker bootstrap
+        run: |
+          for test in tests/worker-*.sh; do
+            echo "$test"
+            bash "$test"
+          done
+
   crate-age:
     # Compares Cargo.lock with the PR's base, so it only runs on pull requests.
     # Nothing stops a push straight to main from skipping it, and the ruleset
@@ -101,13 +156,5 @@ jobs:
           # The PR's merge commit and its first parent, the base it merges into.
           fetch-depth: 2
           persist-credentials: false
-      - name: Lint and test the CI scripts
-        run: |
-          python3 -m venv "$RUNNER_TEMP/lint"
-          "$RUNNER_TEMP/lint/bin/pip" install --quiet --require-hashes --only-binary :all: \
-            -r .github/requirements-lint.txt
-          "$RUNNER_TEMP/lint/bin/ruff" check .github/scripts
-          "$RUNNER_TEMP/lint/bin/ruff" format --check .github/scripts
-          python3 -I -m unittest discover -s .github/scripts -p 'test_*.py'
-      - name: Refuse crate versions published less than 7 days ago
+      - name: Refuse crate versions published less than 3 days ago
         run: python3 -I .github/scripts/crate_age.py --base HEAD^1

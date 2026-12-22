@@ -346,7 +346,12 @@ fn validate_slot_ports(port: NonZeroU16, slots: NonZeroU16, tailscale: bool) -> 
     Ok(())
 }
 
+/// The AWS CLI, which has its own way to the machine's credentials. In this
+/// crate's unit tests the default is a path that does not exist.
 fn aws_command() -> PathBuf {
+    if cfg!(test) {
+        return "/no-aws-cli-in-unit-tests".into();
+    }
     "aws".into()
 }
 fn engine_port() -> NonZeroU16 {

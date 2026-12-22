@@ -1,7 +1,7 @@
 use crate::{Provider, Timing};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Job {
     pub source: PathBuf,
@@ -104,14 +104,14 @@ fn is_host(host: &str) -> bool {
         })
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "kebab-case")]
 pub enum ContainerSource {
     Image(String),
     DockerContext(PathBuf),
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Output {
     pub path: PathBuf,
@@ -130,7 +130,7 @@ pub struct JobResult {
     pub timing: Timing,
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RunOptions {
     pub platform: Option<String>,

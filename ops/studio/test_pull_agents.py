@@ -1,4 +1,5 @@
-from pathlib import Path
+import fcntl
+import io
 import plistlib
 import sqlite3
 import subprocess
@@ -6,9 +7,10 @@ import tempfile
 import time
 import unittest
 from contextlib import ExitStack, closing, redirect_stdout
-import io
+from pathlib import Path
 from unittest.mock import patch
 
+import binary_version
 import pull_agents
 import services
 
@@ -26,18 +28,24 @@ class Launchd:
     `delay` more print calls, or never for a label in `stuck`; bootout or print
     of a label that is not loaded exits 113 (ESRCH); print of a label in
     `broken` exits 5; bootstrap of a loaded label or one in `refuse` exits 5,
-    and one in `hang` times out. The clock advances only by sleep()."""
+    and one in `hang` times out. Every bootstrap and print must have a timeout. The clock advances only by
+    sleep(). The agent binary answers --version with `version`, and refuses it when that is None."""
 
     def __init__(self):
         self.loaded, self.stuck, self.refuse, self.broken, self.hang = set(), set(), set(), set(), set()
         self.pending, self.delay, self.now, self.calls = {}, 2, 0.0, []
+        self.version = "buildpool " + binary_version.dotted(binary_version.MINIMUM_VERSION)
 
-    def __call__(self, argv, check=False, text=False, **_):
+    def __call__(self, argv, check=False, text=False, timeout=None, **_):
         argv = [str(a) for a in argv]
+        if argv[1:] == ["--version"]:
+            return subprocess.CompletedProcess(argv, 2 if self.version is None else 0, self.version or "", "")
         self.calls.append(argv)
         verb, target = argv[1], argv[-1]
         label = Path(target).stem if verb == "bootstrap" else target.rsplit("/", 1)[-1]
         code = 0
+        if verb in ("bootstrap", "print") and timeout is None:
+            raise AssertionError(f"{verb} of {label} without a timeout can hang the install")
         if verb == "bootstrap":
             if label in self.hang:
                 raise subprocess.TimeoutExpired(argv, 30)
@@ -81,7 +89,9 @@ class Launchd:
         return stack
 
 
-class PullAgents(unittest.TestCase):
+class PullCase(unittest.TestCase):
+    """Pull agents in a temporary directory, with a fake launchd and an engine that answers. No tests of its own."""
+
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
@@ -101,6 +111,9 @@ class PullAgents(unittest.TestCase):
         colima = patch.object(pull_agents, "COLIMA_HOME", self.colima_home)
         colima.start()
         self.addCleanup(colima.stop)
+        answers = patch.object(pull_agents, "answers", lambda _: True)
+        answers.start()
+        self.addCleanup(answers.stop)
 
     def loaded(self):
         """The loaded labels other than the Linux engine agent, whose own tests check it."""
@@ -112,7 +125,7 @@ class PullAgents(unittest.TestCase):
         self.wrapper.parent.mkdir(exist_ok=True)
 
     def slot(self, label, args):
-        (self.agents / (label + ".plist")).write_bytes(plistlib.dumps(dict(Label=label, ProgramArguments=args)))
+        (self.agents / (label + ".plist")).write_bytes(plistlib.dumps({"Label": label, "ProgramArguments": args}))
         self.launchd.loaded.add(label)
 
     def hand_made(self, args=None):
@@ -125,7 +138,7 @@ class PullAgents(unittest.TestCase):
                 patch.object(services, "AGENTS", self.agents), patch.object(services, "LOG", self.work / "logs"), \
                 self.launchd.patched(), redirect_stdout(self.out):
             return pull_agents.install(
-                lambda task, args, extra: services.agent(task, args, extra=extra, restart=False),
+                lambda task, args, extra, hold: services.agent(task, args, extra=extra, restart=False, hold=hold),
                 self.agents, database or self.work / "retired.sqlite", HERE, items)
 
     def health(self, probe=lambda _: None, database=None):
@@ -137,7 +150,7 @@ class PullAgents(unittest.TestCase):
                                                   self.launchd.running).items():
                 try:
                     check()
-                except Exception as exc:
+                except pull_agents.ERRORS as exc:
                     errors[name] = str(exc)
         return errors
 
@@ -153,6 +166,27 @@ class PullAgents(unittest.TestCase):
             db.commit()
         return database
 
+    def restarted(self):
+        """The labels the last install booted out."""
+        return [c[-1].rsplit("/", 1)[-1] for c in self.launchd.calls if c[1] == "bootout"]
+
+    def busy(self, state, name):
+        """Hold a slot's lock as the worker of a running job does."""
+        state.mkdir(exist_ok=True)
+        file = self.enterContext(open(state / f"{name}.lock", "w"))
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return file
+
+    def scripts(self, **changed):
+        """A copy of the scripts install reads, with a line added to those in changed."""
+        source = self.work / "source"
+        source.mkdir(exist_ok=True)
+        for name in ("pull-agent.sh", "guest-dns.sh", "pull-engine-check.sh"):
+            (source / name).write_bytes((HERE / name).read_bytes() + changed.get(name[:5], "").encode())
+        return patch(f"{__name__}.HERE", source)
+
+
+class PullAgents(PullCase):
     def plan(self, database, items):
         return pull_agents.plan(database, self.root, lambda service: items(service.split(".")[-2]))
 
@@ -244,8 +278,8 @@ class PullAgents(unittest.TestCase):
         self.assertEqual(engine["ProgramArguments"],
                          [str(self.wrapper), "--agent", "linux", "engine", "bp-0jo", "dagger-test"],
                          "without colima.conf: today's profile and container")
-        self.assertEqual(engine["EnvironmentVariables"], dict(PATH=pull_agents.ENGINE_PATH,
-                                                              COLIMA_HOME=str(self.colima_home)))
+        self.assertEqual({key: engine["EnvironmentVariables"][key] for key in ("PATH", "COLIMA_HOME")},
+                         {"PATH": pull_agents.ENGINE_PATH, "COLIMA_HOME": str(self.colima_home)})
         starts = [Path(c[-1]).stem for c in self.launchd.calls if c[1] == "bootstrap"]
         self.assertLess(starts.index(ENGINE), starts.index("dev.buildpool.pull-linux-1"))
         spec = plistlib.loads((self.agents / "dev.buildpool.pull-linux-1.plist").read_bytes())
@@ -319,12 +353,13 @@ class PullAgents(unittest.TestCase):
         self.configure("linux", LINUX.format(slots=1))
         self.assertEqual(self.install(), 0)
         (self.agents / "dev.buildpool.pull-aws-1.plist").write_text("not a plist")
+        (self.agents / "dev.buildpool.pull-aws-2.plist").write_text("<?xml version='1.0'?><plist><dict>")
         self.slot("dev.buildpool.pull-macos-1", [str(self.wrapper), "--agent", "macos", "worker", "x"])
         self.slot("dev.buildpool.pull-macos-2", [str(self.wrapper), "--agent", "macos", "worker", "1"])
         self.assertEqual(self.install(), 1)
         self.assertIn("dev.buildpool.pull-macos-1", self.launchd.loaded)
         self.assertIn("dev.buildpool.pull-linux-1", self.launchd.loaded)
-        self.assertEqual(set(self.health()), {"pull_aws_1", "pull_macos_1", "pull_macos_2"})
+        self.assertEqual(set(self.health()), {"pull_aws_1", "pull_aws_2", "pull_macos_1", "pull_macos_2"})
 
     def test_unreadable_studio_database_blocks_a_new_macos_agent_and_keeps_a_running_one(self):
         self.ready()
@@ -437,9 +472,9 @@ class PullAgents(unittest.TestCase):
                     self.assertEqual(held, {})
                     self.assertEqual(pull_agents.egress_key("linux", self.root) is not None, bool(extra))
         self.configure("linux", LINUX.format(slots=1) + f'[egress]\nsigning_key="{key}"\n')
-        with patch.object(pull_agents.os, "getuid", lambda: 0 if pull_agents.os.geteuid() else 1):
-            with self.assertRaisesRegex(ValueError, "owned by and readable for this user"):
-                pull_agents.egress_key("linux", self.root)
+        with patch.object(pull_agents.os, "getuid", lambda: 0 if pull_agents.os.geteuid() else 1), \
+                self.assertRaisesRegex(ValueError, "owned by and readable for this user"):
+            pull_agents.egress_key("linux", self.root)
         self.assertEqual(key.read_text(), "PRIVATE-KEY-BYTES")
 
     def test_colima_conf_is_checked_by_install_and_health(self):
@@ -536,7 +571,8 @@ class PullAgents(unittest.TestCase):
 
     def test_bootout_gives_up_after_the_exit_timeout_and_keeps_the_plist(self):
         label = "dev.buildpool.pull-linux-1"
-        for spec, waited in [(dict(ExitTimeOut=60), 75), ({}, 35), (dict(ExitTimeOut="x"), 35)]:
+        for spec, waited in [({"ExitTimeOut": 90}, 105), ({"ExitTimeOut": 60}, 75), ({"ExitTimeOut": 5}, 75), ({}, 75),
+                             ({"ExitTimeOut": "x"}, 75)]:
             with self.subTest(spec=spec):
                 self.launchd.now = 0
                 (self.agents / (label + ".plist")).write_bytes(plistlib.dumps(dict(Label=label, **spec)))
@@ -546,6 +582,22 @@ class PullAgents(unittest.TestCase):
                     pull_agents.bootout(self.agents, label)
                 self.assertEqual(self.launchd.now, waited)
                 self.assertTrue((self.agents / (label + ".plist")).exists())
+
+    def test_a_slow_bootout_counts_against_the_wait(self):
+        label = "dev.buildpool.pull-linux-1"
+        self.launchd.loaded.add(label)
+        self.launchd.stuck.add(label)
+        call = self.launchd.__call__
+
+        def slow(argv, **kwargs):
+            if argv[1] == "bootout":
+                self.launchd.sleep(50)
+            return call(argv, **kwargs)
+
+        with self.launchd.patched() as stack, self.assertRaisesRegex(RuntimeError, "still loaded"):
+            stack.enter_context(patch.object(subprocess, "run", slow))
+            pull_agents.stop(label, self.agents / (label + ".plist"))
+        self.assertEqual(self.launchd.now, 75)
 
     def test_launchctl_print_is_unloaded_only_on_113(self):
         self.launchd.loaded.add("dev.buildpool.a")
@@ -608,6 +660,7 @@ class PullAgents(unittest.TestCase):
         status = self.work / "operations"
         status.mkdir()
         with patch.object(services, "ROOT", status), patch.object(services, "DB", self.work / "none.sqlite"), \
+                patch.object(services, "retired", lambda: False), \
                 patch.object(services, "live", lambda: None), patch.object(services, "engine", lambda: None), \
                 patch.object(services, "recent", lambda: None), \
                 patch.object(pull_agents, "checks", side_effect=TypeError("boom")), \
@@ -615,16 +668,6 @@ class PullAgents(unittest.TestCase):
             self.assertEqual(services.health(), 1)
         errors = services.json.loads((status / "health.json").read_text())["errors"]
         self.assertEqual(errors, {"pull_agents": "cannot list the pull agents: boom"})
-
-    def test_a_changed_slot_restarts_once_launchd_has_unloaded_it(self):
-        self.ready()
-        self.configure("linux", LINUX.format(slots=1))
-        self.assertEqual(self.install(), 0)
-        with patch.object(pull_agents, "LAUNCHD", dict(pull_agents.LAUNCHD, ThrottleInterval=30)):
-            self.assertEqual(self.install(), 0, self.out.getvalue())
-        self.assertEqual(self.loaded(), {"dev.buildpool.pull-linux-1"})
-        spec = plistlib.loads((self.agents / "dev.buildpool.pull-linux-1.plist").read_bytes())
-        self.assertEqual(spec["ThrottleInterval"], 30)
 
     def test_retire_never_touches_a_pull_linux_plist_it_did_not_write(self):
         self.ready()

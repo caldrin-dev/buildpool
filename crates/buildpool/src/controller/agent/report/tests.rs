@@ -1,5 +1,8 @@
 use super::*;
-use crate::controller::agent::{submit_durable, tests::controller_replying};
+use crate::{
+    Timing,
+    controller::agent::{submit_durable, tests::controller_replying},
+};
 use anyhow::Result;
 use std::{fs, path::Path};
 
@@ -98,7 +101,8 @@ async fn execution_failures_keep_the_outcome_the_attempt_recorded() -> Result<()
     for (tag, outcome, error) in cases {
         for reply in [legacy("failed"), detail("failed", "infrastructure-error")] {
             let report = end_with(reply, |dir| {
-                failed(dir, crate::ended::ended(anyhow::anyhow!("it ended"), tag))
+                let error = anyhow::anyhow!("it ended");
+                failed(dir, crate::ended::ended(error, tag, Timing::default()))
             })
             .await?;
             // The status is the controller's state, whatever the outcome.
@@ -125,6 +129,7 @@ async fn a_self_fenced_attempt_without_a_receipt_is_interrupted() -> Result<()> 
             &Err(crate::ended::ended(
                 anyhow::anyhow!("job cancelled"),
                 Outcome::Cancelled,
+                Timing::default(),
             )),
         )
     };
@@ -143,8 +148,10 @@ async fn a_self_fenced_attempt_without_a_receipt_is_interrupted() -> Result<()> 
 
 #[tokio::test]
 async fn a_controller_side_end_reports_its_own_outcome_at_once() -> Result<()> {
-    // No worker ran the job, so there is no local result or receipt.
-    let started = std::time::Instant::now();
+    // No worker ran the job, so there is no local result or receipt. The
+    // clock stands still: a report that waits for either never comes.
+    let _clock = crate::frozen_clock::FrozenClock::new();
+    let started = tokio::time::Instant::now();
     let report = end_with(
         serde_json::json!({
             "status": "failed", "outcome": "queue-deadline",
@@ -171,7 +178,7 @@ async fn a_controller_side_end_reports_its_own_outcome_at_once() -> Result<()> {
     assert_eq!(report.outcome, PullOutcome::Infrastructure);
     assert_eq!(report.error.as_deref(), Some("could not sign egress"));
     // Neither waited for a completion receipt that cannot come.
-    assert!(started.elapsed() < std::time::Duration::from_secs(6));
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
     Ok(())
 }
 
@@ -213,7 +220,7 @@ async fn an_untagged_or_legacy_failure_is_an_infrastructure_failure() -> Result<
     let legacy = end("failed", |dir| {
         failed(
             dir,
-            crate::ended::ended(anyhow::anyhow!("old"), Outcome::Timeout),
+            crate::ended::ended(anyhow::anyhow!("old"), Outcome::Timeout, Timing::default()),
         )?;
         Ok(fs::remove_file(dir.join("outcome"))?)
     })

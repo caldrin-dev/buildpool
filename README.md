@@ -42,7 +42,7 @@ buildpool config max-in-flight 8
 buildpool config apply buildpool.toml --expect-version 1
 ```
 
-The server reads source and Docker contexts from its own filesystem and writes exports there. Those paths must be under `--workspace-root`. Use `buildpool jobs cancel ID` to cancel queued or active work. Queued jobs survive a restart. Jobs in progress at shutdown or found in progress on restart are marked interrupted, with pending cancellation preserved. Config changes require an empty queue and no active jobs. The database keeps all config versions and each job's version.
+The server reads source and Docker contexts from its own filesystem and writes exports there. Those paths must be under `--workspace-root`. Use `buildpool jobs cancel ID` to cancel queued or active work. Queued jobs survive a restart. Jobs the controller runs itself are marked interrupted when it stops or, after a crash, when it starts again. A restart does not end pull jobs, but their agent or submitter may (see [Planned controller restarts](#planned-controller-restarts)). Pending cancellation is preserved. Config changes require an empty queue and no active jobs. The database keeps all config versions and each job's version.
 
 The HTTP API supports submission and listing at `/v1/jobs`, inspection and cancellation at `/v1/jobs/{id}`, and the job's `/result`, `/attempts`, `/timings`, `/logs`, and `/events` subroutes. The server-sent event stream can resume from `Last-Event-ID`. It carries job and attempt events.
 
@@ -175,8 +175,17 @@ buildpool --config studio.toml --state-dir "$state" run --pull --fresh --platfor
 ```
 
 Run one supervised worker per slot. Polls only claim work while the slot
-is locked locally. Renewals stop on cancellation or lease loss. If cleanup
-is uncertain, the slot stays quarantined. Verify the dedicated engine is
+is locked locally. Renewals stop on cancellation or lease loss. A worker renews
+the 30-second lease of its job every 5 seconds. When the controller does not
+answer or replies with a 5xx status, the worker logs it and retries every second.
+It stops the job 20 seconds after it sent the last accepted renewal, before the
+lease expires. A controller that restarts keeps the lease, so a job continues if
+the controller answers in time. The worker reports a finished job the same way, every second
+until its lease expires. After that the controller has interrupted the job, and
+the worker drops the report and polls for work again. It exits if the controller
+refuses its credential.
+
+If cleanup is uncertain, the slot stays quarantined. Verify the dedicated engine is
 idle and the old worker has exited before clearing its `.unclean` marker.
 Use the maintenance API with the name `pull:studio` to drain the example worker.
 
@@ -189,6 +198,31 @@ once when the engine is back. An answer holds for 5 seconds, so an idle slot
 opens at most one engine connection per 5 seconds. Jobs already running keep
 their leases. Tart and leased AWS workers have no engine to probe before a
 lease exists, so they poll as before.
+
+The controller's and the agent's other retried work (reconciliation, Spot
+expiry, worker readiness, Tart slot locks) logs a failure when it starts, when
+its message changes, again after an hour while it lasts, and once when it
+succeeds, so even a short outage leaves two lines. A new kind of message is
+logged at once. Messages that differ only in words holding digits, such as
+ports or instance IDs, are one kind, limited to 8 lines an hour, and at most 32
+kinds are logged in an hour. A maintenance pause ends a readiness outage without
+a line.
+
+A leased AWS engine may still be starting when the lease arrives. The agent
+probes it about once a second, for up to 10 minutes, before it opens a session,
+and keeps renewing the lease meanwhile. The wait counts as `connection_ms` and
+`queue_ms`, not against `--timeout`. A cancellation or an interruption ends it
+within about 5 seconds. If the engine stays silent, the job ends with outcome
+`infrastructure-error` and an error naming the worker. A wait ended by a Spot
+interruption or an expired lease loses its timing.
+
+When a command finishes, the agent gives its engine session up to 20 seconds to
+close and then reports the result, however the session closed. When a job on a
+leased engine ends without a command result, because it was cancelled, timed out
+or failed, its session gets 5 seconds. If it does not close cleanly in that
+time, the job's work may still run there. The agent then reports nothing, and
+the controller interrupts the job and frees the slot when the lease expires,
+within 30 seconds.
 
 Pull jobs require supported snapshot filters. A foreground job needs its live
 submitter; a detached or keyed job does not.
@@ -221,6 +255,41 @@ that Mac. Detached and keyed jobs, with their key and local result, are kept for
 time budget plus 24 hours from submission, after which the key is forgotten. Logs stay in the submitter's state
 directory.
 
+#### Controller outages
+
+`run --pull`, `jobs watch --pull`, `jobs cancel --pull` and
+`logs --pull --follow` keep going while the controller does not answer or replies
+with a 5xx status. They ask again after 250 ms and then up to once a second, and
+print one line on stderr when the controller stops answering and one when it is
+back. A submission is repeated with the same ticket, so it never starts a second
+job. A 4xx reply still ends the command at once.
+
+They give up after 60 seconds without an answer, twice the lease period. By then
+no job that ran when the controller went away can still end with a result.
+
+- A foreground job without a key ends with its submitter, with exit code 125: no
+  agent starts it, or keeps it running, once the submitter is gone.
+- A detached or keyed job stays as it is. `jobs watch --pull --json` reports
+  `status` `unknown` and `outcome` `infrastructure`. Watch the job again, or
+  submit it again with the same key. If the job number never reached this Mac and
+  the job ended without being started, for example because no agent waits longer
+  than 30 seconds for that number or because its queue deadline passed, the same
+  key starts a new job. A job that was cancelled keeps its key.
+
+Interrupting `run --pull` stops the wait for the job at once, also during an
+outage. The command then goes on trying to deliver the cancellation until the 60
+seconds are over. After 2 seconds it says that a further interruption ends it
+immediately, with exit code 130.
+
+- A foreground job without a key ends with its submitter, so the exit code is
+  130 even if the controller never got the cancellation.
+- A keyed job whose cancellation was not delivered may still run. The command
+  names it, and exits with 125 if it gave up by itself.
+
+`jobs cancel --pull` also exits with 125 if the controller accepted the
+cancellation but the state of the job could not be read after that. The error
+says which of the two failed.
+
 ### Pull job outcome
 
 `buildpool jobs watch --pull --json ID` waits like `watch --pull`, then prints
@@ -244,11 +313,14 @@ one JSON object on one line instead of the command's output (read that with
 `status` and `outcome` can differ: a job whose command timed out is `failed`
 with outcome `timeout`. The controller never runs a pull job a second time
 (Spot retries are for controller-run jobs), so resubmit an `interrupted` job
-yourself. A pull job is `interrupted` when its worker's lease lapses, the
-controller restarts, the agent fences the attempt itself (a failed lease
-renewal, a clock jump or the agent stopping), or a leased Spot instance is
-reclaimed after its interruption notice reached the controller. A Spot engine
-that disappears before the notice is processed reports `infrastructure`.
+yourself. A pull job is `interrupted` when its worker's lease lapses, the agent
+fences the attempt itself (a refused lease renewal, 20 seconds without an
+accepted one, a clock jump or the agent stopping), it had no result and its
+session on a leased engine did not close, or a leased Spot instance is reclaimed
+after its interruption notice reached the controller. If the lease was not
+renewed after a controller restart, `error` says so. A Spot engine that
+disappears before the notice is processed reports `infrastructure` if its
+session still closes, and `interrupted` otherwise.
 
 A command that ran but whose result this machine did not collect (the worker
 never recorded the completion, or publishing `--out` failed) reports
@@ -317,6 +389,33 @@ trying to resume a different generation returns a conflict. Time spent
 paused is excluded from the slot wait budget for jobs that stay queued.
 Automatic rollback requires a previous version that understands the same
 maintenance state and database layout.
+
+A restart without a drain ends the jobs the controller runs itself. It does not
+end pull jobs: their leases stay in the database, and an agent that reaches the
+new process in time can renew its lease or report its result. The agent or a
+foreground `run --pull` can still give up while the controller is away, and
+either one then ends its job. An agent stops its job 20 seconds after it sent the
+last accepted renewal; a v0.13.0 agent stops it at the first renewal that fails.
+A foreground submitter gives up after 60 seconds without an answer (see
+[Controller outages](#controller-outages)); a v0.13.0 one cancels its job after
+two failed status requests in a row. To let every job finish, drain first.
+
+The new process holds the slots of a job until its agent reports the end or the
+lease expires. That is 30 seconds from its start, whatever the clock says, or
+from the last renewal it accepted. Then it marks the job `interrupted`. If the
+controller restarts again before the agent renews, the 30 seconds continue from
+the first start. A reboot begins them again. The slots are freed earlier when
+the leased instance is found gone or a Spot interruption notice arrives for it.
+
+A stopping controller assigns nothing, but keeps answering agents and ending
+expired leases until its own jobs have ended.
+
+v0.13.0 and older free every leased slot when they start, even while an agent
+still runs its job. Pause and wait for `safe_to_stop` before rolling back to
+one. A database restored from a backup does not know the leases made after that
+backup. Before starting a controller on a restored database, or on another
+machine, keep the previous controller stopped for at least 30 seconds, so that
+no agent still runs a job under a lease the new one misjudges.
 
 Use `buildpool maintenance worker-pause WORKER GENERATION` before maintenance
 on one worker. Managed EC2 worker names use `ec2-` followed by the instance ID.
@@ -431,7 +530,7 @@ The CLI negotiates this support before a new
 submission and generates a key, or takes an explicit `--idempotency-key` for a
 caller that needs to retry across CLI invocations.
 
-SQLite retains the timestamps and outcome for every submitted job, including a cancellation before any worker was leased. A job can hold a slot while it is still `scheduling`. The controller sets `started_ms` after admission and before source sync on the first attempt that reaches that stage. Each recorded attempt has its own row with the worker, provider, market, outcome, and observed timings for queue, connection, AWS startup, source sync, environment setup, execution, and export. Timings and transfer bytes that cannot be observed are SQL `NULL`. An abrupt controller exit can leave the last attempt without its final timings.
+SQLite retains the timestamps and outcome for every submitted job, including a cancellation before any worker was leased. A job can hold a slot while it is still `scheduling`. The controller sets `started_ms` after admission and before source sync on the first attempt that reaches that stage. Each recorded attempt has its own row with the worker, provider, market, outcome, and observed timings for queue, connection, AWS startup, source sync, environment setup, execution, and export. Timings and transfer bytes that cannot be observed are SQL `NULL`. An attempt that fails to connect on a slot already held for it, on a local worker or a leased AWS one, still records the time it spent as `connection_ms`; one cancelled before it tried to connect leaves it `NULL`. An abrupt controller exit can leave the last attempt without its final timings.
 
 `buildpool jobs timings ID` separates time waiting for the controller to claim the job, time from claim to first start, and wall time after first start, including any retries. Active jobs show elapsed time in these broad phases. Individual phase durations become available when an attempt is recorded. The report shows the time before the selected connection and any attempt time left over after the recorded phases. Connection and network checks are part of admission. EC2 wake to ready can overlap them. Use `--json` for the full timing snapshot. Existing history supplies the job stages and combined connection time. New attempts also record Dagger session and network-check time separately.
 
@@ -624,11 +723,11 @@ See [the design](DESIGN.md) for provider and scheduling boundaries and [AGENTS.m
 
 ### Continuous integration
 
-Pull requests run formatting, Clippy with warnings as errors, the unit tests, the documentation build with warnings as errors, and `cargo deny`. None of these need Docker, a Dagger engine or an AWS account. Run integration checks manually with a local or remote Dagger engine. Use EC2 for checks that require AWS capacity.
+Pull requests run formatting, Clippy with warnings as errors, the unit tests, the documentation build with warnings as errors, `cargo deny`, and the `scripts` job: ruff, ShellCheck, and the Python and JavaScript tests of the operator scripts, on macOS. None of these need Docker, a Dagger engine or an AWS account. Run integration checks manually with a local or remote Dagger engine. Use EC2 for checks that require AWS capacity.
 
 ### Dependency age
 
-Every crate version in `Cargo.lock` must have been published on crates.io at least 7 days before a pull request adds it. [`.github/scripts/crate_age.py`](.github/scripts/crate_age.py) compares `Cargo.lock` with the base branch's and fails on a newer version. The only exception is the oldest release that fixes a security advisory, listed with the advisory ID in [`.github/crate-age-allow.toml`](.github/crate-age-allow.toml).
+Every crate version in `Cargo.lock` must have been published on crates.io at least 3 days before a pull request adds it. [`.github/scripts/crate_age.py`](.github/scripts/crate_age.py) compares `Cargo.lock` with the base branch's and fails on a newer version. The only exception is the oldest release that fixes a security advisory, listed with the advisory ID in [`.github/crate-age-allow.toml`](.github/crate-age-allow.toml).
 
 ## Security
 

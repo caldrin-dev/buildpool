@@ -1,16 +1,19 @@
-from contextlib import closing
 import importlib.util
+import io
 import json
+import plistlib
+import sqlite3
 import subprocess
 import sys
-from pathlib import Path
-import sqlite3
 import tempfile
 import unittest
+from contextlib import closing, redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 import install
 import services
+from test_pull_agents import Launchd
 
 spec = importlib.util.spec_from_file_location("tart", Path(__file__).resolve().parents[2] /
                                              "crates/buildpool/src/engine/tart.py")
@@ -73,11 +76,11 @@ class Studio(unittest.TestCase):
         (source / "main").write_text("hello")
         stage = self.root / "input"
         stage.mkdir()
-        job = dict(source=str(source), caches={"target": "/workspace/target"},
-                   argv=["true"], env={}, output=None)
+        job = {"source": str(source), "caches": {"target": "/workspace/target"},
+               "argv": ["true"], "env": {}, "output": None}
         tree = tart.snapshot(job, stage, [".env"])
         self.assertFalse((tree / ".env").exists())
-        request = dict(job=job, slot=1, worktree=str(source), scoped=["target"])
+        request = {"job": job, "slot": 1, "worktree": str(source), "scoped": ["target"]}
         with patch.object(tart, "HOME", self.root):
             def cache():
                 return tart.mounts("buildpool-golden-gate", request, tree)
@@ -109,9 +112,9 @@ class Studio(unittest.TestCase):
         (source / "tree").mkdir(parents=True)
         (share / "result").mkdir()
         value = "literal $HOME & * ' space"
-        req = dict(argv=[sys.executable, "-c",
+        req = {"argv": [sys.executable, "-c",
                          "import sys, os;print(sys.argv[1]);print(os.environ['ARG']);sys.exit(17)", value],
-                   env={"ARG": value}, mounts=[], output=None)
+               "env": {"ARG": value}, "mounts": [], "output": None}
         (source / "command.json").write_text(json.dumps(req))
         code = tart.GUEST.replace("/Volumes/My Shared Files", str(share))
         output = subprocess.check_output([sys.executable, "-I", "-c", code],
@@ -138,6 +141,198 @@ class Studio(unittest.TestCase):
         self.assertEqual((base / "aws-credentials.sh").stat().st_mode & 0o777, 0o700)
         self.assertEqual(sorted(p.name for p in base.iterdir()), ["aws-credentials.sh", "guest-dns.sh", "run-worker.sh"])
 
+    def installed(self, launchd):
+        """services.install() against launchd and directories of this test only; its exit code and output."""
+        out = io.StringIO()
+        self.assertFalse(self.root.is_relative_to(Path.home()), "a test must never install into the real home")
+        paths = {"BASE": self.root, "ROOT": self.root / "operations", "AGENTS": self.root / "agents",
+                 "LOG": self.root / "logs", "BACKUPS": self.backups, "DB": self.database}
+        with patch.multiple(services, **paths), patch.object(services.pull_agents, "ROOT", self.root / "ohio"), \
+                patch.object(services.pull_agents, "WRAPPER", self.root / "bin/buildpool-ohio"), \
+                launchd.patched(), redirect_stdout(out):
+            services.AGENTS.mkdir(exist_ok=True)
+            controller = services.AGENTS / "dev.buildpool.controller.plist"
+            if not controller.exists():
+                # An installed controller; test_retired_controller.py covers a Studio without one.
+                controller.write_bytes(plistlib.dumps({"Label": controller.stem, "ProgramArguments": ["x"]}))
+            return services.install(), out.getvalue()
+
+    def test_install_refreshes_the_worker_scripts_below_the_patched_base(self):
+        # A default argument would keep the real BASE, and a test would write to the real installation.
+        (self.root / "run-worker.sh").write_text("old worker")
+        self.assertEqual(self.installed(Launchd())[0], 0)
+        self.assertNotEqual((self.root / "run-worker.sh").read_text(), "old worker")
+
+    def controller(self, script, environ=None):
+        """An installed controller with that run-controller.sh; its LaunchAgent."""
+        plist = self.root / "agents/dev.buildpool.controller.plist"
+        plist.parent.mkdir(exist_ok=True)
+        plist.write_bytes(plistlib.dumps({"Label": plist.stem, "EnvironmentVariables": environ or {},
+                                          "ProgramArguments": [str(self.root / "run-controller.sh")]}))
+        (self.root / "workspace-root").unlink(missing_ok=True)
+        (self.root / "run-controller.sh").write_text(script)
+        return plist
+
+    def test_install_refreshes_the_controller_script_with_its_workspace_root(self):
+        # bp-aux: the installed script named the directory, and the new one needed it from the LaunchAgent.
+        trees = self.root / "work trees"
+        trees.mkdir()
+        repo = Path(services.__file__).with_name("run-controller.sh").read_bytes()
+        inherited = 'serve --workspace-root "${BUILDPOOL_WORKSPACE_ROOT:?workspace root missing}" --max-in-flight 8'
+        for script, environ in [(f'serve --workspace-root "{trees}" --max-in-flight 8', None),
+                                ('serve --workspace-root "$HOME/work trees" --max-in-flight 8', None),
+                                (inherited, {"BUILDPOOL_WORKSPACE_ROOT": str(trees)})]:
+            with self.subTest(script=script):
+                plist = self.controller(script, environ)
+                before, launchd = plist.read_bytes(), Launchd()
+                launchd.loaded.add(plist.stem)
+                with patch.object(services, "HOME", self.root):
+                    code, out = self.installed(launchd)
+                    self.assertEqual((code, (self.root / "run-controller.sh").read_bytes()), (0, repo), out)
+                    self.assertEqual(self.installed(launchd)[0], 0, "a second install reads the recorded root")
+                self.assertEqual((self.root / "workspace-root").read_text(), str(trees))
+                self.assertEqual((self.root / "run-controller.sh").stat().st_mode & 0o777, 0o700)
+                self.assertEqual(plist.read_bytes(), before)
+                self.assertFalse([c for c in launchd.calls if "dev.buildpool.controller" in c[-1]
+                                  and c[1] in ("bootout", "bootstrap", "kickstart")], "never restarts the controller")
+
+    def test_install_keeps_a_controller_script_whose_workspace_root_it_cannot_tell(self):
+        gone = self.root / "gone"
+        for script in ("serve", f'serve --workspace-root "{gone}"', 'serve --workspace-root "$OTHER/x"',
+                       'serve --workspace-root "${BUILDPOOL_WORKSPACE_ROOT:?}"'):
+            with self.subTest(script=script):
+                self.controller(script)
+                code, out = self.installed(Launchd())
+                self.assertEqual((code, (self.root / "run-controller.sh").read_text()), (1, script))
+                self.assertIn("run-controller.sh: error, left as it is", out)
+                self.assertFalse((self.root / "workspace-root").exists())
+                self.assertTrue((self.root / "agents/dev.buildpool.health.plist").exists(), "the rest is installed")
+
+    def test_install_records_the_workspace_root_before_it_replaces_the_controller_script(self):
+        # The new script needs the file: a controller that starts between the two writes must find what it reads.
+        script = f'serve --workspace-root "{self.root}"'
+        self.controller(script)
+        write = services.pull_agents.write
+
+        def fails(destination, data, mode):
+            if destination.name == "run-controller.sh":
+                raise OSError("disk full")
+            write(destination, data, mode)
+
+        with patch.object(services.pull_agents, "write", fails):
+            code, out = self.installed(Launchd())
+        self.assertEqual((code, (self.root / "run-controller.sh").read_text()), (1, script))
+        self.assertIn("run-controller.sh: error, left as it is: disk full", out)
+        self.assertEqual((self.root / "workspace-root").read_text(), str(self.root))
+
+    def test_the_controller_starts_without_a_workspace_root_in_its_environment(self):
+        # launchd restarts a loaded job with the environment it was loaded with, whatever its plist says now.
+        base = self.root / "Library/Application Support/Buildpool"
+        base.mkdir(parents=True)
+        trees = self.root / "work trees"
+        trees.mkdir()
+        security = self.root / "security"
+        security.write_text("#!/bin/sh\necho token\n")
+        (base / "current").write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        for path in (security, base / "current"):
+            path.chmod(0o700)
+        # Never the real Keychain: the script names security by its full path.
+        script = Path(services.__file__).with_name("run-controller.sh").read_text()
+        self.assertIn("/usr/bin/security", script)
+        copy = base / "run-controller.sh"
+        copy.write_text(script.replace("/usr/bin/security", f'"{security}"'))
+
+        def start():
+            return subprocess.run(["/bin/bash", str(copy)], capture_output=True, text=True,
+                                  env={"HOME": str(self.root)}, check=False)
+
+        self.assertNotEqual(start().returncode, 0, "no recorded root")
+        (base / "workspace-root").write_text(str(trees))
+        result = start()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = result.stdout.splitlines()
+        self.assertEqual(argv[argv.index("--workspace-root") + 1], str(trees))
+        trees.rmdir()
+        result = start()
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn(f"the workspace root '{trees}'", result.stderr)
+
+    def test_an_agent_that_does_not_stop_leaves_the_others_running(self):
+        # bp-0jo.23: a stuck console aborted install and left backup and health down.
+        launchd = Launchd()
+        self.assertEqual(self.installed(launchd)[0], 0)
+        launchd.stuck.add("dev.buildpool.console")
+        launchd.calls.clear()
+        code, out = self.installed(launchd)
+        self.assertEqual(code, 1)
+        self.assertIn("dev.buildpool.console: error, run services.py install again", out)
+        self.assertEqual([Path(c[-1]).stem for c in launchd.calls if c[1] == "bootstrap"],
+                         ["dev.buildpool.backup", "dev.buildpool.health"])
+
+    def test_install_may_run_under_another_interpreter_but_not_over_another_installation(self):
+        launchd = Launchd()
+        self.assertEqual(self.installed(launchd)[0], 0)
+        plist = self.root / "agents/dev.buildpool.health.plist"
+        spec = plistlib.loads(plist.read_bytes())
+        plist.write_bytes(plistlib.dumps(dict(spec, ProgramArguments=["/old/python3", *spec["ProgramArguments"][1:]])))
+        self.assertEqual(self.installed(launchd)[0], 0)
+        self.assertEqual(plistlib.loads(plist.read_bytes())["ProgramArguments"][0], sys.executable)
+        plist.write_bytes(plistlib.dumps(dict(spec, ProgramArguments=[sys.executable, "/other/services.py", "health"])))
+        code, out = self.installed(launchd)
+        self.assertEqual(code, 1)
+        self.assertIn("another installation owns dev.buildpool.health", out)
+
+    def test_a_bad_plist_is_reported_and_the_other_agents_are_installed(self):
+        launchd = Launchd()
+        self.assertEqual(self.installed(launchd)[0], 0)
+        plist = self.root / "agents/dev.buildpool.console.plist"
+        for data in (b"<?xml version='1.0'?><plist><dict>", b"junk", b"", plistlib.dumps(["x"]),
+                     plistlib.dumps({"Label": plist.stem}), plistlib.dumps({"ProgramArguments": 5})):
+            with self.subTest(data=data):
+                plist.write_bytes(data)
+                launchd.calls.clear()
+                code, out = self.installed(launchd)
+                self.assertEqual((code, plist.read_bytes()), (1, data))
+                self.assertIn("dev.buildpool.console: error", out)
+                self.assertIn("move it away first", out)
+                self.assertEqual([Path(c[-1]).stem for c in launchd.calls if c[1] == "bootstrap"],
+                                 ["dev.buildpool.backup", "dev.buildpool.health"])
+
+    def test_an_interrupted_write_keeps_the_previous_plist(self):
+        launchd = Launchd()
+        self.assertEqual(self.installed(launchd)[0], 0)
+        plist = self.root / "agents/dev.buildpool.console.plist"
+        before, write_bytes = plist.read_bytes(), Path.write_bytes
+
+        def full(path, data):
+            if path.name.startswith(plist.name):
+                write_bytes(path, data[:20])
+                raise OSError("disk full")
+            return write_bytes(path, data)
+
+        with patch.object(Path, "write_bytes", full):
+            code, out = self.installed(launchd)
+        self.assertEqual((code, plist.read_bytes()), (1, before), out)
+
+    def test_the_installed_copy_runs_without_the_checkout(self):
+        self.assertEqual(self.installed(Launchd())[0], 0)
+        result = subprocess.run([sys.executable, "-B", "-c", "import services"], cwd=self.root / "operations",
+                                capture_output=True, text=True, env={"HOME": str(self.root)}, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_an_old_python_is_refused_with_the_command_to_use(self):
+        # bp-bab: macOS ships Python 3.9, which has no tomllib.
+        for name, arguments, shown in (("services.py", ["install"], " install"), ("services.py", [], ""),
+                                       ("install.py", ["--key", "a b"], " --key 'a b'")):
+            script = Path(services.__file__).with_name(name)
+            code = (f"import runpy, sys; sys.version_info = (3, 9, 6); sys.argv[1:] = {arguments!r}; sys.modules['tomllib'] = None; "
+                    f"runpy.run_path({str(script)!r}, run_name='__main__')")
+            result = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True,
+                                    env={"HOME": str(self.root)}, check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("uv run --no-project --python 3.13 python ops/studio/" + name + shown + "\n", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
     def test_health_rejects_stale_snapshot(self):
         with patch.object(services, "BACKUPS", self.backups):
             with self.assertRaises(RuntimeError):
@@ -145,13 +340,12 @@ class Studio(unittest.TestCase):
             self.database_fixture()
             services.backup(self.database, self.backups)
             services.recent()
-            with patch.object(services.time, "time", return_value=10**12):
-                with self.assertRaises(RuntimeError):
-                    services.recent()
+            with patch.object(services.time, "time", return_value=10**12), self.assertRaises(RuntimeError):
+                services.recent()
 
     def test_console_only_shares_matching_worker_check_results(self):
-        workers = [dict(provider="mac", id="studio", platform="linux/arm64", state="unknown"),
-                   dict(provider="mac", id="studio-macos", platform="darwin/arm64", state="unknown")]
+        workers = [{"provider": "mac", "id": "studio", "platform": "linux/arm64", "state": "unknown"},
+                   {"provider": "mac", "id": "studio-macos", "platform": "darwin/arm64", "state": "unknown"}]
         workers.extend([dict(workers[0], state="stopped"), dict(workers[0], id="different")])
         snapshot = {"workers": workers}
         with patch.object(services, "ROOT", self.root):
@@ -191,8 +385,8 @@ slot_resources = { cpus = 6, memory_mib = 12288 }';
         self.assertNotIn("private", json.dumps(resources))
         worker = {"id": "ec2-i-1", "provider": "aws"}
         with patch.object(services, "ROOT", self.root):
-            (self.root / "health.json").write_text(json.dumps(dict(
-                controller_id=identity, resources=resources, checks={}, observed_at=int(services.time.time()))))
+            (self.root / "health.json").write_text(json.dumps({
+                "controller_id": identity, "resources": resources, "checks": {}, "observed_at": int(services.time.time())}))
             services.add_worker_checks({"controller_id": "cd", "workers": [worker]})
             self.assertNotIn("slot_profile", worker)
             services.add_worker_checks({"controller_id": "ab", "workers": [worker]})

@@ -15,13 +15,36 @@ use anyhow::{Result, anyhow, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 mod remote;
+mod restart;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use remote::Offer;
 pub(super) use remote::{migrate, pending_remote};
+pub(super) use restart::{LEASED, restart, since_boot_ms};
+
+/// What a poll must still satisfy once it holds the database.
+pub(crate) struct Admission {
+    /// The most jobs the controller runs at once.
+    pub(crate) limit: usize,
+    /// Cancelled once nobody waits for the poll's answer. A job claimed for such a poll would
+    /// hold its slot until the lease expired and then end interrupted, so the poll does nothing.
+    pub(crate) caller_gone: CancellationToken,
+}
+
+#[cfg(test)]
+impl Admission {
+    /// A poll whose caller waits for the answer.
+    pub(crate) fn open(limit: usize) -> Self {
+        Self {
+            limit,
+            caller_gone: CancellationToken::new(),
+        }
+    }
+}
 
 // Keep the lease identity after release. A fresh, authenticated poll with a
 // new session attests that the agent has cleaned and locked the physical slot.
@@ -182,10 +205,13 @@ impl Database {
         &self,
         worker: &str,
         poll: &Poll,
-        limit: usize,
+        admission: Admission,
         clock: impl FnOnce() -> u64,
     ) -> Result<Option<Lease>> {
         let (lease, changed) = self.timed_transaction(clock, |tx, now| {
+            if admission.caller_gone.is_cancelled() {
+                return Ok((None, false));
+            }
             let seen: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM pull_jobs WHERE worker=?1 AND session=?2)",
                 params![worker, poll.session],
@@ -194,7 +220,7 @@ impl Database {
             if seen {
                 return Ok((replay(tx, worker, poll, now)?, false));
             }
-            if !admission_available(tx, limit)? || blocked(tx, worker, poll.slot)? {
+            if !admission_available(tx, admission.limit)? || blocked(tx, worker, poll.slot)? {
                 return Ok((None, false));
             }
             let Some((id, ticket)) = oldest(tx, worker, &poll.platform, now, false)? else {
@@ -333,7 +359,7 @@ impl Database {
 
     pub(crate) fn expire_pull(&self, clock: impl FnOnce() -> u64) -> Result<()> {
         let changed = self.timed_transaction(clock, |tx, now| {
-            let interrupted = interrupt(tx, now, false)?;
+            let interrupted = interrupt(tx, now)?;
             if maintenance::admission_paused(tx)? {
                 return Ok(interrupted);
             }
@@ -413,7 +439,7 @@ fn renew(tx: &Transaction<'_>, id: i64, now: u64) -> Result<()> {
         "UPDATE pull_jobs SET expires_ms=max(expires_ms,?1) WHERE job_id=?2",
         params![expiry(now), id],
     )?;
-    Ok(())
+    restart::clear(tx, id)
 }
 
 fn replay(tx: &Transaction<'_>, worker: &str, poll: &Poll, now: u64) -> Result<Option<Lease>> {
@@ -500,7 +526,7 @@ fn release(tx: &Transaction<'_>, id: i64, receipt: Option<Vec<u8>>, normal: bool
         "UPDATE pull_jobs SET expires_ms=NULL, receipt=?1 WHERE job_id=?2",
         params![receipt, id],
     )?;
-    Ok(())
+    restart::clear(tx, id)
 }
 
 fn record(
@@ -557,22 +583,12 @@ fn record(
     Ok(attempt.timing)
 }
 
-pub(super) fn restart(tx: &Transaction<'_>, now: u64) -> Result<()> {
-    interrupt(tx, now, true)?;
-    Ok(())
-}
-
-fn interrupt(tx: &Transaction<'_>, now: u64, restarting: bool) -> Result<bool> {
+fn interrupt(tx: &Transaction<'_>, now: u64) -> Result<bool> {
     let mut stmt = tx.prepare(
         "SELECT id,status FROM pull_jobs p JOIN jobs ON id=p.job_id WHERE expires_ms<=?1",
     )?;
-    let cutoff = if restarting {
-        i64::MAX
-    } else {
-        timestamp_ms(now)
-    };
     let active = stmt
-        .query_map([cutoff], |row| {
+        .query_map([timestamp_ms(now)], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -582,13 +598,13 @@ fn interrupt(tx: &Transaction<'_>, now: u64, restarting: bool) -> Result<bool> {
         } else {
             Outcome::Interrupted
         };
-        record(tx, *id, now, outcome, Timing::default())?;
-        release(tx, *id, None, false)?;
-        let reason = if restarting {
-            "controller restarted"
+        let reason = if restart::held(tx, *id)? {
+            "worker lease expired: not renewed since the controller restarted"
         } else {
             "worker lease expired"
         };
+        record(tx, *id, now, outcome, Timing::default())?;
+        release(tx, *id, None, false)?;
         if outcome == Outcome::Cancelled {
             finish_in(tx, *id, Err(anyhow!(reason)), false, now)?;
         } else {

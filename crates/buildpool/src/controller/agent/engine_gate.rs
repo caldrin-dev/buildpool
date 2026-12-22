@@ -6,12 +6,8 @@
 //! never retried. The slot therefore stops polling until the engine answers
 //! again.
 //!
-//! A successful connect proves little: an SSH forward accepts every local
-//! connection and closes it only once the far end refuses, and a hung guest
-//! leaves it open and silent. The probe therefore speaks the engine's own
-//! protocol. The engine serves gRPC over cleartext HTTP/2, so the probe sends
-//! the client preface with an empty SETTINGS frame and accepts the socket only
-//! when the server's SETTINGS frame comes back within the probe timeout.
+//! A successful connect proves little, so the gate waits for the engine's
+//! HTTP/2 answer (see [`crate::engine_probe`]).
 //!
 //! A successful probe holds for a few seconds, so idle slots, which poll every
 //! second, do not open an engine connection each time. A failed probe is
@@ -21,19 +17,13 @@
 //! Only an engine the agent connects to itself is probed. A Tart base
 //! (`tart://`) is a guest the agent boots per job, and a leased AWS worker
 //! (`tailscale://`) names engines that the controller provisions per lease, so
-//! neither has an endpoint to probe before the lease exists. Configuration
-//! admits no other local Linux engine than `unix:///`.
-use crate::Worker;
-use std::{
-    io::ErrorKind,
-    path::{Path, PathBuf},
-    time::{Duration, Instant},
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::UnixStream,
-    time::timeout,
-};
+//! neither has an endpoint to probe before the lease exists. The pool waits
+//! for a leased engine once the lease names it. Configuration admits no other
+//! local Linux engine than `unix:///`.
+use crate::{Worker, engine_probe::probe};
+use std::{path::PathBuf, time::Duration};
+// Tokio's clock, so that tests can pause it and step across the fresh window.
+use tokio::{net::UnixStream, time::Instant};
 
 /// How long a slot waits before probing an unreachable engine again.
 pub(super) const BACKOFF: Duration = if cfg!(test) {
@@ -41,10 +31,6 @@ pub(super) const BACKOFF: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(5)
 };
-/// The HTTP/2 client connection preface followed by an empty SETTINGS frame.
-const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
-const SETTINGS: u8 = 0x04;
-const ACK: u8 = 0x01;
 
 pub(super) type Sink = Box<dyn FnMut(&str) + Send>;
 
@@ -59,7 +45,7 @@ pub(super) struct EngineGate {
 
 impl EngineGate {
     pub(super) fn new(worker: &Worker) -> Self {
-        Self::with_sink(worker, Box::new(|line| eprintln!("{line}")))
+        Self::with_sink(worker, Box::new(|line| crate::log_line!("{line}")))
     }
 
     pub(super) fn with_sink(worker: &Worker, log: Sink) -> Self {
@@ -87,7 +73,7 @@ impl EngineGate {
         if self.answered.is_some_and(|at| at.elapsed() < self.fresh) {
             return true;
         }
-        let reached = probe(socket, self.probe).await;
+        let reached = probe(UnixStream::connect(socket), self.probe).await;
         let path = socket.display();
         match (&reached, self.down) {
             (Err(error), false) => (self.log)(&format!(
@@ -106,45 +92,15 @@ impl EngineGate {
     }
 }
 
-/// Opens one HTTP/2 connection and closes it once the server's first frame
-/// shows that an engine is serving.
-async fn probe(socket: &Path, limit: Duration) -> Result<(), String> {
-    let exchange = async {
-        let mut stream = UnixStream::connect(socket).await?;
-        stream.write_all(PREFACE).await?;
-        let mut header = [0_u8; 9];
-        stream.read_exact(&mut header).await?;
-        Ok::<_, std::io::Error>(header)
-    };
-    let header = match timeout(limit, exchange).await {
-        Ok(Ok(header)) => header,
-        Ok(Err(error)) if error.kind() == ErrorKind::UnexpectedEof => {
-            return Err("closed the connection without answering".into());
-        }
-        Ok(Err(error)) => return Err(error.to_string()),
-        Err(_) => return Err(format!("no answer within {limit:?}")),
-    };
-    // A server opens with its own SETTINGS frame: type 4, no ACK, stream 0.
-    let opens = header[3] == SETTINGS && header[4] & ACK == 0 && header[5..] == [0; 4];
-    if opens {
-        Ok(())
-    } else {
-        Err("answered, but not as an HTTP/2 server".into())
-    }
-}
-
 /// An engine stand-in that answers every connection with a SETTINGS frame.
 #[cfg(test)]
-pub(super) fn answering_engine(path: &Path) -> std::io::Result<tokio::task::JoinHandle<()>> {
+pub(super) fn answering_engine(
+    path: &std::path::Path,
+) -> std::io::Result<tokio::task::JoinHandle<()>> {
     let listener = tokio::net::UnixListener::bind(path)?;
     Ok(tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut preface = [0_u8; PREFACE.len()];
-                if stream.read_exact(&mut preface).await.is_ok() {
-                    let _ = stream.write_all(&[0, 0, 0, SETTINGS, 0, 0, 0, 0, 0]).await;
-                }
-            });
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(crate::engine_probe::answer(stream));
         }
     }))
 }
@@ -154,6 +110,7 @@ mod tests {
     use super::*;
     use crate::Provider;
     use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncWriteExt;
 
     fn worker(engine: &str) -> Worker {
         Worker {
@@ -166,14 +123,15 @@ mod tests {
     }
 
     /// A gate on `path` that re-probes every time and records what it logs.
-    fn recorded(path: &Path) -> (EngineGate, Arc<Mutex<Vec<String>>>) {
+    fn recorded(path: &std::path::Path) -> (EngineGate, Arc<Mutex<Vec<String>>>) {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let sink = lines.clone();
         let mut gate = EngineGate::with_sink(
             &worker(&format!("unix://{}", path.display())),
             Box::new(move |line| sink.lock().unwrap().push(line.to_owned())),
         );
-        gate.probe = Duration::from_millis(200);
+        // Long enough that a loaded machine never fails a probe that should pass.
+        gate.probe = Duration::from_secs(60);
         gate.fresh = Duration::ZERO;
         (gate, lines)
     }
@@ -204,16 +162,25 @@ mod tests {
         assert_eq!(lines.lock().unwrap().len(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_silent_listener_is_down_within_the_probe_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("engine.sock");
         // Bound but never accepted: connect and write succeed, nothing answers.
         let _listener = tokio::net::UnixListener::bind(&path).unwrap();
         let (mut gate, lines) = recorded(&path);
+        gate.probe = Duration::from_millis(200);
         let started = Instant::now();
-        assert!(!gate.ready().await);
-        assert!(started.elapsed() < Duration::from_secs(1));
+        // A probe that never gives up leaves only this timer to jump to.
+        let ready = tokio::time::timeout(Duration::from_secs(60), gate.ready()).await;
+        assert!(!ready.expect("the probe never gave up"));
+        // The paused clock moves only to the timer that ends the probe, to the
+        // millisecond Tokio's timers round up to.
+        let waited = started.elapsed();
+        assert!(
+            (gate.probe..=gate.probe + Duration::from_millis(1)).contains(&waited),
+            "{waited:?}"
+        );
         assert!(lines.lock().unwrap()[0].contains("no answer within"));
     }
 
@@ -265,16 +232,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("engine.sock");
         let (mut gate, _) = recorded(&path);
-        gate.fresh = Duration::from_millis(300);
+        let window = Duration::from_secs(5);
+        gate.fresh = window;
         let up = answering_engine(&path).unwrap();
+        // The clock stands still except where the test advances it. The first
+        // probe runs on the real one, so that its timeout cannot jump ahead.
         assert!(gate.ready().await);
+        tokio::time::pause();
         up.abort();
         let _ = up.await;
         std::fs::remove_file(&path).unwrap();
-        // Within the window the slot trusts the last answer.
+        // Within the window the slot trusts the last answer. The steps leave
+        // room for the real time that passed between the answer and the pause.
+        tokio::time::advance(window / 2).await;
         assert!(gate.ready().await);
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        tokio::time::advance(window).await;
         assert!(!gate.ready().await);
+        tokio::time::resume();
         // A failure is never cached.
         let _up = answering_engine(&path).unwrap();
         assert!(gate.ready().await);

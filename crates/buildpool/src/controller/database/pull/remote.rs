@@ -1,8 +1,8 @@
 //! Pull claims that lease an AWS slot. The EC2 lease row carries the job, so
 //! scaling, idle-stop and fleet replacement see it as a controller-run job.
 use super::{
-    Database, LocalTicket, Market, Poll, Remote, admission_available, blocked, event, expiry,
-    now_ms, oldest, replay, timestamp_ms,
+    Admission, Database, LocalTicket, Market, Poll, Remote, admission_available, blocked, event,
+    expiry, now_ms, oldest, replay, timestamp_ms,
 };
 use crate::{
     Provider,
@@ -183,13 +183,16 @@ pub(super) fn release_leases(tx: &Transaction<'_>, id: i64, normal: bool) -> Res
     Ok(())
 }
 
+/// Ends the matching leases. A deadline of zero has passed whatever the clock
+/// says, so setting the clock back cannot revive the lease. `filter` compares
+/// with `?1`.
 fn fence(tx: &Transaction<'_>, filter: &str, value: &str) -> Result<()> {
     tx.execute(
         &format!(
-            "UPDATE pull_jobs SET expires_ms=min(expires_ms,?1)
+            "UPDATE pull_jobs SET expires_ms=0
              WHERE expires_ms IS NOT NULL AND remote IS NOT NULL AND {filter}"
         ),
-        params![timestamp_ms(now_ms()), value],
+        [value],
     )?;
     Ok(())
 }
@@ -234,11 +237,14 @@ impl Database {
         worker: &str,
         slots: u16,
         poll: &Poll,
-        limit: usize,
+        admission: Admission,
         waiting: Option<(i64, &[Offer])>,
         clock: impl FnOnce() -> u64,
     ) -> Result<Option<Lease>> {
         let (lease, changed) = self.timed_transaction(clock, |tx, now| {
+            if admission.caller_gone.is_cancelled() {
+                return Ok((None, false));
+            }
             tx.execute(
                 "INSERT INTO pull_identities(worker,slots,polled_ms) VALUES(?1,?2,?3)
                  ON CONFLICT(worker) DO UPDATE SET slots=excluded.slots,polled_ms=excluded.polled_ms",
@@ -255,7 +261,7 @@ impl Database {
                 // replay after the EC2 slot was lost fails its first renewal.
                 return Ok((replay(tx, worker, poll, now)?, false));
             }
-            if !admission_available(tx, limit)? || blocked(tx, worker, poll.slot)? {
+            if !admission_available(tx, admission.limit)? || blocked(tx, worker, poll.slot)? {
                 return Ok((None, false));
             }
             let Some((id, ticket)) = oldest(tx, worker, &poll.platform, now, true)? else {
@@ -333,7 +339,7 @@ impl Database {
     /// An interrupted or lost EC2 worker fails every renewal on it at once.
     /// Expiry then interrupts the job and frees both slots.
     pub(crate) fn fence_remote_pull(&self, ec2_worker: &str) -> Result<()> {
-        self.transaction(|tx| fence(tx, "json_extract(remote,'$.worker')=?2", ec2_worker))
+        self.transaction(|tx| fence(tx, "json_extract(remote,'$.worker')=?1", ec2_worker))
     }
 
     /// Fence every pull lease on an EC2 worker that is no longer running in
@@ -343,7 +349,7 @@ impl Database {
         self.transaction(|tx| {
             fence(
                 tx,
-                "json_extract(remote,'$.worker') NOT IN (SELECT value FROM json_each(?2))",
+                "json_extract(remote,'$.worker') NOT IN (SELECT value FROM json_each(?1))",
                 &present,
             )
         })
