@@ -238,11 +238,13 @@ impl Database {
             [initial_config],
         )?;
         tx.execute("INSERT OR IGNORE INTO config_history(version,toml,created_ms) SELECT version,toml,?1 FROM config WHERE id=1", [timestamp_ms(now_ms())])?;
-        pull::restart(&tx, now_ms())?;
+        pull::restart(&tx, now_ms(), pull::since_boot_ms()?)?;
         let interrupted = {
-            let mut stmt = tx.prepare(
-                "SELECT id,status FROM jobs WHERE status IN ('scheduling','running','cancelling')",
-            )?;
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id,status FROM jobs WHERE status IN ('scheduling','running','cancelling')
+                 AND id NOT IN ({})",
+                pull::LEASED
+            ))?;
             stmt.query_map([], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })?
@@ -260,19 +262,14 @@ impl Database {
             )?;
             event(&tx, id, status, &json!({"reason": "controller restarted"}))?;
         }
-        // A restarted controller will only dispatch queued commands. The
-        // status of executions abandoned by a prior process is uncertain.
-        tx.execute(
-            "UPDATE worker_runtime_rollout SET requires_drain_verification=1,drain_verification_id=NULL
-             WHERE observed_runtime_sha256 IS NULL AND EXISTS (
-                 SELECT 1 FROM worker_maintenance AS maintenance JOIN leases USING(worker)
-                 WHERE maintenance.worker=worker_runtime_rollout.worker
-                   AND maintenance.generation=worker_runtime_rollout.generation
-                   AND maintenance.paused_ms IS NOT NULL
-             )",
-            [],
-        )?;
-        tx.execute_batch("DELETE FROM leases; DELETE FROM gates;")?;
+        // The prior process ran every other job itself, so those executions are
+        // abandoned and their status is uncertain: a trigger makes a paused
+        // worker under runtime rollout require a drain verification.
+        tx.execute_batch(&format!(
+            "DELETE FROM leases WHERE job_id IS NULL OR job_id NOT IN ({});
+             DELETE FROM gates;",
+            pull::LEASED
+        ))?;
         tx.commit()?;
         Ok(Self(Arc::new(Inner {
             connection: Mutex::new(conn),
