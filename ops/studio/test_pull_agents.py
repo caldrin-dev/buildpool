@@ -10,6 +10,7 @@ from contextlib import ExitStack, closing, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+import binary_version
 import pull_agents
 import services
 
@@ -28,14 +29,17 @@ class Launchd:
     of a label that is not loaded exits 113 (ESRCH); print of a label in
     `broken` exits 5; bootstrap of a loaded label or one in `refuse` exits 5,
     and one in `hang` times out. Every bootstrap and print must have a timeout. The clock advances only by
-    sleep()."""
+    sleep(). The agent binary answers --version with `version`, and refuses it when that is None."""
 
     def __init__(self):
         self.loaded, self.stuck, self.refuse, self.broken, self.hang = set(), set(), set(), set(), set()
         self.pending, self.delay, self.now, self.calls = {}, 2, 0.0, []
+        self.version = "buildpool " + binary_version.dotted(binary_version.MINIMUM_VERSION)
 
     def __call__(self, argv, check=False, text=False, timeout=None, **_):
         argv = [str(a) for a in argv]
+        if argv[1:] == ["--version"]:
+            return subprocess.CompletedProcess(argv, 2 if self.version is None else 0, self.version or "", "")
         self.calls.append(argv)
         verb, target = argv[1], argv[-1]
         label = Path(target).stem if verb == "bootstrap" else target.rsplit("/", 1)[-1]
