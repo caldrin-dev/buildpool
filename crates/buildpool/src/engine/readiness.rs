@@ -1,6 +1,7 @@
 //! Controller-only readiness for a pinned, local Linux VM. The verifier is
 //! provisioned by the operator, never by a submission or a config API call.
 use super::*;
+use crate::log::Failures;
 use serde::Deserialize;
 use std::{
     os::unix::fs::{FileTypeExt, MetadataExt},
@@ -171,14 +172,18 @@ impl Pool {
             let dagger = self.dagger.clone();
             let db = db.clone();
             tokio::spawn(async move {
+                let mut failures = Failures::new(
+                    format!("buildpool: {} readiness", monitor.worker.name),
+                    "unavailable",
+                );
                 loop {
                     let result = monitor.refresh(&dagger, &db).await;
-                    if let Err(error) = result {
+                    if result.is_err() {
                         monitor.status.lock().await.observe(None);
-                        eprintln!(
-                            "buildpool: {} readiness unavailable: {error:#}",
-                            monitor.worker.name
-                        );
+                    }
+                    // A paused worker is not probed, so it neither fails nor recovers.
+                    if !matches!(result, Ok(false)) {
+                        failures.report(&result);
                     }
                     sleep(CHECK_INTERVAL).await;
                 }
@@ -252,15 +257,16 @@ impl Monitor {
         .await
     }
 
-    async fn refresh(&self, dagger: &Path, db: &controller::AsyncDatabase) -> Result<()> {
+    /// Whether the worker was checked: `false` while maintenance pauses it.
+    async fn refresh(&self, dagger: &Path, db: &controller::AsyncDatabase) -> Result<bool> {
         if self.paused(db).await? {
             self.status.lock().await.observe(None);
-            return Ok(());
+            return Ok(false);
         }
         let revision = {
             let status = self.inspect().await?;
             if status.fresh(REFRESH) {
-                return Ok(());
+                return Ok(true);
             }
             status.revision
         };
@@ -285,9 +291,10 @@ impl Monitor {
         let mut status = self.inspect().await?;
         if self.paused(db).await? {
             status.observe(None);
-            return Ok(());
+            return Ok(false);
         }
-        status.publish(revision)
+        status.publish(revision)?;
+        Ok(true)
     }
 }
 
@@ -386,6 +393,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_paused_worker_is_not_reported_as_checked() {
+        let root = tempfile::tempdir().unwrap();
+        let contents = "default_platform = 'linux/arm64'\n[[workers]]\nname = 'studio'\n\
+                        platform = 'linux/arm64'\nprovider = 'mac'\nslots = 1\n\
+                        engine = 'unix:///tmp/studio.sock'\n";
+        let path = root.path().join("controller.sqlite");
+        let direct = controller::Database::open(&path, contents).unwrap();
+        let config = Config::parse(contents).unwrap();
+        let enrollment = Enrollment {
+            worker: "studio".into(),
+            engine: "unix:///tmp/studio.sock".into(),
+            command: vec!["/usr/bin/false".into()],
+        };
+        let ready = Readiness::enroll(&config, root.path(), enrollment).unwrap();
+        direct.pause(0).unwrap();
+        let database = controller::AsyncDatabase::new(direct);
+        let checked = ready
+            .monitor
+            .refresh(Path::new("/usr/bin/false"), &database)
+            .await;
+        assert!(!checked.unwrap());
     }
 
     #[tokio::test]
