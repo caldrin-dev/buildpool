@@ -53,6 +53,20 @@ fn restart_keeps_queue_and_marks_claimed_commands_interrupted() {
 }
 
 #[test]
+fn a_child_process_does_not_keep_a_closed_database_owned() {
+    // bp-0jo.33: a child forked by another thread shares the owner lock until exec.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("controller.sqlite");
+    let db = Database::open(&path, CONFIG).unwrap();
+    let _inherited = db.0._owner.inherited_by_child();
+    let clone = db.clone();
+    drop(db);
+    assert!(Database::open(&path, CONFIG).is_err());
+    drop(clone);
+    assert!(Database::open(&path, CONFIG).is_ok());
+}
+
+#[test]
 fn a_stored_job_that_no_longer_parses_fails_and_the_scheduler_goes_on() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&dir.path().join("controller.sqlite"), CONFIG).unwrap();
