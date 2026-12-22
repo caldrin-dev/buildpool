@@ -12,7 +12,6 @@ use rusqlite::{
 };
 use serde_json::{Value, json};
 use std::{
-    fs::File,
     num::NonZeroUsize,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -60,7 +59,7 @@ impl std::error::Error for LocalConflict {}
 
 struct Inner {
     connection: Mutex<Connection>,
-    _owner: File,
+    _owner: slots::FileLock,
     path: PathBuf,
     notify: Notify,
 }

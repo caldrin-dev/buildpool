@@ -1,6 +1,8 @@
 //! Private local authorization. The controller never supplies a path or command.
 use super::{LocalTicket, Submission, random_id};
-use crate::{ContainerSource, JobResult, Outcome, queue::now_ms, source_files::filters};
+use crate::{
+    ContainerSource, JobResult, Outcome, queue::now_ms, slots::FileLock, source_files::filters,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,27 +21,8 @@ const MAX_MANIFEST: u64 = 1024 * 1024;
 pub(super) struct Pending {
     pub ticket: LocalTicket,
     directory: TempDir,
-    _alive: SpoolLock,
+    _alive: FileLock,
     destination: Option<PathBuf>,
-}
-
-// A concurrent fork can keep a duplicate descriptor open until exec.
-// End ownership explicitly when the submitter or executor leaves scope.
-pub(super) struct SpoolLock(File);
-
-impl SpoolLock {
-    pub(super) fn acquire(file: File) -> Result<Self, TryLockError> {
-        file.try_lock()?;
-        Ok(Self(file))
-    }
-}
-
-impl Drop for SpoolLock {
-    fn drop(&mut self) {
-        if let Err(error) = self.0.unlock() {
-            eprintln!("buildpool: releasing spool lock failed: {error}");
-        }
-    }
 }
 
 /// A detached or keyed submission outlives its submitting process. Its
@@ -285,7 +268,7 @@ impl Pending {
             .tempdir_in(root)?;
         let dir = directory.path();
         let alive = File::create_new(dir.join("alive"))?;
-        let alive = SpoolLock::acquire(alive)?;
+        let alive = FileLock::acquire(alive)?;
         File::create_new(dir.join("executing"))?;
         let job = &mut submission.job;
         let worktree = job.source.clone();
@@ -450,12 +433,13 @@ fn collect(dir: &Path, destination: Option<&Path>, succeeded: bool) -> Result<Jo
 /// output is published once, and the source snapshot is then released.
 pub(super) fn collect_durable(dir: &Path, succeeded: bool) -> Result<JobResult> {
     let value = durable(dir).context("not a detached local job")?;
-    let guard = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("collect"))?;
-    guard.lock()?;
+    let _collecting = FileLock::wait(
+        File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("collect"))?,
+    )?;
     let published = dir.join("published").is_file();
     let destination = match value.destination.as_deref() {
         // An earlier collector may have stopped between publishing and
@@ -470,7 +454,6 @@ pub(super) fn collect_durable(dir: &Path, succeeded: bool) -> Result<JobResult> 
         save(dir, "published", b"")?;
         remove_all(dir, &["source", "context", "artifact"])?;
     }
-    guard.unlock()?;
     Ok(result)
 }
 
@@ -518,12 +501,12 @@ pub(super) fn release_snapshot(dir: &Path) -> Result<()> {
 /// would find its lease withdrawn anyway.
 pub(super) fn executing(dir: &Path) -> bool {
     File::open(dir.join("executing"))
-        .is_ok_and(|f| matches!(SpoolLock::acquire(f), Err(TryLockError::WouldBlock)))
+        .is_ok_and(|f| matches!(FileLock::acquire(f), Err(TryLockError::WouldBlock)))
 }
 
 pub(super) fn alive(dir: &Path) -> bool {
     File::open(dir.join("alive"))
-        .is_ok_and(|f| matches!(SpoolLock::acquire(f), Err(TryLockError::WouldBlock)))
+        .is_ok_and(|f| matches!(FileLock::acquire(f), Err(TryLockError::WouldBlock)))
         || retained(dir)
 }
 
@@ -543,13 +526,13 @@ pub(super) fn reap(root: &Path) -> Result<()> {
         let Ok(owner) = File::open(dir.join("alive")) else {
             continue;
         };
-        let Ok(_owner) = SpoolLock::acquire(owner) else {
+        let Ok(_owner) = FileLock::acquire(owner) else {
             continue;
         };
         let Ok(active) = File::open(dir.join("executing")) else {
             continue;
         };
-        if let Ok(_active) = SpoolLock::acquire(active) {
+        if let Ok(_active) = FileLock::acquire(active) {
             fs::remove_dir_all(dir)?;
         }
     }
