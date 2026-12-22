@@ -42,7 +42,7 @@ buildpool config max-in-flight 8
 buildpool config apply buildpool.toml --expect-version 1
 ```
 
-The server reads source and Docker contexts from its own filesystem and writes exports there. Those paths must be under `--workspace-root`. Use `buildpool jobs cancel ID` to cancel queued or active work. Queued jobs survive a restart. Jobs in progress at shutdown or found in progress on restart are marked interrupted, with pending cancellation preserved. Config changes require an empty queue and no active jobs. The database keeps all config versions and each job's version.
+The server reads source and Docker contexts from its own filesystem and writes exports there. Those paths must be under `--workspace-root`. Use `buildpool jobs cancel ID` to cancel queued or active work. Queued jobs survive a restart. Jobs the controller runs itself are marked interrupted when it stops or, after a crash, when it starts again. Pull jobs carry on across a restart (see [Planned controller restarts](#planned-controller-restarts)). Pending cancellation is preserved. Config changes require an empty queue and no active jobs. The database keeps all config versions and each job's version.
 
 The HTTP API supports submission and listing at `/v1/jobs`, inspection and cancellation at `/v1/jobs/{id}`, and the job's `/result`, `/attempts`, `/timings`, `/logs`, and `/events` subroutes. The server-sent event stream can resume from `Last-Event-ID`. It carries job and attempt events.
 
@@ -252,8 +252,8 @@ one JSON object on one line instead of the command's output (read that with
 `status` and `outcome` can differ: a job whose command timed out is `failed`
 with outcome `timeout`. The controller never runs a pull job a second time
 (Spot retries are for controller-run jobs), so resubmit an `interrupted` job
-yourself. A pull job is `interrupted` when its worker's lease lapses, the
-controller restarts, the agent fences the attempt itself (a failed lease
+yourself. A pull job is `interrupted` when its worker's lease lapses (also
+because a controller restart outlasted it), the agent fences the attempt itself (a failed lease
 renewal, a clock jump or the agent stopping), or a leased Spot instance is
 reclaimed after its interruption notice reached the controller. A Spot engine
 that disappears before the notice is processed reports `infrastructure`.
@@ -325,6 +325,21 @@ trying to resume a different generation returns a conflict. Time spent
 paused is excluded from the slot wait budget for jobs that stay queued.
 Automatic rollback requires a previous version that understands the same
 maintenance state and database layout.
+
+A restart without a drain ends the jobs the controller runs itself, but not
+pull jobs. Their leases stay in the database, and an agent that reaches the new
+process in time renews its lease and carries on. How long an agent keeps trying
+depends on its version: v0.13.0 stops its job at the first renewal that fails.
+Until an agent renews or reports, the new process holds its slots for 30 seconds
+from its own start, whatever the clock says, and then marks the job
+`interrupted`. A stopping controller assigns nothing, but keeps answering agents
+until its own jobs have ended.
+
+v0.13.0 and older free every leased slot when they start, even while an agent
+still runs its job. Pause and wait for `safe_to_stop` before rolling back to
+one. A database restored from a backup does not know the leases made after that
+backup. Before starting a controller on it, keep the previous controller stopped
+for at least 30 seconds, so that no agent still runs a job under such a lease.
 
 Use `buildpool maintenance worker-pause WORKER GENERATION` before maintenance
 on one worker. Managed EC2 worker names use `ec2-` followed by the instance ID.

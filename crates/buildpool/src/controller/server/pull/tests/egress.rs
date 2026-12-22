@@ -67,7 +67,7 @@ async fn serve_identity(app: &App, placement: Placement) -> (PullClient, PullCli
     config.workers[0].placement = placement;
     let bound = config.bind(&app.token, None, None).await.unwrap();
     let address = bound.socket.local_addr().unwrap();
-    tokio::spawn(serve(app.clone(), Some(bound)));
+    tokio::spawn(serve(app.clone(), Some(bound), app.shutdown.clone()));
     let client = |token: &str| PullClient::new(&format!("http://{address}"), token).unwrap();
     (client(&"a".repeat(64)), client(&"b".repeat(64)))
 }

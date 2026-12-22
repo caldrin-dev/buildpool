@@ -357,7 +357,7 @@ impl Database {
 
     pub(crate) fn expire_pull(&self, clock: impl FnOnce() -> u64) -> Result<()> {
         let changed = self.timed_transaction(clock, |tx, now| {
-            let interrupted = interrupt(tx, now, false)?;
+            let interrupted = interrupt(tx, now)?;
             if maintenance::admission_paused(tx)? {
                 return Ok(interrupted);
             }
@@ -581,22 +581,39 @@ fn record(
     Ok(attempt.timing)
 }
 
+/// The jobs that hold a pull lease. Their agents run them, not the controller,
+/// so they outlive it.
+pub(super) const LEASED: &str = "SELECT job_id FROM pull_jobs WHERE expires_ms IS NOT NULL";
+
+/// Carries every pull lease over to this process, for one full lease period.
+///
+/// The recorded deadline is a wall-clock time from before the restart, and the
+/// clock may have changed since. No renewal was acknowledged after this process
+/// took the database, so a full period from now is never too short for an agent
+/// that is still running, and bounds the wait for one that is not.
+///
+/// A deadline that has passed means the lease expired or was fenced, for
+/// example because its Spot instance is being reclaimed. Its slots are still
+/// held for the period, in case the clock moved forward, but a new token
+/// refuses the agent, so nothing revives the lease.
 pub(super) fn restart(tx: &Transaction<'_>, now: u64) -> Result<()> {
-    interrupt(tx, now, true)?;
+    tx.execute(
+        "UPDATE pull_jobs SET nonce=NULL,token=lower(hex(randomblob(32))) WHERE expires_ms<=?1",
+        [timestamp_ms(now)],
+    )?;
+    tx.execute(
+        "UPDATE pull_jobs SET expires_ms=?1 WHERE expires_ms IS NOT NULL",
+        [expiry(now)],
+    )?;
     Ok(())
 }
 
-fn interrupt(tx: &Transaction<'_>, now: u64, restarting: bool) -> Result<bool> {
+fn interrupt(tx: &Transaction<'_>, now: u64) -> Result<bool> {
     let mut stmt = tx.prepare(
         "SELECT id,status FROM pull_jobs p JOIN jobs ON id=p.job_id WHERE expires_ms<=?1",
     )?;
-    let cutoff = if restarting {
-        i64::MAX
-    } else {
-        timestamp_ms(now)
-    };
     let active = stmt
-        .query_map([cutoff], |row| {
+        .query_map([timestamp_ms(now)], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -608,11 +625,7 @@ fn interrupt(tx: &Transaction<'_>, now: u64, restarting: bool) -> Result<bool> {
         };
         record(tx, *id, now, outcome, Timing::default())?;
         release(tx, *id, None, false)?;
-        let reason = if restarting {
-            "controller restarted"
-        } else {
-            "worker lease expired"
-        };
+        let reason = "worker lease expired";
         if outcome == Outcome::Cancelled {
             finish_in(tx, *id, Err(anyhow!(reason)), false, now)?;
         } else {

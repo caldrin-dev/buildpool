@@ -443,7 +443,10 @@ fn lost_renewals_cancellation_and_restart_free_the_ec2_slot() {
     claim(&db, "c", &[offer()]).unwrap();
     assert_eq!(ec2_leases(&db), [(1, Some(id))]);
     drop(db);
+    // Its agent may still run the job, so a restart frees it no sooner.
     let db = open(dir.path());
+    assert_eq!(ec2_leases(&db), [(1, Some(id))]);
+    db.expire_pull(late).unwrap();
     assert_eq!(status(&db, id), "interrupted");
     assert_eq!(all_leases(&db), 0);
     // The old session can never be awarded again.

@@ -69,7 +69,7 @@ async fn agent_requests_waiting_for_the_database_stall_no_other_route_and_then_f
     config.workers.push(cloud);
     let bound = config.bind(&state.token, None, None).await.unwrap();
     let address = bound.socket.local_addr().unwrap();
-    let agents = tokio::spawn(serve(state.clone(), Some(bound)));
+    let agents = tokio::spawn(serve(state.clone(), Some(bound), state.shutdown.clone()));
     let client = |token: &str| {
         Arc::new(PullClient::new(&format!("http://{address}"), &token.repeat(64)).unwrap())
     };
@@ -249,7 +249,7 @@ async fn a_poll_whose_connection_closes_claims_nothing() {
     let state = test_state(dir.path());
     let bound = policy().bind(&state.token, None, None).await.unwrap();
     let address = bound.socket.local_addr().unwrap();
-    let agents = tokio::spawn(serve(state.clone(), Some(bound)));
+    let agents = tokio::spawn(serve(state.clone(), Some(bound), state.shutdown.clone()));
     let agent = PullClient::new(&format!("http://{address}"), &"a".repeat(64)).unwrap();
     let database = state.database.direct();
     let job = database

@@ -167,12 +167,18 @@ impl PullListener {
     }
 }
 
-pub(super) async fn serve(app: App, listener: Option<Bound>) -> Result<()> {
+/// Serve agents and submitters until `stop`. A controller that is shutting
+/// down leases nothing, but still renews and completes the leases it gave out.
+pub(super) async fn serve(
+    app: App,
+    listener: Option<Bound>,
+    stop: CancellationToken,
+) -> Result<()> {
     let Some(Bound { socket, workers }) = listener else {
         return Ok(());
     };
     let result = axum::serve(socket, routes(app.clone(), workers))
-        .with_graceful_shutdown(app.shutdown.clone().cancelled_owned())
+        .with_graceful_shutdown(stop.cancelled_owned())
         .await;
     app.shutdown.cancel();
     Ok(result?)
@@ -397,6 +403,7 @@ async fn poll(
         .await
 }
 
+/// Also while the controller stops: its successor honours the renewed lease.
 async fn renew(
     State(app): State<App>,
     Extension(id): Principal,
@@ -404,11 +411,9 @@ async fn renew(
 ) -> ApiResult<Json<bool>> {
     id.lease(&lease)?;
     Ok(Json(
-        !app.shutdown.is_cancelled()
-            && app
-                .database
-                .run(move |db| db.renew_pull(&id.name, &lease, now_ms))
-                .await?,
+        app.database
+            .run(move |db| db.renew_pull(&id.name, &lease, now_ms))
+            .await?,
     ))
 }
 
