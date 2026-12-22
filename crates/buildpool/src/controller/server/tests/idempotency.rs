@@ -115,7 +115,7 @@ async fn a_cancelled_key_rolls_back_the_predecessors_enqueue_transaction() {
         panic!("the predecessor write failed before reaching the SQLite trigger");
     };
     assert_eq!(
-        error.extended_code,
+        error.extended_code.get(),
         rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
     );
     assert!(predecessor.is_autocommit());
