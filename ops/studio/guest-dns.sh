@@ -51,11 +51,12 @@ fi
 
 # Docker copies resolv.conf into a host-network container when it starts.
 # Restart a running engine whose copy is stale. Leave a stopped one stopped:
-# its owner checks it before starting it.
+# its owner checks it before starting it. The bootstrap's engine_stop_seconds:
+# an engine created without --stop-timeout would be killed after 10 seconds.
 if [[ -n $engine ]] && [[ $(docker container inspect -f '{{.State.Running}}' "$engine" 2>/dev/null || true) == true ]]; then
     copy=$(docker container inspect -f '{{.ResolvConfPath}}' "$engine")
     if [[ $(grep '^nameserver' "$copy" 2>/dev/null) != "$want" ]]; then
-        docker restart "$engine" >/dev/null
+        docker restart -t 120 "$engine" >/dev/null
     fi
 fi
 
