@@ -9,6 +9,8 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+mod restart;
+
 const WORKER: &str = "pull:studio";
 const PLATFORM: &str = "linux/arm64";
 
@@ -344,7 +346,7 @@ fn expiry_fences_late_results_and_releases_capacity_only_after_renewed_deadline(
 }
 
 #[test]
-fn restart_fences_active_sessions_and_preserves_cancellation() {
+fn expiry_after_a_restart_fences_active_sessions_and_preserves_cancellation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let db = Database::open(&path, CONFIG).unwrap();
@@ -368,6 +370,8 @@ fn restart_fences_active_sessions_and_preserves_cancellation() {
     let queued = db.submit_local(WORKER, &ticket("queued"), None).unwrap();
     drop(db);
     let db = Database::open(&path, CONFIG).unwrap();
+    // The restart itself frees nothing; `restart` covers what it carries over.
+    db.expire_pull(|| now_ms() + LEASE_MS).unwrap();
     for (request, lease) in claims {
         assert!(
             db.claim_pull(WORKER, &request, Admission::open(2), now_ms)
