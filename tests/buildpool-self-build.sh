@@ -59,7 +59,7 @@ git -C "$repository" archive HEAD | tar -xf - -C "$source_dir"
 
 # Registries drop requests now and then, and docker run does not retry a pull.
 for pause in 5 15 45 0; do
-    if docker pull --quiet "$engine_image" >/dev/null; then break; fi
+    if timeout 180 docker pull --quiet "$engine_image" >/dev/null; then break; fi
     if [[ "$pause" == 0 ]]; then
         printf 'Could not pull %s.\n' "$engine_image" >&2
         exit 1
