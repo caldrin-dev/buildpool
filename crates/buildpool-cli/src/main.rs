@@ -22,7 +22,10 @@ mod pull;
 mod upgrade;
 
 #[derive(Parser)]
-#[command(about = "Run commands on the first available compatible worker")]
+#[command(
+    version = env!("BUILDPOOL_VERSION"),
+    about = "Run commands on the first available compatible worker"
+)]
 struct Cli {
     #[arg(
         long,
