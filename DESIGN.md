@@ -28,6 +28,17 @@ listed at bootstrap time. Reapply the bootstrap after a private resolver
 address changes. The existing forwarding policy stays active until
 default-deny and the Foreman client can deploy together.
 
+**[call]** The engine gets 120 seconds to stop, and Docker's systemd unit 150.
+On an orderly stop, Dagger first marks its cache clean and then releases 128
+pooled network namespaces one by one. A kill can leak network state, and one
+that lands before the clean mark makes the next start discard the build cache.
+Docker's default of 10 seconds barely fits an idle engine. A reapplied bootstrap
+stops the engines before anything that restarts Docker. EC2 powers an instance
+off after "a few minutes", so both limits stay below that. The records of those
+namespaces and their address leases live in tmpfs, because on disk they would
+outlive a kill and use up the job network. A host crash still costs the build
+cache.
+
 ## First available slot
 
 **[call]** First available means the first *ready, compatible* slot that the scheduler can claim. A stopped instance contributes no ready slots. A worker with the wrong architecture or missing execution capability cannot take the job. If all compatible slots are busy, the submission waits for a slot until its queue deadline.

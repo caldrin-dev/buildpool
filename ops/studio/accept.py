@@ -2,12 +2,12 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import secrets
 import socket
 import subprocess as sp
 import tempfile
 import time
+from pathlib import Path
 
 CONFIG = '''default_platform = "darwin/arm64"
 source_scoped_caches = ["target"]
