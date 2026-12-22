@@ -32,6 +32,21 @@ async fn wait_for_work(state: &App, count: usize) {
 async fn a_held_database_lock_does_not_stall_a_route_that_needs_no_database() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path());
+    // One server and client, ready before the lock is held: building a client blocks its thread
+    // for long enough on a busy machine to look like the stall this test is about.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = router(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let send = |method: reqwest::Method, path: &str, token: &str| {
+        let request = client
+            .request(method, format!("http://{address}{path}"))
+            .bearer_auth(token)
+            .header("content-type", "application/json")
+            .body(r#"{"max_in_flight":2}"#);
+        async move { request.send().await.unwrap().status() }
+    };
     let release = hold_database(&state);
 
     let background = tokio::spawn(background(state.clone()));
@@ -44,15 +59,11 @@ async fn a_held_database_lock_does_not_stall_a_route_that_needs_no_database() {
         (reqwest::Method::GET, "/v1/stats", TOKEN),
         (reqwest::Method::GET, "/v1/maintenance", MAINTENANCE_TOKEN),
     ]
-    .map(|(method, path, token)| {
-        let state = state.clone();
-        let body = r#"{"max_in_flight":2}"#;
-        tokio::spawn(async move { send_with_token(state, method, path, body, token).await.0 })
-    });
+    .map(|(method, path, token)| tokio::spawn(send(method, path, token)));
     wait_for_work(&state, 1 + requests.len()).await;
 
-    let answer = send_to(state.clone(), reqwest::Method::GET, "/v1/submissions", "");
-    let (status, _) = tokio::time::timeout(Duration::from_secs(5), answer)
+    let answer = send(reqwest::Method::GET, "/v1/submissions", TOKEN);
+    let status = tokio::time::timeout(Duration::from_secs(5), answer)
         .await
         .expect("a stalled database stalled the runtime");
     assert_eq!(status, StatusCode::OK);
@@ -66,6 +77,7 @@ async fn a_held_database_lock_does_not_stall_a_route_that_needs_no_database() {
     }
     state.shutdown.cancel();
     background.await.unwrap().unwrap();
+    server.abort();
 }
 
 #[tokio::test]
