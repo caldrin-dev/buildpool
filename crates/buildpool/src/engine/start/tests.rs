@@ -4,24 +4,20 @@ use crate::{
     config::LeasedEgressSettings,
     controller::StorageResult,
     egress::{Egress, Pinned},
-    ended::{outcome_of, timing_of},
-    engine::Placement,
-    engine_probe::answer,
+    ended::{Unclosed, outcome_of, timing_of},
+    engine::{
+        Placement,
+        fake::{self, Run, engine, session_api},
+    },
     fleet::Target,
     queue::Ticket,
     slots::Slot,
 };
-use axum::{Json, Router, routing::post};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::SigningKey;
-use serde_json::{Value, json};
 use std::{
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::atomic::Ordering,
 };
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -34,57 +30,9 @@ platform = 'linux/amd64'
 slots = 1
 engine = 'tailscale://tail.ts.net:1234'";
 
-/// An engine behind a forward that accepts every connection. It drops the
-/// first `refusals` and answers later ones. Returns its URL and the number of
-/// connections so far.
-async fn engine(refusals: usize) -> (String, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("tcp://{}", listener.local_addr().unwrap());
-    let connections = Arc::new(AtomicUsize::new(0));
-    let seen = connections.clone();
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            if seen.fetch_add(1, Ordering::SeqCst) >= refusals {
-                tokio::spawn(answer(stream));
-            }
-        }
-    });
-    (url, connections)
-}
-
-/// A Dagger session API whose isolation probe finds every route rejected.
-async fn session_api() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let reply = |Json(body): Json<Value>| async move {
-        let data = if body["query"] == "{ defaultPlatform }" {
-            json!({"defaultPlatform": "linux/amd64"})
-        } else {
-            let stdout = "internet=rejected\nengine=rejected\nssh=rejected\n\
-                          metadata=rejected\ndns=rejected\n";
-            let exec = json!({"id": "x", "exitCode": 0, "stdout": stdout, "stderr": ""});
-            json!({"container": {"from": {"withEnvVariable": {"withExec": exec}}}})
-        };
-        Json(json!({ "data": data }))
-    };
-    let app = Router::new().route("/query", post(reply));
-    tokio::spawn(async move { axum::serve(listener, app).await });
-    port
-}
-
 /// A pull agent's pool whose `dagger` records that it ran in `opened`.
 fn pool(dir: &Path, port: u16, limit: Duration) -> Pool {
-    let dagger = dir.join("dagger");
-    let opened = dir.join("opened");
-    std::fs::write(
-        &dagger,
-        format!(
-            "#!/bin/sh\n: >'{}'\necho '{{\"port\":{port},\"session_token\":\"t\"}}'\nread -r _\n",
-            opened.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&dagger, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let dagger = fake::dagger(dir, port, "exit 0");
     let mut pool = Pool::new(Config::parse(CONFIG).unwrap(), dir, dagger).unwrap();
     pool.start = Start::quick(limit);
     pool
@@ -149,7 +97,8 @@ async fn execute(
 #[tokio::test]
 async fn a_leased_job_opens_its_session_once_the_engine_answers() {
     let dir = tempfile::tempdir().unwrap();
-    let mut pool = pool(dir.path(), session_api().await, Duration::from_secs(60));
+    let api = session_api(Run::Fails).await;
+    let mut pool = pool(dir.path(), api, Duration::from_secs(60));
     // A loaded machine must not time out the probe that gets an answer: the
     // count below is exact.
     pool.start.probe = Duration::from_secs(60);
@@ -171,6 +120,62 @@ async fn a_leased_job_opens_its_session_once_the_engine_answers() {
     assert_eq!(connections.load(Ordering::SeqCst), 4);
     // The wait, at least three pauses, counts as connection time.
     assert!(ready.connection_ms >= 30, "{}", ready.connection_ms);
+}
+
+#[tokio::test]
+async fn a_leased_job_says_when_its_session_did_not_close() {
+    // The session closes, fails, or outlasts the time it gets to close.
+    for (closing, closed) in [
+        ("exit 0", true),
+        ("exit 3", false),
+        ("exec sleep 60", false),
+    ] {
+        for cancelled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let running = CancellationToken::new();
+            let api = session_api(if cancelled {
+                Run::Endless(running.clone())
+            } else {
+                Run::Fails
+            })
+            .await;
+            let mut pool = pool(dir.path(), api, Duration::from_secs(60));
+            fake::dagger(dir.path(), api, closing);
+            pool.start.probe = Duration::from_secs(60);
+            let (url, _) = engine(0).await;
+            let error = execute(&pool, dir.path(), &url, &running)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.is::<Unclosed>(), !closed, "{closing}: {error:#}");
+            let outcome = if cancelled {
+                Outcome::Cancelled
+            } else {
+                Outcome::InfrastructureError
+            };
+            assert_eq!(outcome_of(&error), Some(outcome), "{closing}");
+            assert!(timing_of(&error).unwrap().connection_ms.is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_finished_job_keeps_its_result_however_its_session_closes() {
+    for exit in [0, 17] {
+        for closing in ["exit 0", "exit 3", "exec sleep 60"] {
+            let dir = tempfile::tempdir().unwrap();
+            let api = session_api(Run::Exits(exit)).await;
+            let mut pool = pool(dir.path(), api, Duration::from_secs(60));
+            fake::dagger(dir.path(), api, closing);
+            pool.start.probe = Duration::from_secs(60);
+            pool.limit_closing(Duration::from_millis(100), Duration::from_millis(200));
+            let (url, _) = engine(0).await;
+            let result = execute(&pool, dir.path(), &url, &CancellationToken::new())
+                .await
+                .unwrap_or_else(|error| panic!("{exit}, {closing}: {error:#}"));
+            assert_eq!(result.command.exit_code, exit, "{closing}");
+        }
+    }
 }
 
 #[tokio::test]

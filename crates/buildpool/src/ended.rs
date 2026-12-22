@@ -24,6 +24,17 @@ impl Error for Ended {
     }
 }
 
+/// Added to the error of an execution on a leased engine whose session did not
+/// close, so the job's work may still run there.
+#[derive(Debug)]
+pub(crate) struct Unclosed;
+
+impl fmt::Display for Unclosed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the job's session on the leased engine did not close")
+    }
+}
+
 /// Tag `error` with the way its attempt ended and the timing observed for it.
 pub(crate) fn ended(error: anyhow::Error, outcome: Outcome, timing: Timing) -> anyhow::Error {
     anyhow::Error::new(Ended {
