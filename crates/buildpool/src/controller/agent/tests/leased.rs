@@ -5,8 +5,13 @@ use crate::{
     controller::pull::Remote,
     engine::fake::{self, Run},
 };
-use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
-use std::sync::Mutex;
+use axum::{
+    Json, Router,
+    extract::{Query, State},
+    http::StatusCode,
+    routing::post,
+};
+use std::{collections::HashMap, sync::Mutex};
 use tokio::net::TcpListener;
 
 /// An agent leasing AWS slots.
@@ -17,6 +22,7 @@ provider = 'aws'
 platform = 'linux/amd64'
 slots = 1
 engine = 'tailscale://tail.ts.net:1234'";
+mod engine_fault;
 type Answer<T> = Result<T, StatusCode>;
 const DOWN: Answer<bool> = Err(StatusCode::INTERNAL_SERVER_ERROR);
 
@@ -73,8 +79,12 @@ async fn renew(State(controller): State<Arc<Controller>>) -> Answer<Json<bool>> 
 
 async fn complete(
     State(controller): State<Arc<Controller>>,
-    Json(completion): Json<Completion>,
+    Query(query): Query<HashMap<String, String>>,
+    Json(mut completion): Json<Completion>,
 ) -> Answer<Json<bool>> {
+    completion.engine = query
+        .get("engine")
+        .and_then(|name| crate::controller::EngineFault::parse(name));
     let number = controller.completions.fetch_add(1, Ordering::SeqCst);
     (controller.answer)(Call::Complete(completion.into()), number).map(Json)
 }
@@ -236,6 +246,8 @@ async fn renewed_until_withdrawn(answers: fn(bool, u64) -> bool) -> Result<()> {
     assert_eq!(renewals.load(Ordering::SeqCst), 5);
     let completion = completed.lock().unwrap().take().context("no completion")?;
     assert_eq!((completion.lease.job_id, completion.exit_code), (13, None));
+    // A wait cut short says nothing about the engine.
+    assert_eq!(completion.engine, None);
     // The controller learns how long the job waited: three renewal periods lie
     // between the first and the last of those renewals.
     assert!(completion.timing.connection_ms.unwrap() >= 150);

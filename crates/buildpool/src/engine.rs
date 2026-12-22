@@ -605,9 +605,9 @@ impl Pool {
                     closed = std::fs::remove_file(path).map_err(Into::into);
                 }
                 match closed {
-                    Err(error) if finished => eprintln!(
+                    Err(error) if finished => crate::log_line!(
                         "buildpool: job {}: reporting its result although its engine session \
-                         did not close: {error:#}",
+                     did not close: {error:#}",
                         ticket.id
                     ),
                     // The marker stays and keeps the local slot closed.

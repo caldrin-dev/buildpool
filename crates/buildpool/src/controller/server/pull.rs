@@ -2,7 +2,7 @@ use super::{ApiError, ApiResult, App, authentication_required, not_found, unavai
 use crate::{
     config::valid_name,
     controller::{
-        Admission,
+        Admission, EngineFault,
         pull::{Completion, Lease, LocalTicket, Poll, identifier},
     },
     queue::now_ms,
@@ -417,12 +417,21 @@ async fn renew(
     ))
 }
 
+#[derive(Deserialize)]
+struct CompleteQuery {
+    engine: Option<String>,
+}
+
+/// `?engine=` says how the leased engine failed the job. A value this
+/// controller does not know reads as none, so that the job still ends.
 async fn complete(
     State(app): State<App>,
     Extension(id): Principal,
-    Json(completion): Json<Completion>,
+    Query(query): Query<CompleteQuery>,
+    Json(mut completion): Json<Completion>,
 ) -> ApiResult<Json<bool>> {
     id.lease(&completion.lease)?;
+    completion.engine = query.engine.as_deref().and_then(EngineFault::parse);
     Ok(Json(
         app.database
             .run(move |db| db.complete_pull(&id.name, &completion, now_ms))

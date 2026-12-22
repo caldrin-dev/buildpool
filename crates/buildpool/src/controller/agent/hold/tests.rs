@@ -232,6 +232,7 @@ async fn reported(
         lease: lease(),
         exit_code: Some(0),
         timing: Default::default(),
+        engine: None,
     };
     let hold = Hold::new(&script, TERMS, claimed);
     let accepted = hold.complete(&completion, stopping).await;

@@ -4,7 +4,7 @@ use super::{
 };
 use crate::controller::{
     WorkerDrainVerification, WorkerRuntimeObservation, WorkerRuntimeOutcome, WorkerRuntimePlan,
-    WorkerRuntimeRollout,
+    WorkerRuntimeRollout, engine_faults,
 };
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -141,6 +141,8 @@ impl Database {
                 "UPDATE worker_maintenance SET paused_ms=NULL WHERE worker=?1",
                 [worker],
             )?;
+            // The verified runtime comes with new engines.
+            engine_faults::forget(tx, worker)?;
             rollout(tx, worker, generation)
         })?;
         if changed.is_some() {
