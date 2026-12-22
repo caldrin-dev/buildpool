@@ -314,7 +314,8 @@ def agent(task, arguments, interval=None, extra=None, restart=True, hold=nullcon
             raise RuntimeError(f"another installation owns {label}")
         # An unchanged job keeps running when asked to, rather than cancel its work.
         if not restart and old == spec and subprocess.run(
-                ["launchctl", "print", domain + "/" + label], capture_output=True, check=False).returncode == 0:
+                ["launchctl", "print", domain + "/" + label],
+                capture_output=True, timeout=10, check=False).returncode == 0:
             return
     else:
         hold = nullcontext

@@ -104,7 +104,11 @@ backup LaunchAgents and keeps the snapshots. From then on
 - `services.py backup` takes no snapshot and exits zero, so the last snapshots
   are never rotated out.
 
-To bring the controller back, put its plist back, load it and run install.
+To bring the controller back, first stop each pull agent that would share a
+Tart home or Linux engine with a worker in its old configuration: remove the
+agent's `worker.toml` and run install. Install does not stop a running agent for
+you once the controller is loaded. Then put the controller's plist back, load it
+and run install.
 
 ## Pull agents for the cloud controller
 
@@ -127,9 +131,9 @@ The agents share the binary `~/.local/state/buildpool-ohio/buildpool`.
 Install skips them all until it exists. An agent is enrolled when its
 `worker.toml` exists. Install runs one LaunchAgent per configured slot and
 says why it skips each agent that is not enrolled. The macOS agent uses the
-Tart home of the Studio controller. It does not start while the Studio
-controller's configuration still has a `darwin/arm64` worker or cannot be
-read. Drain that worker and remove it from the configuration first.
+Tart home of the Studio controller. Until that controller is retired, the agent
+does not start while the controller's configuration still has a `darwin/arm64`
+worker or cannot be read. Drain that worker and remove it from the configuration first.
 
 The Linux agent's slots share one Dagger engine in one Colima VM, the same
 shared-engine model as the Studio controller's own `studio` worker (slot
