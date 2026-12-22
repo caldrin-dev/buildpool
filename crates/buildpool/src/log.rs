@@ -1,9 +1,10 @@
 //! Standard-error lines of the long-running processes.
 //!
-//! The controller and the pull agent retry their periodic work for as long as
-//! it fails, so those loops report through [`Failures`] instead of printing on
-//! every pass. A process that runs for long also turns on [`timestamps`];
-//! commands a user or a script reads leave them off.
+//! Work that is retried for as long as it fails (controller reconciliation,
+//! Spot expiry, AWS reconciliation, worker readiness, Tart slot locks) reports
+//! through [`Failures`] instead of printing on every pass. A process that runs
+//! for long also turns on [`timestamps`]; commands a user or a script reads
+//! leave them off.
 use std::{
     fmt,
     sync::atomic::{AtomicBool, Ordering},
@@ -34,28 +35,70 @@ macro_rules! log_line {
     };
 }
 
-/// How long a lasting failure stays quiet between two lines.
+/// How long a logged message is not logged again.
 const REMINDER: Duration = Duration::from_secs(3600);
-/// Different messages logged within one [`REMINDER`] before changes are only
-/// counted, so an error text that differs on every attempt cannot fill the log.
-const DISTINCT: usize = 8;
+/// Kinds of message (see [`shape`]) logged within one [`REMINDER`]. A kind not
+/// among them is logged at once; past this many, new ones are only counted
+/// until one expires, so that text no [`shape`] recognises cannot fill the log.
+const SHAPES: usize = 32;
+/// Messages of one kind logged within one [`REMINDER`], so that a port or an
+/// instance id that differs on every attempt cannot fill the log.
+const VARIANTS: usize = 8;
 
 /// The log of one periodically retried operation. A failure is logged when it
-/// starts, when its message changes, about once an hour while it lasts, and
-/// once when the operation succeeds again.
+/// starts, when its message changes (within the limits above), again after an
+/// hour while it lasts, and once when the operation succeeds.
+#[derive(Debug)]
 pub struct Failures {
     subject: String,
     failed: &'static str,
     outage: Option<Outage>,
 }
 
+#[derive(Debug)]
 struct Outage {
     since: Instant,
-    reported: Instant,
     total: u64,
     unreported: u64,
-    /// Messages logged within the last [`REMINDER`], and when.
+    /// The kinds of message logged within the last [`REMINDER`].
+    kinds: Vec<Kind>,
+}
+
+#[derive(Debug)]
+struct Kind {
+    shape: String,
+    /// The messages of this shape logged within the last [`REMINDER`].
     logged: Vec<(String, Instant)>,
+}
+
+impl Outage {
+    /// Whether `message` should be logged now, remembering it if so.
+    fn is_news(&mut self, message: &str, now: Instant) -> bool {
+        self.kinds.retain_mut(|kind| {
+            kind.logged
+                .retain(|(_, at)| now.saturating_duration_since(*at) < REMINDER);
+            !kind.logged.is_empty()
+        });
+        let key = without_request_ids(message);
+        let shape = shape(&key);
+        match self.kinds.iter().position(|kind| kind.shape == shape) {
+            Some(at) => {
+                let kind = &mut self.kinds[at];
+                if kind.logged.len() >= VARIANTS
+                    || kind.logged.iter().any(|(logged, _)| *logged == key)
+                {
+                    return false;
+                }
+                kind.logged.push((key, now));
+            }
+            None if self.kinds.len() < SHAPES => self.kinds.push(Kind {
+                shape,
+                logged: vec![(key, now)],
+            }),
+            None => return false,
+        }
+        true
+    }
 }
 
 impl Failures {
@@ -71,13 +114,27 @@ impl Failures {
     /// Record one attempt, and log it if it says something new. The error is
     /// formatted with its causes, as `{:#}` does.
     pub fn report<T, E: fmt::Display>(&mut self, outcome: &Result<T, E>) {
+        if let Some(text) = self.next_line(outcome, Instant::now()) {
+            crate::log_line!("{text}");
+        }
+    }
+
+    /// What [`Self::report`] would print for an attempt made at `now`.
+    pub(crate) fn next_line<T, E: fmt::Display>(
+        &mut self,
+        outcome: &Result<T, E>,
+        now: Instant,
+    ) -> Option<String> {
         let outcome = outcome
             .as_ref()
             .map(drop)
             .map_err(|error| format!("{error:#}"));
-        if let Some(text) = self.record(outcome, Instant::now()) {
-            crate::log_line!("{text}");
-        }
+        self.record(outcome, now)
+    }
+
+    /// End an outage without a line, for work that stopped being attempted.
+    pub(crate) fn forget(&mut self) {
+        self.outage = None;
     }
 
     fn record(&mut self, outcome: Result<(), String>, now: Instant) -> Option<String> {
@@ -94,30 +151,22 @@ impl Failures {
                 ended.total
             ));
         };
-        let key = without_request_ids(&message);
-        let Some(outage) = outage else {
-            *outage = Some(Outage {
-                since: now,
-                reported: now,
-                total: 1,
-                unreported: 0,
-                logged: vec![(key, now)],
-            });
-            return Some(format!("{subject} {failed}: {message}"));
-        };
+        let first = outage.is_none();
+        let outage = outage.get_or_insert_with(|| Outage {
+            since: now,
+            total: 0,
+            unreported: 0,
+            kinds: Vec::new(),
+        });
         outage.total += 1;
         outage.unreported += 1;
-        outage
-            .logged
-            .retain(|(_, at)| now.saturating_duration_since(*at) < REMINDER);
-        let known = outage.logged.iter().any(|(logged, _)| *logged == key);
-        let changed = !known && outage.logged.len() < DISTINCT;
-        if !changed && now.saturating_duration_since(outage.reported) < REMINDER {
+        if !outage.is_news(&message, now) {
             return None;
         }
-        outage.logged.retain(|(logged, _)| *logged != key);
-        outage.logged.push((key, now));
-        outage.reported = now;
+        if first {
+            outage.unreported = 0;
+            return Some(format!("{subject} {failed}: {message}"));
+        }
         Some(format!(
             "{subject} {failed}: {message} (failing for {}; {} attempts since the last report)",
             span(now.saturating_duration_since(outage.since)),
@@ -143,6 +192,23 @@ fn without_request_ids(message: &str) -> String {
             let word = piece.trim_end_matches(separates);
             if is_uuid(word) {
                 piece.replacen(word, "<id>", 1)
+            } else {
+                piece.to_owned()
+            }
+        })
+        .collect()
+}
+
+/// The kind of `message`: every word holding a digit is replaced, whether it
+/// is a port, a duration or a hexadecimal id.
+fn shape(message: &str) -> String {
+    let separates = |c: char| !c.is_ascii_alphanumeric();
+    message
+        .split_inclusive(separates)
+        .map(|piece| {
+            let word = piece.trim_end_matches(separates);
+            if word.bytes().any(|byte| byte.is_ascii_digit()) {
+                piece.replacen(word, "#", 1)
             } else {
                 piece.to_owned()
             }

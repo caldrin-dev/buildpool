@@ -380,6 +380,7 @@ async fn run(cli: Cli) -> Result<u8> {
             startup_pause_file,
             pull_policy,
         } => {
+            buildpool::log::timestamps();
             let initial_config = match std::fs::read_to_string(&cli.config) {
                 Ok(config) => config,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
@@ -415,7 +416,6 @@ async fn run(cli: Cli) -> Result<u8> {
                         .map_err(|_| anyhow::anyhow!("invalid pull policy"))
                 })
                 .transpose()?;
-            buildpool::log::timestamps();
             controller::serve_with_pull(options, maintenance_token, pause, observer_token, pull)
                 .await?;
             Ok(0)

@@ -1,7 +1,11 @@
 //! A pinned, local macOS base. The guest gets no host network or credentials.
 use super::*;
-use crate::{Provider, slots::FileLock};
-use std::{collections::HashSet, process::Stdio};
+use crate::{Provider, log::Failures, slots::FileLock};
+use std::{
+    collections::{BTreeMap, HashSet},
+    process::Stdio,
+    sync::{Arc, Mutex, PoisonError},
+};
 use tokio::process::Command;
 
 fn base(worker: &Worker) -> Option<&str> {
@@ -43,6 +47,8 @@ pub(super) fn validate(job: &Job, config: &Config) -> Result<()> {
 pub(crate) struct Host {
     home: PathBuf,
     binary: PathBuf,
+    /// The log of each slot lock that cannot be read, by worker and slot.
+    unreadable: Arc<Mutex<BTreeMap<(String, u16), Failures>>>,
 }
 
 impl Default for Host {
@@ -52,6 +58,7 @@ impl Default for Host {
                 .unwrap_or_else(|| "/Volumes/Containers/buildpool-tart".into())
                 .into(),
             binary: "/opt/homebrew/bin/tart".into(),
+            unreadable: Arc::default(),
         }
     }
 }
@@ -70,7 +77,44 @@ pub(super) enum Hold {
 impl Host {
     #[cfg(test)]
     pub(crate) fn new(home: PathBuf, binary: PathBuf) -> Self {
-        Self { home, binary }
+        Self {
+            home,
+            binary,
+            unreadable: Arc::default(),
+        }
+    }
+
+    /// Whether a new guest can start on this slot. A lock that cannot be read
+    /// counts as held, so that a pull agent keeps serving its other slot.
+    pub(super) fn slot_free(&self, worker: &Worker, slot: u16) -> bool {
+        let (free, line) = self.check_slot(worker, slot, std::time::Instant::now());
+        if let Some(line) = line {
+            crate::log_line!("{line}");
+        }
+        free
+    }
+
+    /// [`Self::slot_free`], with the line it logs.
+    fn check_slot(
+        &self,
+        worker: &Worker,
+        slot: u16,
+        now: std::time::Instant,
+    ) -> (bool, Option<String>) {
+        let hold = self.slot_hold(worker, slot);
+        let line = self
+            .unreadable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry((worker.name.clone(), slot))
+            .or_insert_with(|| {
+                Failures::new(
+                    format!("buildpool: {} Tart slot {slot}", worker.name),
+                    "lock unreadable, treating it as held",
+                )
+            })
+            .next_line(&hold, now);
+        (matches!(hold, Ok(Hold::Free)), line)
     }
 
     /// Whether a supervisor, or the VM it started, still holds this slot.
@@ -364,6 +408,35 @@ mod tests {
 
     fn worker() -> Worker {
         Config::parse(POOL).unwrap().workers.remove(0)
+    }
+
+    #[test]
+    fn an_unreadable_slot_lock_is_logged_once_not_every_pass() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let locks = tmp.path().join("buildpool-slots");
+        std::fs::create_dir_all(&locks)?;
+        // A directory where the lock file belongs cannot be locked for reading.
+        let path = locks.join("buildpool-golden-gate-1.lock");
+        std::os::unix::fs::symlink(&path, &path)?;
+        let host = Host::new(tmp.path().to_owned(), "tart".into());
+        let now = std::time::Instant::now();
+        let (free, line) = host.check_slot(&worker(), 1, now);
+        assert!(!free);
+        let line = line.context("the first failure is logged")?;
+        assert!(
+            line.contains("lock unreadable, treating it as held"),
+            "{line}"
+        );
+        let later = now + std::time::Duration::from_secs(1);
+        assert_eq!(host.check_slot(&worker(), 1, later), (false, None));
+        // Another slot's success does not end this slot's outage.
+        assert_eq!(host.check_slot(&worker(), 2, later), (true, None));
+        assert_eq!(host.check_slot(&worker(), 1, later), (false, None));
+        std::fs::remove_file(&path)?;
+        let (free, line) = host.check_slot(&worker(), 1, later);
+        assert!(free);
+        assert!(line.is_some_and(|line| line.contains("recovered")));
+        Ok(())
     }
 
     #[test]

@@ -181,15 +181,29 @@ impl Pool {
                     if result.is_err() {
                         monitor.status.lock().await.observe(None);
                     }
-                    // A paused worker is not probed, so it neither fails nor recovers.
-                    if !matches!(result, Ok(false)) {
-                        failures.report(&result);
+                    let now = std::time::Instant::now();
+                    if let Some(line) = next_line(&mut failures, &result, now) {
+                        crate::log_line!("{line}");
                     }
                     sleep(CHECK_INTERVAL).await;
                 }
             })
         });
     }
+}
+
+/// The line a refresh adds to the log. A paused worker is not probed: that
+/// ends an outage without a line, so that the pause does not count into it.
+fn next_line(
+    failures: &mut Failures,
+    result: &Result<bool>,
+    now: std::time::Instant,
+) -> Option<String> {
+    if matches!(result, Ok(false)) {
+        failures.forget();
+        return None;
+    }
+    failures.next_line(result, now)
 }
 
 impl Monitor {
@@ -334,6 +348,17 @@ mod tests {
             assert!(status.publish(revision).is_err());
             assert!(!status.fresh(MAX_AGE));
         }
+    }
+
+    #[test]
+    fn a_pause_ends_an_outage_without_counting_as_one() {
+        let mut failures = Failures::new("readiness", "unavailable");
+        let now = std::time::Instant::now();
+        let failed = Err(anyhow::anyhow!("refused"));
+        assert!(next_line(&mut failures, &failed, now).is_some());
+        assert_eq!(next_line(&mut failures, &Ok(false), now), None);
+        let later = now + Duration::from_secs(36_000);
+        assert_eq!(next_line(&mut failures, &Ok(true), later), None);
     }
 
     #[test]

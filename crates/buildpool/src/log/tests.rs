@@ -100,13 +100,70 @@ fn a_request_id_does_not_make_a_message_new() {
 #[test]
 fn a_message_that_always_differs_cannot_fill_the_log() {
     let mut retry = Loop::new();
-    retry.run(720, |n| fail(&format!("attempt {n}")));
-    assert_eq!(retry.taken().len(), DISTINCT);
+    retry.run(100, |n| fail(&format!("attempt {n}")));
+    assert_eq!(retry.taken().len(), VARIANTS);
+    // A different failure does not wait for the hour to end.
     retry.run(1, |_| fail("still"));
     assert_eq!(
         retry.taken(),
-        ["loop failed: still (failing for 1h0m; 713 attempts since the last report)"]
+        ["loop failed: still (failing for 8m20s; 93 attempts since the last report)"]
     );
+}
+
+#[test]
+fn a_new_kind_of_failure_is_logged_while_a_varying_one_is_capped() {
+    let mut retry = Loop::new();
+    retry.run(20, |n| {
+        fail(&format!(
+            "read udp 10.0.0.1:{}->10.0.0.1:53: i/o timeout",
+            40_000 + n
+        ))
+    });
+    assert_eq!(retry.taken().len(), VARIANTS);
+    retry.run(1, |_| fail("worker isolation probe refused the worker"));
+    assert_eq!(
+        retry.taken(),
+        ["loop failed: worker isolation probe refused the worker \
+             (failing for 1m40s; 13 attempts since the last report)"]
+    );
+}
+
+#[test]
+fn ids_of_any_spelling_leave_the_shape_alone() {
+    assert_eq!(
+        shape("describing instance i-0fc1ab: timed out after 30s"),
+        shape("describing instance i-0da9cf: timed out after 5s")
+    );
+    assert_ne!(shape("timed out"), shape("refused"));
+}
+
+#[test]
+fn messages_that_always_differ_in_words_cannot_fill_the_log() {
+    // No digits, so every attempt has a shape of its own.
+    let word = |n: u32| {
+        [n / 676, n / 26, n]
+            .iter()
+            .map(|part| char::from(b"abcdefghijklmnopqrstuvwxyz"[(part % 26) as usize]))
+            .collect::<String>()
+    };
+    let mut retry = Loop::new();
+    retry.run(720, |n| fail(&format!("cannot open {}", word(n))));
+    assert_eq!(retry.taken().len(), SHAPES);
+    // An hour after they were logged, there is room again.
+    retry.run(1, |_| fail("still"));
+    assert_eq!(retry.taken().len(), 1);
+}
+
+#[test]
+fn an_outage_can_end_without_a_line() {
+    let mut retry = Loop::new();
+    retry.run(3, |_| fail("refused"));
+    retry.taken();
+    retry.failures.forget();
+    retry.run(3, |_| Ok(()));
+    assert!(retry.taken().is_empty());
+    retry.run(1, |_| fail("refused"));
+    assert_eq!(retry.taken(), ["loop failed: refused"]);
 }
 
 #[test]
