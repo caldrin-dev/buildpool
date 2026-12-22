@@ -1,5 +1,6 @@
 use super::{
     ControllerConfig, JobEvent, JobTimings, JobView, StartupPause, StorageResult, StoredSubmission,
+    engine_faults,
 };
 use crate::{
     Attempt, Config, Outcome, Timing,
@@ -139,15 +140,16 @@ fn finish_in(
     let (status, result, error) = match status.as_str() {
         "cancelling" => ("cancelled", None, None),
         "queued" | "scheduling" | "running" => match result {
-            Ok(result) => (
-                if result.command.exit_code == 0 {
+            Ok(result) => {
+                let command = &result.command;
+                engine_faults::answered(tx, &command.worker, command.slot)?;
+                let status = if command.exit_code == 0 {
                     "succeeded"
                 } else {
                     "failed"
-                },
-                Some(serde_json::to_string(&result)?),
-                None,
-            ),
+                };
+                (status, Some(serde_json::to_string(&result)?), None)
+            }
             Err(_) if shutdown => (
                 "interrupted",
                 None,
@@ -223,6 +225,7 @@ impl Database {
         conn.execute_batch(pull::SCHEMA)?;
         pull::migrate(&conn)?;
         conn.execute_batch(submission::SCHEMA)?;
+        conn.execute_batch(engine_faults::SCHEMA)?;
         conn.execute_batch(super::fleet_runtime::SCHEMA)?;
         conn.execute_batch(super::fleet_replacement::SCHEMA)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

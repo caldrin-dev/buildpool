@@ -187,6 +187,7 @@ async fn the_largest_two_phase_allowlist_fits_every_pull_body() {
         lease,
         exit_code: Some(0),
         timing: Timing::default(),
+        engine: None,
     };
     assert!(serde_json::to_vec(&completion).unwrap().len() < 16_384);
     assert!(worker.complete(&completion).await.unwrap());

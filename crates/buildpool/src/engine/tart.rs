@@ -127,7 +127,7 @@ impl Host {
             .home
             .join("buildpool-slots")
             .join(format!("{base}-{slot}.lock"));
-        match std::fs::File::open(&path) {
+        match open_lock(&path) {
             Ok(file) => probe(file, &path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Hold::Free),
             Err(error) => Err(error).with_context(|| format!("opening {}", path.display())),
@@ -145,6 +145,20 @@ impl Host {
             .args(["-I", "-c", include_str!("tart.py")]);
         cmd
     }
+}
+
+/// Opens a slot's lock file as `tart.py` does: a symlink is refused, and
+/// anything else that is not a regular file neither blocks nor passes as one.
+fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(file)
 }
 
 /// Takes a slot's lock just long enough to see whether someone else holds it.
@@ -165,7 +179,7 @@ fn probe(file: std::fs::File, path: &Path) -> Result<Hold> {
 fn recorded_clone(path: &Path) -> Option<String> {
     use std::io::Read;
     let mut record = String::new();
-    std::fs::File::open(path)
+    open_lock(path)
         .ok()?
         .take(64)
         .read_to_string(&mut record)
@@ -534,6 +548,31 @@ mod tests {
         assert!(!log.exists(), "no clone was created");
         lock.unlock()?;
         assert_eq!(host.slot_hold(&worker, 1)?, Hold::Free);
+        Ok(())
+    }
+
+    #[test]
+    fn a_slot_lock_that_is_not_a_regular_file_never_reads_as_free() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let host = Host::new(tmp.path().into(), "tart".into());
+        let slots = tmp.path().join("buildpool-slots");
+        std::fs::create_dir(&slots)?;
+        let path = slots.join("buildpool-golden-gate-1.lock");
+
+        let target = tmp.path().join("elsewhere");
+        std::fs::File::create(&target)?;
+        std::os::unix::fs::symlink(&target, &path)?;
+        assert!(host.slot_hold(&worker(), 1).is_err(), "a symlink");
+
+        std::fs::remove_file(&path)?;
+        std::fs::create_dir(&path)?;
+        assert!(host.slot_hold(&worker(), 1).is_err(), "a directory");
+
+        // Opening a pipe that nobody writes to would block the scheduler.
+        std::fs::remove_dir(&path)?;
+        let made = std::process::Command::new("mkfifo").arg(&path).status()?;
+        assert!(made.success());
+        assert!(host.slot_hold(&worker(), 1).is_err(), "a pipe");
         Ok(())
     }
 
