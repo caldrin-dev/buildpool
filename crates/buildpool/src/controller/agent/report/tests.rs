@@ -146,7 +146,7 @@ async fn a_self_fenced_attempt_without_a_receipt_is_interrupted() -> Result<()> 
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_controller_side_end_reports_its_own_outcome_at_once() -> Result<()> {
     // No worker ran the job, so there is no local result or receipt. The
     // clock stands still: a report that waits for either never comes.

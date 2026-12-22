@@ -171,7 +171,9 @@ mod tests {
         let (mut gate, lines) = recorded(&path);
         gate.probe = Duration::from_millis(200);
         let started = Instant::now();
-        assert!(!gate.ready().await);
+        // A probe that never gives up leaves only this timer to jump to.
+        let ready = tokio::time::timeout(Duration::from_secs(60), gate.ready()).await;
+        assert!(!ready.expect("the probe never gave up"));
         // The paused clock moves only to the timer that ends the probe, to the
         // millisecond Tokio's timers round up to.
         let waited = started.elapsed();

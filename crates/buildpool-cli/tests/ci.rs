@@ -2,13 +2,17 @@ use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
-    process::Command,
+    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+/// Only ends a test whose command or gateway is stuck; nothing is asserted
+/// about how long either takes.
+const HANG: Duration = Duration::from_secs(90);
 
 fn cli(url: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_buildpool"));
@@ -32,19 +36,25 @@ fn gateway(args: &[&str], replies: Vec<Value>) -> (i32, Vec<Value>, Vec<Value>) 
     let worker = std::thread::spawn(move || {
         let mut requests = Vec::new();
         for reply in replies {
+            let waiting = Instant::now();
             let mut socket = loop {
                 // Read before accepting, so that a request sent just before
                 // the command exited is still found.
                 let last = command_exited.load(Ordering::SeqCst);
                 match server.accept() {
                     Ok((socket, _)) => break socket,
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && !last => {
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::WouldBlock
+                            && !last
+                            && waiting.elapsed() < HANG =>
+                    {
                         std::thread::sleep(Duration::from_millis(10))
                     }
                     Err(err) => panic!("CI gateway accept failed: {err}"),
                 }
             };
             socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(HANG)).unwrap();
             let mut input = BufReader::new(&socket);
             let mut size = 0;
             let mut authorized = false;
@@ -87,12 +97,24 @@ fn gateway(args: &[&str], replies: Vec<Value>) -> (i32, Vec<Value>, Vec<Value>) 
         }
         requests
     });
-    let output = cli(&url)
+    // Its few lines of output fit a pipe, so it can exit before they are read.
+    let mut command = cli(&url)
         .args(args)
         .args(["--repo", "owner/repo", "--json"])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    let started = Instant::now();
+    while command.try_wait().unwrap().is_none() {
+        if started.elapsed() >= HANG {
+            command.kill().unwrap();
+            panic!("buildpool ci did not exit");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     exited.store(true, Ordering::SeqCst);
+    let output = command.wait_with_output().unwrap();
     let lines = String::from_utf8(output.stdout)
         .unwrap()
         .lines()

@@ -70,7 +70,7 @@ async fn session_http_matches_dagger_wire_format_and_keeps_errors() {
     server.abort();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn job_logs_redact_across_chunks_and_recover_exec_failure_after_broken_stream() {
     // Live logs are dropped when the stream takes 2 s to open, which a busy
     // machine can take even on loopback.
@@ -139,11 +139,13 @@ slots=1"#,
             +&event(scope,&trace,a)+&event(scope,&trace,&format!("{b}\n"))+"data: {\n\n"
     })).route("/query", post(move || async move {
         let job = observed.job(id).unwrap().unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while observed.logs(&job, 0).unwrap().entries.is_empty() {
-                tokio::task::yield_now().await;
-            }
-        }).await.unwrap();
+        // Bounded in real time: no timer fires while the clock is frozen, and
+        // yielding keeps the runtime too busy to move it afterwards.
+        let start = std::time::Instant::now();
+        while observed.logs(&job, 0).unwrap().entries.is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(60), "no log row was written");
+            tokio::task::yield_now().await;
+        }
         Json(json!({"errors":[{"message":"exit","path":["exec","stdout"],
             "extensions":{"_type":"EXEC_ERROR","exitCode":17,"stdout":stdout,"stderr":"error"}}]}))
     }));
