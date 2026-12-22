@@ -448,7 +448,7 @@ impl Session {
             {
                 Ok(Some(imported)) => return Ok((imported, true)),
                 Ok(None) => {}
-                Err(error) => eprintln!(
+                Err(error) => crate::log_line!(
                     "buildpool: source file cache import failed: {}",
                     self.authorization.redact(format!("{error:#}"))
                 ),

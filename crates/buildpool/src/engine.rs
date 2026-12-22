@@ -375,17 +375,12 @@ impl Pool {
         );
         let slot = self.slots.try_acquire_number(worker, number)?;
         // A supervisor left by a previous agent may still be stopping its
-        // guest. Lease nothing until it releases the Tart slot. A lock that
-        // cannot be read counts as held, so the agent keeps serving.
-        if slot.is_some() && worker.platform == "darwin/arm64" {
-            match self.tart.slot_hold(worker, number) {
-                Ok(tart::Hold::Free) => {}
-                Ok(tart::Hold::Held { .. }) => return Ok(None),
-                Err(error) => {
-                    eprintln!("buildpool: treating Tart slot {number} as held: {error:#}");
-                    return Ok(None);
-                }
-            }
+        // guest. Lease nothing until it releases the Tart slot.
+        if slot.is_some()
+            && worker.platform == "darwin/arm64"
+            && !self.tart.slot_free(worker, number)
+        {
+            return Ok(None);
         }
         Ok(slot)
     }
@@ -753,7 +748,7 @@ impl Pool {
         attempt.finished_ms = now_ms();
         attempt.timing.total_ms = queued_ms.saturating_add(milliseconds(start.elapsed()));
         if let Err(error) = ticket.record(&attempt) {
-            eprintln!("buildpool: could not record job timing: {error:#}");
+            crate::log_line!("buildpool: could not record job timing: {error:#}");
         }
         attempt.timing
     }

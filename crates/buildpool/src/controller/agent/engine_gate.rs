@@ -45,7 +45,7 @@ pub(super) struct EngineGate {
 
 impl EngineGate {
     pub(super) fn new(worker: &Worker) -> Self {
-        Self::with_sink(worker, Box::new(|line| eprintln!("{line}")))
+        Self::with_sink(worker, Box::new(|line| crate::log_line!("{line}")))
     }
 
     pub(super) fn with_sink(worker: &Worker, log: Sink) -> Self {
@@ -162,7 +162,7 @@ mod tests {
         assert_eq!(lines.lock().unwrap().len(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_silent_listener_is_down_within_the_probe_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("engine.sock");
@@ -171,8 +171,16 @@ mod tests {
         let (mut gate, lines) = recorded(&path);
         gate.probe = Duration::from_millis(200);
         let started = Instant::now();
-        assert!(!gate.ready().await);
-        assert!(started.elapsed() < Duration::from_secs(1));
+        // A probe that never gives up leaves only this timer to jump to.
+        let ready = tokio::time::timeout(Duration::from_secs(60), gate.ready()).await;
+        assert!(!ready.expect("the probe never gave up"));
+        // The paused clock moves only to the timer that ends the probe, to the
+        // millisecond Tokio's timers round up to.
+        let waited = started.elapsed();
+        assert!(
+            (gate.probe..=gate.probe + Duration::from_millis(1)).contains(&waited),
+            "{waited:?}"
+        );
         assert!(lines.lock().unwrap()[0].contains("no answer within"));
     }
 

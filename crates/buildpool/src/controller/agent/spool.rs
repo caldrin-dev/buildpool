@@ -11,7 +11,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitStatus},
 };
 use tempfile::{NamedTempFile, TempDir};
 
@@ -155,7 +155,14 @@ pub(super) fn locate(root: &Path, durable: &Path, handle: &str) -> PathBuf {
     }
 }
 
-fn copy_tree(source: &Path, target: &Path, rules: &[String]) -> Result<()> {
+/// Copies `source` to `target`. What rsync says about a copy that succeeds,
+/// such as a file it skipped, goes to `notice`.
+fn copy_tree(
+    source: &Path,
+    target: &Path,
+    rules: &[String],
+    notice: impl FnOnce(String),
+) -> Result<()> {
     ensure!(
         !target.starts_with(source)
             && !source.starts_with(target.parent().context("missing spool")?),
@@ -164,17 +171,57 @@ fn copy_tree(source: &Path, target: &Path, rules: &[String]) -> Result<()> {
     let mut path = source.as_os_str().to_owned();
     path.push("/");
     fs::create_dir(target)?;
-    let status = Command::new("rsync")
+    let output = Command::new("rsync")
         .env_clear()
         .args(["--recursive", "--links", "--perms", "--times"])
         .args(rules.iter().map(|r| format!("--exclude={r}")))
         .arg("--")
         .arg(path)
         .arg(target)
-        .status()?;
-    ensure!(status.success(), "snapshot failed");
+        .output()
+        .context("running rsync")?;
+    // Errors go to stderr, but openrsync names a skipped file on stdout, which
+    // is not this process's to write to. Errors come first, to survive the cut.
+    let said = [output.stderr, output.stdout].concat();
+    if !output.status.success() {
+        bail!(snapshot_failure(output.status, &said));
+    }
+    if let Some(said) = excerpt(&said) {
+        notice(format!("copying a job snapshot, rsync said: {said}"));
+    }
     Ok(())
 }
+
+/// How much of rsync's output a message repeats. It names files, one or more
+/// lines for each that failed, but never holds their contents.
+const MAX_OUTPUT: usize = 1024;
+
+/// The start of what rsync said, safe to print, or nothing if it said nothing.
+fn excerpt(output: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(output);
+    // A file name may hold terminal control characters.
+    let text = text
+        .trim()
+        .replace(|c: char| c.is_control() && c != '\n', "?");
+    let shown = &text[..text.floor_char_boundary(MAX_OUTPUT)];
+    let cut = if shown.len() < text.len() {
+        " [truncated]"
+    } else {
+        ""
+    };
+    (!shown.is_empty()).then(|| format!("{shown}{cut}"))
+}
+
+/// Describes a failed copy by rsync's exit status, or the signal that ended
+/// it, and the start of its output, where the first failure is.
+fn snapshot_failure(status: ExitStatus, output: &[u8]) -> String {
+    let said = excerpt(output);
+    let said = said.as_deref().unwrap_or("no error output");
+    format!("snapshot failed: rsync ended with {status}: {said}")
+}
+
+#[cfg(test)]
+mod tests;
 
 fn digest(directory: &Path, manifest: &[u8]) -> Result<String> {
     let mut hash = Sha256::new();
@@ -277,11 +324,12 @@ impl Pending {
         let rules = filters::rules(&worktree, &job.exclude)?
             .context("cannot safely snapshot these source filters or tree size")?;
         job.source = dir.join("source");
-        copy_tree(&worktree, &job.source, &rules)?;
+        let notice = |said| eprintln!("{said}");
+        copy_tree(&worktree, &job.source, &rules, notice)?;
         if let ContainerSource::DockerContext(path) = &mut job.container {
             ensure!(!path.starts_with(base), "cannot submit local job state");
             let context = dir.join("context");
-            copy_tree(path, &context, &filters::private_rules())?;
+            copy_tree(path, &context, &filters::private_rules(), notice)?;
             *path = context;
         }
         let destination = job

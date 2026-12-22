@@ -109,12 +109,16 @@ impl Start {
             let Err(error) = probe(TcpStream::connect(address), self.probe.min(left)).await else {
                 if cold {
                     let waited = started.elapsed().as_secs();
-                    eprintln!("buildpool: job {job}: the engine of {name} answers after {waited}s");
+                    crate::log_line!(
+                        "buildpool: job {job}: the engine of {name} answers after {waited}s"
+                    );
                 }
                 return Ok(cold.then_some(deadline));
             };
             if !cold {
-                eprintln!("buildpool: job {job}: waiting for the engine of {name} ({error})");
+                crate::log_line!(
+                    "buildpool: job {job}: waiting for the engine of {name} ({error})"
+                );
                 cold = true;
             }
             if Instant::now() + self.pause >= deadline {

@@ -199,6 +199,15 @@ opens at most one engine connection per 5 seconds. Jobs already running keep
 their leases. Tart and leased AWS workers have no engine to probe before a
 lease exists, so they poll as before.
 
+The controller's and the agent's other retried work (reconciliation, Spot
+expiry, worker readiness, Tart slot locks) logs a failure when it starts, when
+its message changes, again after an hour while it lasts, and once when it
+succeeds, so even a short outage leaves two lines. A new kind of message is
+logged at once. Messages that differ only in words holding digits, such as
+ports or instance IDs, are one kind, limited to 8 lines an hour, and at most 32
+kinds are logged in an hour. A maintenance pause ends a readiness outage without
+a line.
+
 A leased AWS engine may still be starting when the lease arrives. The agent
 probes it about once a second, for up to 10 minutes, before it opens a session,
 and keeps renewing the lease meanwhile. The wait counts as `connection_ms` and

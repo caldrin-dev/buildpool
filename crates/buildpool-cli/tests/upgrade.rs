@@ -58,12 +58,20 @@ async fn bare_upgrade_displays_an_eligible_candidate_without_mutating_noninterac
         .env("BUILDPOOL_UPGRADE_TOKEN", "test-upgrade-bearer")
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    let ((), response) = tokio::time::timeout(Duration::from_secs(1), async {
-        tokio::join!(coordinator, command.output())
+    // The coordinator answers one request. A command that exits without it, or
+    // that sends another, fails here however long the process takes to start.
+    // The limit only ends a command that neither exits nor asks.
+    let response = tokio::time::timeout(Duration::from_secs(90), async {
+        let mut upgrade = std::pin::pin!(command.output());
+        tokio::select! {
+            biased;
+            () = coordinator => {}
+            early = &mut upgrade => panic!("exited before it was answered: {early:?}"),
+        }
+        upgrade.await.unwrap()
     })
     .await
-    .unwrap();
-    let response = response.unwrap();
+    .expect("upgrade neither exited nor finished its request");
     assert!(response.status.success(), "{:?}", response.stderr);
     assert_eq!(
         serde_json::from_slice::<Value>(&response.stdout).unwrap(),

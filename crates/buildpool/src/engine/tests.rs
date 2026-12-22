@@ -263,6 +263,9 @@ fn tart_host(dir: &Path) -> (PathBuf, PathBuf) {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_held_tart_slot_leaves_the_other_slot_to_the_scheduler() {
+    // Readiness starts a real Python and shell. On a busy machine they can
+    // outlast the wait, which is not what this test is about.
+    let _clock = crate::frozen_clock::FrozenClock::new();
     let dir = tempfile::tempdir().unwrap();
     let (home, bin) = tart_host(dir.path());
     let pool = Pool::new(Config::parse(TART).unwrap(), dir.path(), "dagger".into())
