@@ -39,6 +39,12 @@ namespaces and their address leases live in tmpfs, because on disk they would
 outlive a kill and use up the job network. A host crash still costs the build
 cache.
 
+**[call]** The Studio's Colima engine takes these options and limits from the
+worker bootstrap. `ops/studio/linux.sh` replaces an engine whose definition
+changed and keeps its cache volume. `colima stop` stops Docker before the VM.
+Shutting down the Mac or the VM by another path gives the engine less time:
+Lima stops waiting for a VM after 30 seconds.
+
 ## First available slot
 
 **[call]** First available means the first *ready, compatible* slot that the scheduler can claim. A stopped instance contributes no ready slots. A worker with the wrong architecture or missing execution capability cannot take the job. If all compatible slots are busy, the submission waits for a slot until its queue deadline.
