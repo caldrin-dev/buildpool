@@ -13,6 +13,7 @@ path = "src/main.rs"
 doc = false
 
 [dev-dependencies]
+socket2 = { version = "0.6", features = ["all"] }
 tempfile = "3"
 
 [dependencies]
