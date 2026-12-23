@@ -7,7 +7,7 @@ use crate::{
 };
 use tokio::task::JoinHandle;
 
-mod busy;
+pub(in crate::controller::server) mod busy;
 mod locked;
 mod stopping;
 
@@ -27,12 +27,12 @@ fn state_with_config(root: &FsPath, dagger: PathBuf, config: &str) -> App {
     Arc::new(state)
 }
 
-async fn start(state: &App) -> JoinHandle<Result<()>> {
+pub(in crate::controller::server) async fn start(state: &App) -> JoinHandle<Result<()>> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     tokio::spawn(run(state.clone(), listener, None))
 }
 
-async fn stop(state: App, controller: JoinHandle<Result<()>>) {
+pub(in crate::controller::server) async fn stop(state: App, controller: JoinHandle<Result<()>>) {
     state.shutdown.cancel();
     tokio::time::timeout(LIMIT, controller)
         .await
@@ -71,11 +71,11 @@ async fn submit_as(state: &App, root: &FsPath, key: &str, spot_retries: Option<u
     serde_json::from_str::<JobView>(&text).unwrap().id
 }
 
-fn job(state: &App, id: i64) -> JobView {
+pub(in crate::controller::server) fn job(state: &App, id: i64) -> JobView {
     state.database.direct().job(id).unwrap().unwrap()
 }
 
-async fn until(what: &str, done: impl Fn() -> bool) {
+pub(in crate::controller::server) async fn until(what: &str, done: impl Fn() -> bool) {
     tokio::time::timeout(LIMIT, async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(5)).await;

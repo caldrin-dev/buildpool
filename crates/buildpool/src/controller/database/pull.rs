@@ -1,8 +1,9 @@
 //! A local ticket has no remote execution authority. Only its originating
 //! worker can claim it. Local work is never implicitly retryable.
 use super::{
-    Database, JOB_FIELDS, LocalConflict, event, finish_in, in_flight::pull_has_room, is_locked,
-    job_row, maintenance, now_ms, record_in, submission, timestamp_ms,
+    Database, JOB_FIELDS, LocalConflict, event, finish_in,
+    in_flight::{pull_has_room, room},
+    is_locked, job_row, maintenance, now_ms, record_in, submission, timestamp_ms,
 };
 use crate::{
     Attempt, JobResult, Market, Outcome, Provider, Timing,
@@ -37,6 +38,10 @@ pub(super) use unsaved::Unsaved;
 pub(crate) struct Admission {
     /// The most jobs the controller runs at once.
     pub(crate) limit: usize,
+    /// The waiting controller jobs have just got every slot they can use, and room was left, so
+    /// the job may take room that is otherwise kept for them. The caller has held the lock on
+    /// the limit since then, so nobody else took that room.
+    pub(crate) served: bool,
     /// The controller leases no more jobs. A repeated poll still gets the lease whose answer
     /// was lost: an empty answer is final, and the job would end interrupted without running.
     pub(crate) stopping: bool,
@@ -51,6 +56,7 @@ impl Admission {
     pub(crate) fn open(limit: usize) -> Self {
         Self {
             limit,
+            served: false,
             stopping: false,
             caller_gone: CancellationToken::new(),
         }
@@ -223,6 +229,19 @@ impl Database {
         })
     }
 
+    /// The room under `limit` if only the room kept for waiting controller jobs keeps `poll`
+    /// from a queued job, and otherwise 0. It changes nothing, so polls that find no job or
+    /// have room anyway cost those jobs no look for a slot.
+    pub(crate) fn kept_room(&self, worker: &str, poll: &Poll, limit: usize) -> Result<usize> {
+        self.read(|conn| {
+            let kept = !pull_has_room(conn, limit, false)?
+                && pull_has_room(conn, limit, true)?
+                && !blocked(conn, worker, poll.slot)?
+                && oldest(conn, worker, &poll.platform, now_ms(), poll.remote)?.is_some();
+            if kept { room(conn, limit) } else { Ok(0) }
+        })
+    }
+
     pub(crate) fn claim_pull(
         &self,
         worker: &str,
@@ -245,7 +264,9 @@ impl Database {
             if admission.stopping {
                 return Ok((None, false));
             }
-            if !pull_has_room(tx, admission.limit)? || blocked(tx, worker, poll.slot)? {
+            if !pull_has_room(tx, admission.limit, admission.served)?
+                || blocked(tx, worker, poll.slot)?
+            {
                 return Ok((None, false));
             }
             let Some((id, ticket)) = oldest(tx, worker, &poll.platform, now, false)? else {

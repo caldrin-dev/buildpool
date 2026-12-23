@@ -2,7 +2,7 @@ use super::{scheduler::claim_with_capacity, *};
 mod idempotency;
 mod observer;
 mod refresh;
-mod restart;
+pub(super) mod restart;
 mod shutdown;
 pub(super) mod stall;
 mod storage;

@@ -54,7 +54,13 @@ fn claim_all(db: &Database, limit: usize) -> Vec<i64> {
 }
 
 fn pull_has_room(db: &Database, limit: usize) -> bool {
-    db.transaction(|tx| super::pull_has_room(tx, limit))
+    db.read(|conn| super::pull_has_room(conn, limit, false))
+        .unwrap()
+}
+
+/// The same once the waiting jobs have got every slot they can use.
+fn pull_has_room_after_them(db: &Database, limit: usize) -> bool {
+    db.read(|conn| super::pull_has_room(conn, limit, true))
         .unwrap()
 }
 
@@ -146,6 +152,19 @@ fn a_row_that_does_not_parse_holds_up_no_kind() {
 }
 
 #[test]
+fn a_job_that_connects_does_not_use_the_room_kept_for_one_of_another_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    for kind in [AMD, ARM] {
+        enqueue(&db, kind);
+    }
+    assert_eq!(claim_all(&db, 2).len(), 2);
+    assert_eq!(db.lease("engine", 1, &[]).unwrap(), Some(1));
+    assert!(!pull_has_room(&db, 2) && pull_has_room(&db, 3));
+    assert!(pull_has_room_after_them(&db, 2));
+}
+
+#[test]
 fn only_jobs_with_a_slot_use_up_the_room_and_pull_jobs_leave_some_to_waiting_ones() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
@@ -157,6 +176,7 @@ fn only_jobs_with_a_slot_use_up_the_room_and_pull_jobs_leave_some_to_waiting_one
     assert_eq!(db.room(4).unwrap(), 4);
     // Two jobs of one kind wait.
     assert!(!pull_has_room(&db, 2) && pull_has_room(&db, 3));
+    assert!(!pull_has_room_after_them(&db, 0) && pull_has_room_after_them(&db, 1));
 
     assert_eq!(db.lease("engine", 1, &[]).unwrap(), Some(1));
     assert_eq!(db.room(4).unwrap(), 3);
@@ -170,5 +190,6 @@ fn only_jobs_with_a_slot_use_up_the_room_and_pull_jobs_leave_some_to_waiting_one
     }
     assert_eq!(db.room(4).unwrap(), 1);
     assert!(!pull_has_room(&db, 3) && pull_has_room(&db, 4));
+    assert!(!pull_has_room_after_them(&db, 3) && pull_has_room_after_them(&db, 4));
     assert_eq!(db.room(1).unwrap(), 0, "a lowered limit leaves no room");
 }

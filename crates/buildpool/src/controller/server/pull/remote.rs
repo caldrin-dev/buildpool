@@ -53,7 +53,7 @@ pub(super) fn claim(
         let waiting = waiting
             .as_ref()
             .map(|(job, offers)| (*job, offers.as_slice()));
-        let admission = admission(app, &limit, caller_gone);
+        let admission = admission(app, (database, pool), &limit, (worker, poll), caller_gone)?;
         database.claim_remote_pull(worker, slots, poll, admission, waiting, SystemClock)?
     };
     // Sign exactly what the ticket asked for, for this job only. A replayed

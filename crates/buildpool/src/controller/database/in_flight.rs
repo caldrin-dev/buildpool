@@ -71,21 +71,34 @@ pub(super) fn full_kinds(tx: &Transaction<'_>, limit: usize) -> Result<Option<St
 }
 
 /// Whether a pull job may start. It leaves room for the waiting controller jobs of the kind
-/// that has the most of them, so that agents that keep polling do not shut those out.
-pub(super) fn pull_has_room(tx: &Transaction<'_>, limit: usize) -> Result<bool> {
-    if maintenance::admission_paused(tx)? {
+/// that has the most of them, and for at least one next to those that connect, so that agents
+/// that keep polling do not shut those out. If those
+/// jobs were `served`, so that none of them can use a free slot now, it may take that room too.
+pub(super) fn pull_has_room(conn: &Connection, limit: usize, served: bool) -> Result<bool> {
+    if maintenance::admission_paused(conn)? {
         return Ok(false);
     }
-    let kinds = scheduling(tx)?;
-    let most = kinds.into_iter().map(|(_, count)| count).max();
-    let reserved = connecting(tx)?.max(most.unwrap_or_default());
-    Ok(running(tx)? + reserved < limit)
+    let connecting = connecting(conn)?;
+    let mut reserved = connecting;
+    if !served {
+        let counts: Vec<_> = scheduling(conn)?.into_iter().map(|(_, n)| n).collect();
+        // The jobs that connect are `scheduling` too. Any other one waits, whatever its kind.
+        let one_waits = counts.iter().sum::<usize>() > connecting;
+        reserved += usize::from(one_waits);
+        reserved = reserved.max(counts.into_iter().max().unwrap_or_default());
+    }
+    Ok(running(conn)? + reserved < limit)
+}
+
+/// How many more jobs may get a slot.
+pub(super) fn room(conn: &Connection, limit: usize) -> Result<usize> {
+    Ok(limit.saturating_sub(running(conn)? + connecting(conn)?))
 }
 
 impl Database {
     /// How many more jobs may get a slot. It holds until the caller releases the lock on
     /// `limit`, which pull claims take too.
     pub(crate) fn room(&self, limit: usize) -> Result<usize> {
-        self.read(|conn| Ok(limit.saturating_sub(running(conn)? + connecting(conn)?)))
+        self.read(|conn| room(conn, limit))
     }
 }

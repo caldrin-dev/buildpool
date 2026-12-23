@@ -15,14 +15,18 @@ platform = "linux/amd64"
 slots = 1
 engine = "tcp://127.0.0.1:9""#;
 
-fn two_workers(root: &FsPath, port: u16, limit: usize) -> App {
+pub(in crate::controller::server) fn two_workers(root: &FsPath, port: u16, limit: usize) -> App {
     let app = state_with_config(root, fake::dagger(root, port, "exit 0"), TWO);
     *app.max_in_flight.lock().unwrap() = NonZeroUsize::new(limit).unwrap();
     app
 }
 
 /// Submits a job that can use only the worker of `provider`.
-async fn submit_for(app: &App, provider: &str, wait_seconds: u64) -> i64 {
+pub(in crate::controller::server) async fn submit_for(
+    app: &App,
+    provider: &str,
+    wait_seconds: u64,
+) -> i64 {
     let options = serde_json::json!({
         "wait_for_slot": {"secs":wait_seconds,"nanos":0}, "provider": provider
     });

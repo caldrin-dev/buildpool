@@ -1,8 +1,9 @@
 use super::{ApiError, ApiResult, App, StateData, authentication_required, not_found, unavailable};
 use crate::{
+    Pool,
     config::valid_name,
     controller::{
-        Admission, EngineFault, SystemClock,
+        Admission, Database, EngineFault, SystemClock,
         pull::{Completion, Cut, Lease, LocalTicket, Poll, identifier},
     },
 };
@@ -367,12 +368,29 @@ async fn cancel(
 /// `limit` is the locked `max_in_flight`. Hold it until the claim is over: an
 /// earlier try of the same poll has then either leased its job, or sees the
 /// stop and leases none.
-fn admission(app: &StateData, limit: &NonZeroUsize, caller_gone: CancellationToken) -> Admission {
-    Admission {
-        limit: limit.get(),
-        stopping: app.shutdown.is_cancelled(),
+///
+/// Room that is kept for waiting controller jobs is offered to them first. A slot one of them
+/// can use then goes to it, however often agents poll, and the poll gets what is left.
+fn admission(
+    app: &StateData,
+    (database, pool): (&Database, &Pool),
+    limit: &NonZeroUsize,
+    (worker, poll): (&str, &Poll),
+    caller_gone: CancellationToken,
+) -> Result<Admission> {
+    let limit = limit.get();
+    let stopping = app.shutdown.is_cancelled();
+    let kept = if stopping || caller_gone.is_cancelled() {
+        0
+    } else {
+        database.kept_room(worker, poll, limit)?
+    };
+    Ok(Admission {
+        limit,
+        served: kept > 0 && pool.serve_waiting(kept) > 0,
+        stopping,
         caller_gone,
-    }
+    })
 }
 
 async fn poll(
@@ -392,8 +410,8 @@ async fn poll(
     let caller_gone = CancellationToken::new();
     let _caller = caller_gone.clone().drop_guard();
     let state = app.clone();
+    let pool = app.current_pool().await;
     if id.placement == Placement::Aws {
-        let pool = app.current_pool().await;
         return app
             .database
             .run(move |db| {
@@ -406,7 +424,7 @@ async fn poll(
     app.database
         .run(move |db| {
             let limit = state.max_in_flight.lock().map_err(|_| unavailable())?;
-            let admission = admission(&state, &limit, caller_gone);
+            let admission = admission(&state, (db, &pool), &limit, (&id.name, &poll), caller_gone)?;
             Ok(Json(db.claim_pull(
                 &id.name,
                 &poll,
