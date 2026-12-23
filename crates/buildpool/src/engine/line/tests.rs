@@ -127,6 +127,28 @@ fn a_job_gets_one_slot_by_its_own_preference() {
     assert_eq!(first.rest.len(), 1);
 }
 
+#[test]
+fn a_look_gives_the_oldest_jobs_no_more_slots_than_there_is_room_for() {
+    let scene = Scene::new();
+    let (one, two) = (worker("one", 1), worker("two", 1));
+    let busy = [&one, &two].map(|worker| scene.fill(worker));
+    let [old, new] = [(1, &one), (2, &two)].map(|(order, w)| scene.line.join(order, need(&[w])));
+    assert!(scene.look(&old).unwrap().is_none());
+    assert!(!old.held_back(), "it had room but no free slot");
+    drop(busy);
+
+    // Both slots are free. The older job gets the only room, although the newer one looks.
+    assert!(scene.look_within(&new, 1).unwrap().is_none());
+    assert!(new.held_back());
+    assert_eq!(scene.slots.occupied(&two).unwrap(), 0);
+    let given = scene.look_within(&old, 0).unwrap();
+    assert_eq!(slot(given), Some(("one".into(), 1)), "it was given earlier");
+
+    let given = scene.look_within(&new, 1).unwrap();
+    assert_eq!(slot(given), Some(("two".into(), 1)));
+    assert!(!new.held_back());
+}
+
 #[tokio::test]
 async fn a_job_that_leaves_gives_back_the_slot_it_did_not_take() {
     let scene = Scene::new();
