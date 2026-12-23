@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -13,7 +14,9 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 TART = os.environ.get("BUILDPOOL_TART", "/opt/homebrew/bin/tart")
@@ -120,17 +123,89 @@ def record(lock, name):
     os.fsync(lock)
 
 
+def recorded(lock):
+    name = os.pread(lock, 64, 0).decode(errors="replace")
+    return name if CLONE.fullmatch(name) else None
+
+
 def sweep(lock):
     """Delete the clone that the slot's last holder recorded but never removed.
 
     Holding the lock proves that no supervisor or VM still uses it. Clones
     recorded nowhere, such as those of an older controller, are left alone.
     """
-    stale = os.pread(lock, 64, 0).decode(errors="replace")
-    if CLONE.fullmatch(stale) and sp.run([TART, "get", stale], stdout=sp.DEVNULL,
-                                         stderr=sp.DEVNULL, timeout=30, check=False).returncode == 0:
+    stale = recorded(lock)
+    if stale and sp.run([TART, "get", stale], stdout=sp.DEVNULL,
+                        stderr=sp.DEVNULL, timeout=30, check=False).returncode == 0:
         tart("delete", stale)
     record(lock, "")
+
+
+@contextmanager
+def guarded(lock):
+    """Run the block with a guard process that cleans up if this one is killed.
+
+    Yields a descriptor that every process working on the clone must inherit:
+    the guard deletes the clone only once they have all closed it. The guard
+    also holds the slot lock, so the slot stays held until it is done.
+    """
+    # Only this process holds the write end of the first pipe, so the guard
+    # reads its end when this process dies, whatever killed it.
+    supervisor, alive = os.pipe()
+    users, using = os.pipe()
+    # Until the guard ignores SIGTERM, the inherited handler would unwind it
+    # into the supervisor's own code.
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    guard = os.fork()
+    if guard == 0:
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+            os.close(alive)
+            os.close(using)
+            os.read(supervisor, 1)
+            recover(lock, users)
+        except (OSError, sp.SubprocessError):
+            traceback.print_exc()
+        finally:
+            os._exit(0)
+    # launchd kills what is left of an agent's process group.
+    os.setpgid(guard, guard)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+    os.close(supervisor)
+    os.close(users)
+    try:
+        yield using
+    finally:
+        os.close(using)
+        os.close(alive)
+        # After a full cleanup the guard has nothing to do. Wait for it, so
+        # that the slot is free when this process exits. After a failed one,
+        # leave it to finish the work.
+        if not recorded(lock):
+            os.waitpid(guard, 0)
+
+
+def recover(lock, users):
+    """Finish what the supervisor left: stop its guest, then delete the clone.
+
+    The name is unique to this run and was recorded under the lock that this
+    process still holds, so it can only be this slot's own guest.
+    """
+    name = recorded(lock)
+    wait = 0
+    # A guest that is still starting cannot be stopped yet, so try again until
+    # no process uses the clone.
+    while not select.select([users], [], [], wait)[0]:
+        if name:
+            try:
+                sp.run([TART, "stop", name, "--timeout", "10"], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
+                       stderr=sp.DEVNULL, timeout=30, check=False)
+            except (OSError, sp.TimeoutExpired):
+                pass
+        wait = 1
+    if name:
+        sweep(lock)
 
 
 def regular(path):
@@ -150,8 +225,15 @@ def export(artifact, destination):
 
 def run(base, work):
     request = json.loads((work / "request").read_text())
-    job = request["job"]
     lock = claim(base, request["slot"])
+    # The guard is forked before any thread starts.
+    with guarded(lock) as using:
+        threading.Thread(target=watch, daemon=True).start()
+        supervise(base, work, request, lock, using)
+
+
+def supervise(base, work, request, lock, using):
+    job = request["job"]
     sweep(lock)
     source, result = work / "input", work / "result"
     source.mkdir()
@@ -167,14 +249,14 @@ def run(base, work):
     nic, sink = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
     try:
         # Record the clone before creating it, so that if this supervisor is
-        # killed the slot's next holder deletes it.
+        # killed the guard, or else the slot's next holder, deletes it.
         record(lock, name)
-        tart("clone", base, name)
+        tart("clone", base, name, pass_fds=(using,))
         # Tart inherits the slot lock: the slot stays held while the VM runs,
-        # even if this supervisor dies first.
+        # even if this supervisor and its guard die first.
         vm = sp.Popen([TART, "run", name, "--no-graphics", "--no-audio", "--no-clipboard",
                         "--no-usb-accessories", f"--net-fd={nic.fileno()}", *shares],
-                       pass_fds=(nic.fileno(), lock), stdin=sp.DEVNULL)
+                       pass_fds=(nic.fileno(), lock, using), stdin=sp.DEVNULL)
         while vm.poll() is None and elapsed(start) < 180000:
             try:
                 ready = sp.run([TART, "exec", name, "/bin/test", "-r",
@@ -203,7 +285,7 @@ def run(base, work):
                 vm.wait()
         nic.close()
         sink.close()
-        tart("delete", name)
+        tart("delete", name, pass_fds=(using,))
         record(lock, "")
     # Guest files are untrusted. Read only after the VM has stopped.
     with regular(result / "exit") as data:
@@ -243,5 +325,4 @@ if __name__ == "__main__":
         tart("get", sys.argv[1], stdout=sp.DEVNULL)
     else:
         signal.signal(signal.SIGTERM, cancel)
-        threading.Thread(target=watch, daemon=True).start()
         run(sys.argv[1], Path(sys.argv[2]))
