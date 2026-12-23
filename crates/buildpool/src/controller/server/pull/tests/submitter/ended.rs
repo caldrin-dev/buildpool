@@ -2,12 +2,12 @@
 use super::*;
 use crate::Outcome;
 
-type Recorded = (String, Outcome, Option<String>);
+pub(super) type Recorded = (String, Outcome, Option<String>);
 
 const STOPPED: &str = "the agent stopped the job: it was shutting down or could not keep the lease";
 
 /// What the controller recorded once its one job has ended.
-async fn recorded(controller: &Controller) -> Recorded {
+pub(super) async fn recorded(controller: &Controller) -> Recorded {
     let job = loop {
         let job = controller.database().job(1).unwrap().unwrap();
         if job.is_terminal() {
@@ -19,7 +19,7 @@ async fn recorded(controller: &Controller) -> Recorded {
     (job.status, attempts[0].outcome, job.error)
 }
 
-fn interrupted() -> Recorded {
+pub(super) fn interrupted() -> Recorded {
     let reason = Some(STOPPED.into());
     ("interrupted".into(), Outcome::Interrupted, reason)
 }

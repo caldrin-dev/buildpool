@@ -390,12 +390,16 @@ async fn assigned(
         ensure!(confirmed().await, "lease withdrawn");
         // Submission and poll may race. Never trust a controller-supplied job
         // number until the originating process has bound its local ticket.
-        timeout(terms.binding, async {
+        let bound = timeout(terms.binding, async {
             while !dir.join("job").is_file() && spool::alive(&dir) {
                 sleep(Duration::from_millis(25)).await;
             }
-        })
-        .await?;
+        });
+        // The number may take long, and a job that must stop does not need it.
+        cancellation
+            .run_until_cancelled(bound)
+            .await
+            .context("stopped before the job had its number")??;
         let local = dir.clone();
         let ticket = lease.ticket.clone();
         let id = lease.job_id;

@@ -1,7 +1,9 @@
 //! Detached and keyed pull submissions. A durable entry outlives its
 //! submitting process, so any local process of the same user can later watch,
 //! read logs from or cancel the job by number. Ohio still sees only the ticket.
-use super::{Link, LocalTicket, PullClient, Submission, logs, report::unfinished, spool};
+use super::{
+    Link, LocalTicket, PullClient, Submission, link::not_cancelled, logs, report::unfinished, spool,
+};
 use crate::{
     JobResult, Outcome, Pool,
     controller::{
@@ -117,17 +119,7 @@ async fn settle_timed(
             "succeeded" | "failed" => {
                 // Only a command that ran leaves a receipt to wait for. An
                 // older controller does not say, so wait as before.
-                if outcome.is_some_and(|outcome| {
-                    !matches!(outcome, Outcome::Passed | Outcome::ExitNonzero)
-                }) {
-                    // The worker writes its result before it reports the
-                    // completion, so an executor's error is already here.
-                    let error = spool::failure(dir)
-                        .ok()
-                        .flatten()
-                        .or(error)
-                        .unwrap_or_else(|| "the job ended without a result".into());
-                    let error = anyhow!(error);
+                if let Some(error) = resultless(dir, outcome, error) {
                     let unfinished = Unfinished {
                         status,
                         outcome,
@@ -161,6 +153,26 @@ async fn settle_timed(
             _ => bail!("unknown job status"),
         }
     }
+}
+
+/// Why the controller ended a job with this `outcome` and `error` without a
+/// command result. `None` if it has one, or if the controller does not say.
+fn resultless(
+    dir: &Path,
+    outcome: Option<Outcome>,
+    error: Option<String>,
+) -> Option<anyhow::Error> {
+    if matches!(outcome?, Outcome::Passed | Outcome::ExitNonzero) {
+        return None;
+    }
+    // The worker writes its result before it reports the completion, so an
+    // executor's error is already here.
+    let error = spool::failure(dir)
+        .ok()
+        .flatten()
+        .or(error)
+        .unwrap_or_else(|| "the job ended without a result".into());
+    Some(anyhow!(error))
 }
 
 /// A pull job submitted from this machine, found by its controller number.
@@ -239,7 +251,7 @@ impl PullJob {
     /// count as one outage.
     pub async fn cancel(&self, link: &Link<'_>) -> Result<bool> {
         let accepted = link.cancel(&self.ticket).await;
-        accepted.with_context(|| format!("job {} was not cancelled and may still run", self.id))
+        accepted.map_err(|error| not_cancelled(self.id, error))
     }
 
     /// The same page contract as the controller's job log endpoint. A page is
@@ -272,20 +284,28 @@ impl PullJob {
     }
 
     /// Why the job ended in the terminal `status` without a command result. The
-    /// controller knows why it ended a job as interrupted, but its reason is
-    /// left out if it does not answer now.
+    /// controller knows why it ended a job as interrupted or without a run, but
+    /// its reason is left out if it does not answer now.
     pub async fn error(&self, client: &PullClient, status: &str) -> Result<Option<String>> {
-        if status == "interrupted" {
-            let ended = client.local_status(&self.ticket).await;
-            let reason = ended.ok().and_then(|ended| ended.error);
+        let interrupted = status == "interrupted";
+        if !interrupted {
+            let failure = spool::failure(&self.dir)?;
+            if status == "cancelled" {
+                return Ok(failure);
+            }
+            if let Some(message) = failure {
+                return Ok(Some(unfinished(&self.dir, None, &anyhow!(message)).1));
+            }
+        }
+        let ended = client.local_status(&self.ticket).await.ok();
+        if interrupted {
+            let reason = ended.and_then(|ended| ended.error);
             return Ok(Some(JobInterrupted(reason).to_string()));
         }
-        Ok(match spool::failure(&self.dir)? {
-            Some(message) if status != "cancelled" => {
-                Some(unfinished(&self.dir, None, &anyhow!(message)).1)
-            }
-            message => message,
-        })
+        Ok(ended.and_then(|LocalStatus { outcome, error, .. }| {
+            let error = resultless(&self.dir, outcome, error)?;
+            Some(unfinished(&self.dir, outcome, &error).1)
+        }))
     }
 
     /// Wait for the job, then publish its output once. `None` means cancelled.
