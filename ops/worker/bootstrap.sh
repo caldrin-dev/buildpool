@@ -468,9 +468,34 @@ systemctl restart buildpool-egress.service
 curl --fail --silent --show-error --noproxy '*' --retry 12 --retry-all-errors \
   --retry-delay 1 --max-time 2 http://10.87.0.1:3128/attest >/dev/null
 
+# Clients connect to tailscaled, so only it can notice that one vanished. By
+# default it takes over 2 hours, and the job's command runs on as long. Drop the
+# client 30 seconds after its last answer instead: 3 idle, then 9 unanswered
+# probes (Tailscale fixes the count) 3 apart. See DESIGN.md.
+write_tailscaled_env() {
+  cat >"$1" <<'EOF'
+FLAGS="--tun=userspace-networking"
+TS_NETSTACK_KEEPALIVE_IDLE=3s
+TS_NETSTACK_KEEPALIVE_INTERVAL=3s
+EOF
+}
+
+# Tailscale before 1.98 ignores the keepalive settings without a message. The
+# worker still runs jobs then, so warn instead of failing the apply.
+check_tailscale_keepalive() {
+  local version
+  version=$(dpkg-query --show --showformat='${Version}' tailscale) || version=unknown
+  if [[ "$version" =~ ^([0-9]{1,6})\.([0-9]{1,6})(\.|$) ]] &&
+     ((10#${BASH_REMATCH[1]} * 1000000 + 10#${BASH_REMATCH[2]} >= 1000098)); then
+    return 0
+  fi
+  printf 'WARNING: Tailscale %s ignores the keepalive settings, which need 1.98 or later. %s\n' "$version" \
+    'If a client vanishes, its job can keep running here for over 2 hours. Upgrade Tailscale and reapply.' >&2
+}
+
 if [[ -n "$tailnet_client" ]]; then
   install -d -m 0755 /etc/systemd/system/tailscaled.service.d /usr/local/libexec
-  printf '%s\n' 'FLAGS="--tun=userspace-networking"' >/etc/buildpool/tailscaled.env
+  write_tailscaled_env /etc/buildpool/tailscaled.env
   cat >/etc/systemd/system/tailscaled.service.d/50-buildpool-userspace.conf <<'EOF'
 [Unit]
 Requires=buildpool-firewall.service
@@ -644,9 +669,12 @@ EOF
   apt_retry apt-get -o DPkg::Lock::Timeout=300 install -y -qq tailscale jq
   systemctl daemon-reload
   systemctl enable tailscaled.service buildpool-tailscale-worker.service
+  # A running daemon reads its settings only at start. The forwards and the old
+  # engines are gone by now, so this cuts no job.
   systemctl restart tailscaled.service
   if ! systemctl start buildpool-tailscale-worker.service; then
     journalctl --unit buildpool-tailscale-worker.service --lines 25 --no-pager >&2
     exit 1
   fi
+  check_tailscale_keepalive
 fi
