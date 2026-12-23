@@ -179,8 +179,7 @@ every forwarded connection drops, although the engine container usually keeps
 running. Jobs running at that moment keep their lease but lose their Dagger
 session and end as a failed infrastructure error, not as cancelled, and are not
 retried locally. Install holds the Linux agent, with the reason, when its
-`worker.toml` `engine` is not `unix://<agent directory>/engine.sock`; it does not
-check the version of the agent binary, which must be 0.13.0 or later. Install starts the engine
+`worker.toml` `engine` is not `unix://<agent directory>/engine.sock`. Install starts the engine
 agent before the slots whenever the Linux agent is enrolled and runs, keeps it
 when the slot count changes, and removes it, after the slots, when
 `worker.toml` is removed. Health checks it once, as `pull_linux_engine`, and

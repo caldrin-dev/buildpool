@@ -82,7 +82,9 @@ def restore(args):
         services.ROOT.mkdir(exist_ok=True)
         (services.ROOT / "macos-enabled").touch()
     services.agent("worker", [str(BASE / "run-worker.sh")])
-    services.agent("controller", [str(BASE / "run-controller.sh")])
+    # Longer than launchd's default: a stopping controller first ends its jobs,
+    # and then waits up to 10 seconds for a database that is locked.
+    services.agent("controller", [str(BASE / "run-controller.sh")], extra={"ExitTimeOut": 60})
     return services.install()
 
 
