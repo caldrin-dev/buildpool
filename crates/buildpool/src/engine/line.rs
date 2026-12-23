@@ -55,6 +55,8 @@ struct Waiter {
     /// Whether the inventory was renewed since the job joined. An older one may
     /// name workers that are long gone.
     inventoried: bool,
+    /// Whether the last round had no room for another job when it came to this one.
+    held_back: bool,
     grant: Option<Grant>,
     wake: Arc<Notify>,
 }
@@ -99,6 +101,7 @@ impl Line {
             need,
             avoid: None,
             inventoried: false,
+            held_back: false,
             grant: None,
             wake: wake.clone(),
         };
@@ -134,21 +137,22 @@ impl Place<'_> {
 
     /// Replaces what this job leaves out, gives every free slot to the first
     /// job in line that can use it, and returns the slot this job got, if any.
-    /// A slot it was given earlier comes first. An error is about this job's own
-    /// question: one about another job's is logged, and that job meets it when
-    /// it looks itself.
+    /// A slot it was given earlier comes first. The jobs together get at most
+    /// `room` slots. An error is about this job's own question: one about
+    /// another job's is logged, and that job meets it when it looks itself.
     pub(super) fn ask(
         &self,
         avoid: Avoid,
         aws: Option<&AwsConfig>,
         slots: &Slots,
+        room: usize,
     ) -> Result<Option<Grant>> {
         let mut waiting = self.line.waiting();
         if let Some(own) = waiting.jobs.get_mut(&self.key)
             && own.grant.is_none()
         {
             own.avoid = Some(avoid);
-            let served = match waiting.serve(aws, slots) {
+            let served = match waiting.serve(aws, slots, room) {
                 Err((key, error)) if key == self.key => return Err(error),
                 served => served.map_err(|(_, error)| error),
             };
@@ -162,6 +166,13 @@ impl Place<'_> {
             }
             own.grant.take()
         }))
+    }
+
+    /// Whether the last look came to nothing because there was no room for
+    /// another job, so that it says nothing about the slots.
+    pub(super) fn held_back(&self) -> bool {
+        let waiting = self.line.waiting();
+        waiting.jobs.get(&self.key).is_some_and(|own| own.held_back)
     }
 
     /// Returns once another job's look gave this job a slot, which `ask` then returns.
@@ -189,13 +200,22 @@ impl Drop for Place<'_> {
 impl Waiting {
     /// Stops at the first error, and says whose question it was: the next one
     /// would likely fail too, after another wait for the database.
-    fn serve(&mut self, aws: Option<&AwsConfig>, slots: &Slots) -> Result<(), (Key, Error)> {
+    fn serve(
+        &mut self,
+        aws: Option<&AwsConfig>,
+        slots: &Slots,
+        mut room: usize,
+    ) -> Result<(), (Key, Error)> {
         let now = Instant::now();
         let mut refusals = Refusals::default();
         for (key, waiter) in &mut self.jobs {
             let Some(avoid) = &waiter.avoid else {
                 continue;
             };
+            waiter.held_back = room == 0;
+            if waiter.held_back {
+                continue;
+            }
             let inventory: &[_] = if waiter.inventoried {
                 &self.inventory
             } else {
@@ -220,6 +240,7 @@ impl Waiting {
                     slot,
                 });
                 waiter.avoid = None;
+                room -= 1;
                 waiter.wake.notify_one();
                 break;
             }

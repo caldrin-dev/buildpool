@@ -7,6 +7,7 @@ use crate::{
 };
 use tokio::task::JoinHandle;
 
+mod busy;
 mod stopping;
 
 const LIMIT: Duration = Duration::from_secs(10);
@@ -95,7 +96,7 @@ async fn a_job_waiting_for_a_slot_survives_a_stop_and_a_kill_and_then_runs_once(
         assert_eq!(db.lease("engine", 1, &[]).unwrap(), Some(1));
         let id = submit(&app, dir.path()).await;
         if killed {
-            let claimed = claim_with_capacity(&app, &db, 0).unwrap().unwrap();
+            let claimed = claim_with_capacity(&app, &db).unwrap().unwrap();
             assert_eq!(claimed.id, id);
         } else {
             let controller = start(&app).await;
@@ -246,7 +247,7 @@ async fn the_queue_deadline_of_a_requeued_job_counts_from_its_submission() {
         Ok(())
     })
     .unwrap();
-    claim_with_capacity(&app, &db, 0).unwrap().unwrap();
+    claim_with_capacity(&app, &db).unwrap().unwrap();
     drop((app, db));
 
     let app = state(dir.path(), "dagger".into());

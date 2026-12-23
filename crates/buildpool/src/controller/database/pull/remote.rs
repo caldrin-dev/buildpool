@@ -1,8 +1,8 @@
 //! Pull claims that lease an AWS slot. The EC2 lease row carries the job, so
 //! scaling, idle-stop and fleet replacement see it as a controller-run job.
 use super::{
-    Admission, Clock, Database, LocalTicket, Market, Poll, Remote, admission_available, blocked,
-    event, expiry, finish_in, maintenance, now_ms, oldest, record, replay, timestamp_ms,
+    Admission, Clock, Database, LocalTicket, Market, Poll, Remote, blocked, event, expiry,
+    finish_in, maintenance, now_ms, oldest, pull_has_room, record, replay, timestamp_ms,
 };
 use crate::{
     Outcome, Provider, Timing,
@@ -290,7 +290,7 @@ impl Database {
             if admission.stopping {
                 return Ok((None, false));
             }
-            if !admission_available(tx, admission.limit)? || blocked(tx, worker, poll.slot)? {
+            if !pull_has_room(tx, admission.limit)? || blocked(tx, worker, poll.slot)? {
                 return Ok((None, false));
             }
             let Some((id, ticket)) = oldest(tx, worker, &poll.platform, now, true)? else {
