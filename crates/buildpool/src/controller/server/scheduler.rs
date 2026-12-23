@@ -76,7 +76,7 @@ async fn schedule(state: App, database: &Database) -> Result<()> {
             let Some(claim) = claim_with_capacity(&state, database, jobs.len())? else {
                 break;
             };
-            let token = state.shutdown.child_token();
+            let token = CancellationToken::new();
             state
                 .active
                 .lock()
@@ -97,18 +97,21 @@ async fn schedule(state: App, database: &Database) -> Result<()> {
     Ok(())
 }
 
+/// Runs a claimed job until it ends. When the controller stops, a job that has started nothing
+/// goes back to the queue for the next controller, and any other job is cancelled.
 async fn execute(
     state: App,
     database: &Database,
     mut claim: Claimed,
     cancel: CancellationToken,
 ) -> Result<()> {
+    let id = claim.id;
     let pool = state.current_pool().await.clone();
-    let current = database.job(claim.id)?.context("claimed job disappeared")?;
+    let current = database.job(id)?.context("claimed job disappeared")?;
     if current.status == "cancelling" {
         cancel.cancel();
     }
-    let outcome = async {
+    let work = async {
         prepare(&state, database, &pool, &mut claim.job)?;
         let transfer = claim
             .job
@@ -126,14 +129,32 @@ async fn execute(
         );
         pool.run_ticket(claim.job.job, claim.job.options, &ticket, &cancel, transfer)
             .await
-    }
-    .await;
-    let finished = database.finish(claim.id, outcome, state.shutdown.is_cancelled());
+    };
+    let outcome = {
+        tokio::pin!(work);
+        // The stop comes first: cancelled work records an attempt, and then the job has ended.
+        tokio::select! {
+            biased;
+            _ = state.shutdown.cancelled() => {
+                if database.requeue(id)? {
+                    None
+                } else {
+                    cancel.cancel();
+                    Some(work.await)
+                }
+            }
+            outcome = &mut work => Some(outcome),
+        }
+    };
+    let finished = match outcome {
+        Some(outcome) => database.finish(id, outcome, state.shutdown.is_cancelled()),
+        None => Ok(()),
+    };
     state
         .active
         .lock()
         .map_err(|_| anyhow::anyhow!("active job map poisoned"))?
-        .remove(&claim.id);
+        .remove(&id);
     finished
 }
 

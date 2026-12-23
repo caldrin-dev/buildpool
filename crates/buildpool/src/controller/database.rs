@@ -26,6 +26,7 @@ pub(super) mod maintenance;
 pub(super) mod observer;
 mod pull;
 pub(crate) use pull::{Admission, Offer, SystemClock};
+mod restart;
 mod schema;
 pub(super) mod submission;
 #[cfg(test)]
@@ -254,6 +255,9 @@ impl Database {
             .collect::<rusqlite::Result<Vec<_>>>()?
         };
         for (id, previous) in interrupted {
+            if restart::requeue_in(&tx, id, "controller restarted")? {
+                continue;
+            }
             let status = if previous == "cancelling" {
                 "cancelled"
             } else {
@@ -636,7 +640,9 @@ impl Database {
                 .query_row(
                     &format!(
                         "SELECT {JOB_FIELDS}, (SELECT at_ms FROM events \
-                        WHERE job_id=?1 AND kind='scheduling' ORDER BY id LIMIT 1) AS claimed_ms \
+                        WHERE job_id=?1 AND kind='scheduling' AND id > COALESCE( \
+                            (SELECT max(id) FROM events WHERE job_id=?1 AND kind='queued'), 0) \
+                        ORDER BY id LIMIT 1) AS claimed_ms \
                         FROM jobs WHERE id=?1"
                     ),
                     [id],
