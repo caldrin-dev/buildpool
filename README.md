@@ -273,7 +273,9 @@ once on a cancellation.
   otherwise up to 2 minutes. Then it tries another slot, or the same one again
   after a pause, until its `--wait-seconds` run out and it ends with outcome
   `queue_deadline`. With `--wait-seconds 0` it tries for about 42 seconds in
-  total. The time on a slot that it gave up shows only in `queue_ms`.
+  total. The time on a slot that it gave up shows only in `queue_ms`. If
+  its time runs out during such a wait, the error names the slot and says that
+  its engine still has an earlier session.
 
 The agent of a leased job also reports the slot, and the controller gives that
 one slot no new job for 15 minutes. The worker's other slots stay in use. If the

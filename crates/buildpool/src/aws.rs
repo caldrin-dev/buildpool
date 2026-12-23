@@ -440,6 +440,16 @@ pub(crate) struct Tunnel {
 }
 
 impl Tunnel {
+    /// A tunnel to nowhere that lasts as long as `process`, which must have a
+    /// process group of its own and be killed when it is dropped.
+    #[cfg(test)]
+    pub(crate) fn stand_in(process: Child) -> Self {
+        Self {
+            process,
+            endpoint: String::new(),
+        }
+    }
+
     pub(crate) async fn open(config: &AwsConfig, id: &str, port: NonZeroU16) -> Result<Self> {
         // The Session Manager plugin binds the ephemeral port. If the port is
         // claimed in the short handoff, the session fails and placement retries.

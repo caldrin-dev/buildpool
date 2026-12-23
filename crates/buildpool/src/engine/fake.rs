@@ -190,15 +190,18 @@ pub(crate) async fn slot_api(
 
 /// A `dagger` in `dir` that connects its sessions to the API at `port` and
 /// records in `dir/opened` that it ran. Once a session is asked to close it
-/// runs the shell command `closing`.
+/// records that in `dir/closed` and runs the shell command `closing`.
 pub(crate) fn dagger(dir: &Path, port: u16, closing: &str) -> PathBuf {
     let dagger = dir.join("dagger");
     let opened = dir.join("opened");
+    let closed = dir.join("closed");
     script(
         &dagger,
         &format!(
-            ": >'{}'\necho '{{\"port\":{port},\"session_token\":\"t\"}}'\nread -r _\n{closing}",
-            opened.display()
+            ": >'{}'\necho '{{\"port\":{port},\"session_token\":\"t\"}}'\nread -r _\n: >'{}'\n\
+             {closing}",
+            opened.display(),
+            closed.display()
         ),
     );
     dagger

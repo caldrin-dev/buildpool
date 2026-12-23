@@ -1,4 +1,4 @@
-use crate::aws::{Aws, InstanceState, Tunnel};
+use crate::aws::{Aws, InstanceState};
 use crate::dagger::{self, Session, SourceSettings};
 use crate::egress::{self, Egress};
 use crate::ended::{Unclosed, ended};
@@ -73,7 +73,6 @@ pub struct Reconciliation {
 
 struct Connected {
     session: Option<Session>,
-    _tunnel: Option<Tunnel>,
     slot: Slot,
     target: Option<Target>,
     connection_ms: u64,
@@ -478,7 +477,7 @@ impl Pool {
                     outcome = async {
                         connecting = true;
                         if let Some(slot) = reserved.take() {
-                            self.connect(slot, leased_target.take(), &job, &ticket.id, number, (options.timeout, false, granted.as_ref())).await
+                            self.connect(slot, leased_target.take(), &job, &ticket.id, number, (options.timeout, false, granted.as_ref(), None)).await
                         } else {
                             self.acquire(&job, ticket, number, wait, options.timeout, transfer.is_some()).await
                         }
@@ -488,7 +487,6 @@ impl Pool {
             report.timing.queue_ms = prior_queue_ms.saturating_add(milliseconds(started.elapsed()));
             let Connected {
                 session,
-                _tunnel,
                 slot,
                 target,
                 connection_ms,
@@ -628,7 +626,6 @@ impl Pool {
                     _ => {}
                 }
             }
-            drop(_tunnel);
             // A command result remains authoritative even if the worker
             // disappears just after returning it. Only a missing result can retry.
             if (cancel.is_cancelled() && !finished) || execution.is_none() {
