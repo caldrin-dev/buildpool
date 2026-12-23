@@ -68,7 +68,8 @@ async fn an_undelivered_cancellation_names_a_keyed_job_that_may_run() -> Result<
         spool::bind(&dir, wait, 7).expect("the entry had no number");
     };
     let key = "damwick:check-1";
-    let submitted = submit_keyed(&away, &c.pool, &c.root, c.submission(), key, interrupted);
+    let link = Link::new(&away);
+    let submitted = submit_keyed(&link, &c.pool, &c.root, c.submission(), key, interrupted);
     let told = "job 7 was not cancelled and may still run: \
                 the controller did not answer for 60 seconds";
     let error = submitted.await.err().context("cancelled")?;
@@ -147,7 +148,8 @@ async fn an_interruption_ends_the_wait_for_another_process_with_the_lock() -> Re
     let root = spool::durable_root(&c.root)?;
     let _other = KeysLock::acquire(&root)?.context("locked")?;
     let shutdown = tokio::task::yield_now();
-    let submitted = submit_keyed(&client, &c.pool, &c.root, c.submission(), "key-1", shutdown);
+    let link = Link::new(&client);
+    let submitted = submit_keyed(&link, &c.pool, &c.root, c.submission(), "key-1", shutdown);
     assert!(submitted.await?.is_none());
     assert_eq!(c.submits.load(Ordering::SeqCst), 0);
     Ok(())
@@ -168,7 +170,8 @@ fn an_interruption_while_the_source_is_copied_ends_the_submission() -> Result<()
         let holder = spawn_blocking(move || held.recv());
         let submission = c.submission();
         let shutdown = tokio::task::yield_now();
-        let submitted = submit_keyed(&client, &c.pool, &c.root, submission, "key-1", shutdown);
+        let link = Link::new(&client);
+        let submitted = submit_keyed(&link, &c.pool, &c.root, submission, "key-1", shutdown);
         // The bound only turns a hang into a failure.
         let submitted = tokio::time::timeout(Duration::from_secs(120), submitted).await;
         assert!(submitted.context("waited for the copy")??.is_none());
@@ -471,4 +474,96 @@ async fn logs_complete_only_after_the_executor_releases_the_entry() -> Result<()
     Ok(())
 }
 
-use std::io::Write as _;
+use std::{
+    io::{BufRead as _, Write as _},
+    net::{TcpListener, TcpStream},
+};
+
+/// Accepts a request and reads all of it. Closing a connection with unread
+/// input would reset it, and the client could lose the reply.
+fn accept(listener: &TcpListener) -> io::Result<TcpStream> {
+    let (stream, _) = listener.accept()?;
+    let mut request = io::BufReader::new(&stream);
+    let mut size = 0;
+    loop {
+        let mut line = String::new();
+        request.read_line(&mut line)?;
+        let line = line.trim().to_ascii_lowercase();
+        if line.is_empty() {
+            break;
+        }
+        if let Some(value) = line.strip_prefix("content-length:") {
+            size = value.trim().parse().map_err(io::Error::other)?;
+        }
+    }
+    io::copy(&mut request.take(size), &mut io::sink())?;
+    Ok(stream)
+}
+
+/// Accepts a submission and gives its job this one-digit number.
+fn number(listener: &TcpListener, id: u8) -> io::Result<()> {
+    let mut stream = accept(listener)?;
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\n{id}"
+    )
+}
+
+/// The first entry lost its key while the controller did not tell its status.
+/// Nothing is asked while the second one is staged, however long that takes, so
+/// its submission gets the whole limit.
+#[tokio::test]
+async fn a_second_entry_is_submitted_with_a_fresh_limit() -> Result<()> {
+    let c = controller("running").await?;
+    let keys = spool::durable_root(&c.root)?.join("keys");
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let (asked, status) = tokio::sync::oneshot::channel();
+    let stand_in = std::thread::spawn(move || -> io::Result<()> {
+        number(&listener, 7)?;
+        let open = accept(&listener)?;
+        for key in fs::read_dir(keys)? {
+            fs::remove_file(key?.path())?;
+        }
+        asked.send(()).expect("the submitter waits");
+        // The first try to submit the second entry fails.
+        drop(accept(&listener)?);
+        number(&listener, 8)?;
+        drop(open);
+        Ok(())
+    });
+    let client = PullClient::new(&url, &"f".repeat(64))?;
+    let link = Link::new(&client);
+    let never = std::future::pending();
+    let submitted = submit_keyed(&link, &c.pool, &c.root, c.submission(), "key-1", never);
+    let late = async {
+        status.await.expect("the status was asked for");
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::resume();
+    };
+    let (job, ()) = tokio::join!(submitted, late);
+    assert_eq!(job?.context("interrupted")?.id(), 8);
+    stand_in.join().expect("the stand-in answered")?;
+    Ok(())
+}
+
+/// The controller gave the job its number and then went away. The caller waits
+/// for the job on the same link, so the outage counts from the request for its
+/// status.
+#[tokio::test]
+async fn an_outage_right_after_the_job_number_counts_for_the_wait() -> Result<()> {
+    let c = controller("running").await?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let numbered = std::thread::spawn(move || number(&listener, 7));
+    let client = PullClient::new(&url, &"f".repeat(64))?;
+    let link = Link::new(&client);
+    let never = std::future::pending();
+    let submitted = submit_keyed(&link, &c.pool, &c.root, c.submission(), "key-1", never);
+    let job = submitted.await?.context("interrupted")?;
+    assert_eq!(job.id(), 7);
+    assert!(link.left() < Duration::from_secs(60));
+    numbered.join().expect("the stand-in answered")?;
+    Ok(())
+}

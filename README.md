@@ -42,7 +42,7 @@ buildpool config max-in-flight 8
 buildpool config apply buildpool.toml --expect-version 1
 ```
 
-The server reads source and Docker contexts from its own filesystem and writes exports there. Those paths must be under `--workspace-root`. Use `buildpool jobs cancel ID` to cancel queued or active work. Jobs that have not started survive a restart: they keep their ID, their place in the queue and their slot-wait deadline, which counts from submission. That includes a `scheduling` job without a `started_ms`, which returns to `queued` with a `queued` event that gives the reason. Jobs the controller runs itself and that have started are marked interrupted when it stops or, after a crash, when it starts again. So is a job that waits for another attempt after its Spot worker was lost. A restart does not end pull jobs, but their agent or submitter may (see [Planned controller restarts](#planned-controller-restarts)). Pending cancellation is preserved. Config changes require an empty queue and no active jobs. The database keeps all config versions and each job's version.
+The server reads source and Docker contexts from its own filesystem and writes exports there. Those paths must be under `--workspace-root`. Use `buildpool jobs cancel ID` to cancel queued or active work. Jobs that have not started survive a restart: they keep their ID, their place in the queue and their slot-wait deadline, which counts from submission. That includes a `scheduling` job without a `started_ms`, which returns to `queued` with a `queued` event that gives the reason. The sixth time the controller crashes or is killed while such a job waits, the job is marked interrupted instead, because it may be the cause. To run such a job again, submit it with a new idempotency key: the old key keeps returning the interrupted job. Jobs the controller runs itself and that have started are marked interrupted when it stops or, after a crash, when it starts again. So is a job that waits for another attempt after its Spot worker was lost. A restart does not end pull jobs, but their agent or submitter may (see [Planned controller restarts](#planned-controller-restarts)). Pending cancellation is preserved. Config changes require an empty queue and no active jobs. The database keeps all config versions and each job's version.
 
 The HTTP API supports submission and listing at `/v1/jobs`, inspection and cancellation at `/v1/jobs/{id}`, and the job's `/result`, `/attempts`, `/timings`, `/logs`, and `/events` subroutes. The server-sent event stream can resume from `Last-Event-ID`. It carries job and attempt events.
 
@@ -290,7 +290,8 @@ job. A 4xx reply still ends the command at once.
 They give up after 60 seconds without an answer, twice the lease period. By then
 no job that ran when the controller went away can still end with a result. The 60
 seconds count from the start of the first request that got no answer, so they are
-the same whether the controller refuses connections or never replies.
+the same whether the controller refuses connections or never replies, and whether
+that request failed or an interruption ended it.
 
 - A foreground job without a key ends with its submitter, with exit code 125: no
   agent starts it, or keeps it running, once the submitter is gone. Before the
@@ -326,12 +327,28 @@ cancellation but the state of the job could not be read after that. The error
 says which of the two failed.
 
 For jobs that the controller runs itself, `run --server`, `jobs watch`,
-`logs --follow` and `ci logs --follow` ask again in the same way, for the same
-60 seconds and with the same lines on stderr. `logs --follow` continues after the
-last line it printed. Such a job does not depend on its submitter. If Ctrl-C
-could not cancel it, the command names the job, which may still run, and exits
-with 125, or with 130 if a further Ctrl-C ended the wait. A `run --server`
-interrupted before it has a job number ends at once and cancels nothing.
+`jobs cancel`, `logs --follow` and `ci logs --follow` ask again in the same way,
+for the same 60 seconds and with the same lines on stderr. `logs --follow`
+continues after the last line it printed. Such a job does not depend on its
+submitter. If Ctrl-C or `jobs cancel` could not cancel it, the command names the
+job, which may still run, and exits with 125, or with 130 if a further Ctrl-C
+ended the wait of `run --server`.
+
+Ctrl-C also cancels the job of a `run --server`, with or without `--detach`, that
+has no job number yet, because the controller may have accepted the job already.
+The command does this with the submission key, which the controller then accepts
+for no other job. If the cancellation was not delivered, the command names the
+key. Repeat the command with `--idempotency-key KEY` to get the job back.
+
+A key that you chose may name a job from before. If the interrupted submission
+repeats that job, Ctrl-C cancels it, as it does once the number is known. If the
+key belongs to a different job, that job goes on, and the command reports the
+conflict and exits with 125. If the key has no job yet, Ctrl-C uses it up: the
+same command with that key then fails with a 410 status and exit code 125, so
+choose a new key. Do not give one key to two different jobs at the same time: if
+another client's job takes the key just after the command found it without one,
+Ctrl-C cancels that job. With `--detach`, Ctrl-C cancels nothing under a key
+that you chose: the command names the key and exits with 130.
 
 ### Pull job outcome
 

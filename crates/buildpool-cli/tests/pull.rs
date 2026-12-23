@@ -11,7 +11,7 @@ use std::{
 mod common;
 #[path = "common/controller.rs"]
 mod controller;
-use controller::{Answer, controller, interrupt, read_until};
+use controller::{Answer, controller, interrupt, read_until, reply};
 
 /// The discard port, where nothing listens.
 const AWAY: &str = "http://127.0.0.1:9";
@@ -115,6 +115,25 @@ fn a_second_interruption_leaves_without_the_controller() {
     }
 }
 
+/// The submission is still open and nothing has failed, so nothing is told
+/// about an outage.
+#[test]
+fn an_interruption_before_the_job_number_arrives_cancels_a_keyed_job() {
+    let root = scene("open");
+    let (submitted, submission) = mpsc::channel();
+    let (withdrawn, cancellation) = mpsc::channel();
+    let server = controller(vec![Answer::Open(submitted), Answer::Open(withdrawn)]);
+    let options = ["--idempotency-key", "build-1"];
+    let run = submitter(&root, &server, &options).spawn().unwrap();
+    let _open = submission.recv().unwrap();
+    interrupt(&run);
+    reply(cancellation.recv().unwrap(), "200 OK", "true");
+    let output = run.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(130), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
 /// Submits job 7 to a controller with these `answers`, and cancels it.
 fn cancelled(root: &Path, answers: Vec<Answer>) -> Output {
     let server = controller(answers);
@@ -146,7 +165,11 @@ fn a_cancellation_is_reported_although_an_answer_was_lost() {
 #[test]
 fn an_accepted_cancellation_is_told_although_the_state_is_unknown() {
     let root = scene("cancelled-unknown");
-    let answers = vec![Answer::Json("7"), Answer::Json("true"), Answer::Unknown];
+    let answers = vec![
+        Answer::Json("7"),
+        Answer::Json("true"),
+        Answer::Refused("404 Not Found"),
+    ];
     let output = cancelled(&root, answers);
     assert_eq!(output.status.code(), Some(125), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
@@ -286,7 +309,7 @@ fn followed_output_is_printed_before_the_command_gives_up() {
         ("failed", &["--failed"], 110..150),
     ] {
         let root = scene(&format!("give-up-{name}"));
-        let server = controller(vec![Answer::Json("7"), Answer::Unknown]);
+        let server = controller(vec![Answer::Json("7"), Answer::Refused("404 Not Found")]);
         write_output(&detached(&root, &server), 0..150);
         let mut follow = buildpool(&root, &server);
         follow.args(["logs", "--pull", "--follow", "7"]);
@@ -309,7 +332,7 @@ fn a_partly_read_log_has_no_last_lines() {
     let server = controller(vec![
         Answer::Json("7"),
         Answer::Json("\"failed\""),
-        Answer::Unknown,
+        Answer::Refused("404 Not Found"),
     ]);
     write_output(&detached(&root, &server), 0..150);
     let mut logs = buildpool(&root, &server);
@@ -328,7 +351,7 @@ fn an_unreadable_output_does_not_hide_the_answer_of_the_controller() {
     for (name, answer, expected) in [
         (
             "refused",
-            Answer::Unknown,
+            Answer::Refused("404 Not Found"),
             "buildpool: the controller does not know this job",
         ),
         (

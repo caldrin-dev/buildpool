@@ -342,8 +342,9 @@ async fn an_interrupted_submission_that_never_arrived_leaves_no_job() {
     stopped.cancel();
     scene.serve(&stopped).await;
     let interrupt = CancellationToken::new();
+    let link = Link::new(&scene.submitter);
     let keyed = agent::submit_keyed(
-        &scene.submitter,
+        &link,
         &scene.pool,
         &state,
         scene.submission(),

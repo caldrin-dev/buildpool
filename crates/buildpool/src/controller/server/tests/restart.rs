@@ -7,13 +7,19 @@ use crate::{
 };
 use tokio::task::JoinHandle;
 
+mod stopping;
+
 const LIMIT: Duration = Duration::from_secs(10);
 
 /// A controller on the database in `root` whose engine sessions `dagger` opens.
 fn state(root: &FsPath, dagger: PathBuf) -> App {
-    let mut state = Arc::into_inner(test_state(root)).unwrap();
+    state_with_config(root, dagger, CONFIG)
+}
+
+fn state_with_config(root: &FsPath, dagger: PathBuf, config: &str) -> App {
+    let mut state = Arc::into_inner(test_state_with_config(root, config)).unwrap();
     let database = state.database.direct().clone();
-    let pool = Pool::managed(CONFIG, database, dagger.clone(), &state.root).unwrap();
+    let pool = Pool::managed(config, database, dagger.clone(), &state.root).unwrap();
     state.pool = Arc::new(RwLock::new(Arc::new(pool)));
     state.dagger = dagger;
     Arc::new(state)
@@ -35,6 +41,10 @@ async fn stop(state: App, controller: JoinHandle<Result<()>>) {
 
 /// Submits the same keyed request each time.
 async fn submit(state: &App, root: &FsPath) -> i64 {
+    submit_as(state, root, "ci:restart:1", None).await
+}
+
+async fn submit_as(state: &App, root: &FsPath, key: &str, spot_retries: Option<u8>) -> i64 {
     let source = root.join("source");
     std::fs::create_dir_all(&source).unwrap();
     let body = serde_json::json!({
@@ -44,7 +54,7 @@ async fn submit(state: &App, root: &FsPath) -> i64 {
             "output": null, "fresh": false,
             "network": {"run":{"kind":"none"}, "build":{"kind":"none"}}
         },
-        "options": {"wait_for_slot": {"secs":60,"nanos":0}}
+        "options": {"wait_for_slot": {"secs":60,"nanos":0}, "spot_retries": spot_retries}
     });
     let (status, text) = send_request(
         state.clone(),
@@ -52,7 +62,7 @@ async fn submit(state: &App, root: &FsPath) -> i64 {
         "/v1/submissions/workspace",
         &body.to_string(),
         TOKEN,
-        Some("ci:restart:1"),
+        Some(key),
     )
     .await;
     assert!(status.is_success(), "{text}");
