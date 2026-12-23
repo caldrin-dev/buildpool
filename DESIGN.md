@@ -79,12 +79,17 @@ A lease can end while the engine still runs the job's command, because an engine
 does not notice at once that a client vanished. An engine that serves one slot
 lists its sessions, so each job asks it (`engine { clients }`) after connecting
 and starts no container until its own session is the only one. That needs no
-guess about how long a lost client lingers. After 2 minutes the job fails as an
-infrastructure error instead of sharing the slot. The engine drops a session
-from the list when it cancels the session's commands, and does not confirm that
-their processes are gone; it kills them at once. A client that comes back after
-the check can open a session again, but its agent stops the job first, as the
-lease is over. Engines that several slots share cannot be checked this way.
+guess about how long a lost client lingers. A job never shares the slot instead:
+a leased job fails as an infrastructure error after 2 minutes. A controller-run
+job gives the slot up after at most 2 minutes, or 15 seconds if it has another
+slot to try. It then looks for a slot as before, also this one again after a
+pause, until its queue deadline.
+
+The engine drops a session from the list when it cancels the session's commands,
+and does not confirm that their processes are gone; it kills them at once. A
+client that comes back after the check can open a session again, but its agent
+stops the job first, as the lease is over. Engines that several slots share
+cannot be checked this way.
 
 The scheduler still accounts for the physical host as one worker, so an idle
 stop or fleet scale-in waits for all slots. Each slot has its own Dagger volume

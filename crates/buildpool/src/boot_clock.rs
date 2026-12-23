@@ -5,7 +5,12 @@ use std::time::Duration;
 
 /// Milliseconds since the machine booted. Setting the wall clock does not
 /// change it. macOS counts the time spent asleep. Linux leaves out time spent
-/// suspended, which only makes a restarted controller hold a lease for longer.
+/// suspended: a restarted controller then only holds a lease for longer, but an
+/// agent must also check the wall clock, or its job could outlast the lease.
+///
+/// Controllers store these readings and compare them after a restart. A clock
+/// that counts more would make a stored reading look older than it is, and the
+/// controller could then free a lease while its job still runs.
 pub(crate) fn since_boot_ms() -> Result<u64> {
     let mut time = libc::timespec {
         tv_sec: 0,

@@ -80,6 +80,14 @@ impl Moment {
         }
     }
 
+    /// A moment that a lease can count from. Fails if the clock cannot be read.
+    pub(super) fn read() -> Result<Self> {
+        Ok(Self {
+            boot_ms: Some(since_boot_ms()?),
+            wall_ms: now_ms(),
+        })
+    }
+
     /// The time left at `now` of a `limit` that started at this moment. None
     /// once it is over, or after a wall-clock jump in either direction.
     fn left(self, limit: Duration, now: Self) -> Option<Duration> {
@@ -103,14 +111,19 @@ impl Moment {
 }
 
 /// Polls for work, twice if the first try fails. A lease comes with a moment
-/// before the request that got it, from which its time counts.
-pub(super) async fn claim(client: &PullClient, poll: &Poll) -> Result<Option<(Lease, Moment)>> {
-    let mut sent = Moment::now();
+/// before the request that got it, from which its time counts. `now` reads that
+/// moment. Without one no job could run, so it fails before it asks for one.
+pub(super) async fn claim(
+    client: &PullClient,
+    poll: &Poll,
+    now: impl Fn() -> Result<Moment>,
+) -> Result<Option<(Lease, Moment)>> {
+    let mut sent = now()?;
     let lease = match client.poll(poll).await {
         Ok(lease) => lease,
         Err(_) => {
             // A repeated poll also renews the lease it returns.
-            sent = Moment::now();
+            sent = now()?;
             client.poll(poll).await?
         }
     };

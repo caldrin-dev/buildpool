@@ -307,7 +307,7 @@ pub(super) async fn serve_on(
                         remote: worker.leases_aws(),
                     },
                 };
-                let claimed = hold::claim(client, &poll).await;
+                let claimed = hold::claim(client, &poll, hold::Moment::read).await;
                 agent.outage.note("polling for work", &claimed);
                 let claimed = match claimed {
                     // Keep serving through an outage.

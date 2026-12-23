@@ -13,6 +13,8 @@ use crate::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod scheduled;
+
 const MINUTE: Duration = Duration::from_secs(60);
 
 /// Runs a job on slot 1, which has an engine of its own unless it is `shared`.
@@ -25,7 +27,7 @@ async fn run(
     sessions: impl Fn(usize) -> Sessions + Clone + Send + Sync + 'static,
 ) -> (Result<StorageResult>, Vec<String>) {
     let dir = tempfile::tempdir().unwrap();
-    let (port, queries) = fake::slot_api(Run::Exits(17), sessions).await;
+    let (port, queries) = fake::slot_api(1, Run::Exits(17), sessions).await;
     let dagger = fake::dagger(dir.path(), port, "exit 0");
     let mut pool = Pool::new(Config::parse(CONFIG).unwrap(), dir.path(), dagger).unwrap();
     pool.start = Start::quick(MINUTE);
@@ -67,10 +69,16 @@ async fn a_job_starts_at_once_when_its_session_is_the_only_one() {
 async fn a_job_starts_nothing_until_the_earlier_session_is_gone() {
     let sessions = |asked| Sessions::Listed(if asked < 3 { 2 } else { 1 });
     let (result, queries) = run(MINUTE, false, &CancellationToken::new(), sessions).await;
-    assert_eq!(result.unwrap().command.exit_code, 17);
+    let command = result.unwrap().command;
+    assert_eq!(command.exit_code, 17);
     assert_eq!(asked(&queries), 4);
     let started = started(&queries).unwrap();
     assert_eq!(asked(&queries[..started]), 4, "{queries:?}");
+    // The three pauses of 10 ms count as connecting, besides the other steps.
+    let timing = command.timing;
+    let steps = timing.dagger_session_ms.unwrap() + timing.network_checks_ms.unwrap();
+    assert!(timing.connection_ms.unwrap() >= steps + 30, "{timing:?}");
+    assert!(timing.queue_ms >= timing.connection_ms.unwrap());
 }
 
 #[tokio::test]

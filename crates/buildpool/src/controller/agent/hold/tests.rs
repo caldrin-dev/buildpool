@@ -401,16 +401,9 @@ async fn a_lease_counts_from_before_the_poll_that_got_it() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let client = PullClient::new(&url, &"f".repeat(64)).unwrap();
-        let lease = lease();
-        let poll = Poll {
-            session: lease.session,
-            nonce: "e".repeat(64),
-            slot: lease.slot,
-            platform: lease.ticket.platform,
-            remote: false,
-        };
+        let poll = poll();
         let claimed = tokio::select! {
-            claimed = claim(&client, &poll) => claimed.unwrap(),
+            claimed = claim(&client, &poll, Moment::read) => claimed.unwrap(),
             _ = axum::serve(listener, app) => None,
         };
         let (_, claimed) = claimed.unwrap();
@@ -420,6 +413,33 @@ async fn a_lease_counts_from_before_the_poll_that_got_it() {
         let claimed = claimed.boot_ms.unwrap();
         assert!(claimed <= arrived[failures]);
         assert!(arrived[..failures].iter().all(|at| claimed >= *at));
+    }
+}
+
+#[tokio::test]
+async fn an_agent_that_cannot_read_its_clock_does_not_ask_for_a_job() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let client = PullClient::new(&url, &"f".repeat(64)).unwrap();
+    let poll = poll();
+    let unreadable = || Err(anyhow::anyhow!("no clock"));
+    let error = tokio::select! {
+        claimed = claim(&client, &poll, unreadable) => claimed.err().unwrap(),
+        _ = listener.accept() => panic!("the agent asked for a job"),
+    };
+    assert_eq!(error.to_string(), "no clock");
+    // The agent repeats only a request without an answer, so it ends here.
+    assert!(!unanswered(&error));
+}
+
+fn poll() -> Poll {
+    let lease = lease();
+    Poll {
+        session: lease.session,
+        nonce: "e".repeat(64),
+        slot: lease.slot,
+        platform: lease.ticket.platform,
+        remote: false,
     }
 }
 

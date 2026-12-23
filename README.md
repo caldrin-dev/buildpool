@@ -253,14 +253,22 @@ within 30 seconds.
 If the client of a job vanished, for example because its Mac lost the network,
 the engine may keep running that job's command after the lease has ended. On a
 worker with an engine per slot (`slot_resources`), the next job therefore starts
-nothing until its own session is the only one on the slot's engine. This holds
-for leased and controller-run jobs. The wait takes up to 2 minutes, counts as
-`connection_ms` and `queue_ms` and not against `--timeout`, and ends at once on
-a cancellation. A leased job that still finds an earlier session after that ends
-with outcome `infrastructure-error` and an error naming the slot. A
-controller-run job may give up earlier, when its time to connect is over, and
-tries another slot. A session that you open on such an engine by hand blocks the
-slot in the same way. Slots that share an engine are not checked.
+nothing until its own session is the only one on the slot's engine. The wait
+counts as `connection_ms` and `queue_ms`, not against `--timeout`, and ends at
+once on a cancellation.
+
+- A leased job waits up to 2 minutes. If the earlier session is still there, the
+  job ends with outcome `infrastructure-error` and an error naming the slot. The
+  controller does not take that slot out of use, so while the session stays, the
+  next leased jobs can get the slot and fail in the same way, one after another.
+- A controller-run job waits up to 15 seconds if it has another slot to try, and
+  otherwise up to 2 minutes. Then it tries another slot, or the same one again
+  after a pause, until its `--wait-seconds` run out and it ends with outcome
+  `queue_deadline`. With `--wait-seconds 0` it tries for about 42 seconds in
+  total. The time on a slot that it gave up shows only in `queue_ms`.
+
+A session that you open on such an engine by hand blocks the slot in the same
+way. Slots that share an engine are not checked.
 
 Pull jobs require supported snapshot filters. A foreground job needs its live
 submitter; a detached or keyed job does not.

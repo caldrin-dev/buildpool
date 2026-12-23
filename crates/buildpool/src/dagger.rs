@@ -254,6 +254,8 @@ impl Session {
             "_EXPERIMENTAL_DAGGER_RUNNER_HOST",
             "DAGGER_SESSION_PORT",
             "DAGGER_SESSION_TOKEN",
+            // Sessions that share an ID are one to an engine that lists them.
+            "DAGGER_SESSION_CLIENT_ID",
             RUN_PROXY_ENV,
         ] {
             command.env_remove(name);
