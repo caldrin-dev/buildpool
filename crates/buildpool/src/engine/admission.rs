@@ -368,9 +368,9 @@ impl Pool {
                     .then(|| attestation.context("egress signer missing"))
                     .transpose()?;
                 let session_start = Instant::now();
-                let mut session = Session::open(
+                let session = Session::open(
                     &self.dagger,
-                    &slot.worker,
+                    (&slot.worker, tunnel),
                     &job.source,
                     job_id,
                     attempt,
@@ -378,7 +378,6 @@ impl Pool {
                     self.source_files.as_ref().map(SourceFiles::client_state),
                 )
                 .await?;
-                session.keep(tunnel);
                 Ok::<_, anyhow::Error>((
                     session,
                     verify_proxy,

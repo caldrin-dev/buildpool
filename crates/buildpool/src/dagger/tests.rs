@@ -1,9 +1,11 @@
 use super::*;
+use crate::engine::fake::{self, Run};
 use axum::{Json, Router, response::IntoResponse, routing::post};
 use reqwest::{
     StatusCode,
     header::{HeaderMap, LOCATION},
 };
+use tokio::io::AsyncReadExt;
 
 const OUTER_SESSION: [&str; 3] = [
     "DAGGER_SESSION_PORT",
@@ -11,10 +13,87 @@ const OUTER_SESSION: [&str; 3] = [
     "DAGGER_SESSION_CLIENT_ID",
 ];
 
+/// Opens a session with the stand-in `dagger`, in the directory it is in, on a
+/// worker that is configured for `platform`.
+async fn open(dagger: &Path, platform: &str, tunnel: Option<Tunnel>) -> Result<Session> {
+    let worker = Worker {
+        name: "engine".into(),
+        provider: crate::Provider::Mac,
+        platform: platform.into(),
+        slots: 1.try_into().unwrap(),
+        engine: None,
+    };
+    let source = dagger.parent().unwrap();
+    let egress = JobEgress::default();
+    Session::open(dagger, (&worker, tunnel), source, "7", 1, egress, None).await
+}
+
+#[tokio::test]
+async fn the_tunnel_of_a_refused_session_outlives_its_close() {
+    let mut process = Command::new("sleep")
+        .arg("600")
+        .stdout(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut tunnel = process.stdout.take().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ended = dir.path().join("ended");
+    let api = fake::session_api(Run::Exits(0)).await;
+    // The close takes a while, in which it still needs the tunnel.
+    let dagger = fake::dagger(
+        dir.path(),
+        api,
+        &format!("sleep 0.3\n: >'{}'", ended.display()),
+    );
+    let opened = open(&dagger, "linux/arm64", Some(Tunnel::stand_in(process))).await;
+    let error = opened.err().unwrap().to_string();
+    assert!(error.contains("differs from engine platform"), "{error}");
+    // The pipe closes when the tunnel ends.
+    tunnel.read_to_end(&mut Vec::new()).await.unwrap();
+    assert!(ended.exists(), "the tunnel ended before the session");
+}
+
+#[tokio::test]
+async fn a_session_given_up_before_it_has_connected_closes_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let [started, given_up, closed] =
+        ["started", "given-up", "closed"].map(|name| dir.path().join(name));
+    let dagger = dir.path().join("dagger");
+    // It connects only after nobody waits for it any more.
+    fake::script(
+        &dagger,
+        &format!(
+            ": >'{}'\nwhile [ ! -e '{}' ]; do sleep 0.01; done\n\
+             echo '{{\"port\":1,\"session_token\":\"t\"}}'\nread -r _\n: >'{}'",
+            started.display(),
+            given_up.display(),
+            closed.display()
+        ),
+    );
+    tokio::select! {
+        _ = open(&dagger, "linux/amd64", None) => panic!("the session opened"),
+        () = appears(&started) => {}
+    }
+    std::fs::write(given_up, "").unwrap();
+    appears(&closed).await;
+}
+
+async fn appears(path: &Path) {
+    let wait = async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let limit = Duration::from_secs(30);
+    let found = tokio::time::timeout(limit, wait).await;
+    assert!(found.is_ok(), "waited in vain for {}", path.display());
+}
+
 /// Run by the next test in a process of its own, with a session's variables.
 #[tokio::test]
 async fn child_opens_a_session_inside_another_one() {
-    use crate::engine::fake::{self, Run};
     if std::env::var_os("TEST_OUTER_SESSION").is_none() {
         return;
     }
@@ -25,17 +104,7 @@ async fn child_opens_a_session_inside_another_one() {
     let seen = dir.path().join("environment");
     let api = fake::session_api(Run::Exits(0)).await;
     let dagger = fake::dagger(dir.path(), api, &format!("env >'{}'", seen.display()));
-    let worker = Worker {
-        name: "engine".into(),
-        provider: crate::Provider::Mac,
-        platform: "linux/amd64".into(),
-        slots: 1.try_into().unwrap(),
-        engine: None,
-    };
-    let egress = JobEgress::default();
-    let session = Session::open(&dagger, &worker, dir.path(), "7", 1, egress, None)
-        .await
-        .unwrap();
+    let session = open(&dagger, "linux/amd64", None).await.unwrap();
     session.shutdown().await.unwrap();
     let environment = std::fs::read_to_string(seen).unwrap();
     assert!(environment.contains("DAGGER_NO_NAG=1"), "{environment}");
@@ -212,7 +281,7 @@ slots=1"#,
             session_token: "test".into(),
         })
         .unwrap(),
-        process: Process::new(process),
+        process: Process::new(process, None, "7"),
         authorization,
     };
     let result = session

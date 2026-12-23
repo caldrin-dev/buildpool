@@ -19,10 +19,7 @@ use std::{
     process::Stdio,
     time::{Duration, Instant},
 };
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::Command,
-};
+use tokio::process::Command;
 
 mod logs;
 pub(crate) use logs::{LogTarget, retry_pause};
@@ -234,9 +231,11 @@ impl SessionClient {
 }
 
 impl Session {
+    /// `tunnel` is what `worker.engine` is reached through, if anything. It
+    /// stays open until the session has ended, also if this fails.
     pub(crate) async fn open(
         dagger: &Path,
-        worker: &Worker,
+        (worker, tunnel): (&Worker, Option<Tunnel>),
         source: &Path,
         job_id: &str,
         attempt: u16,
@@ -274,7 +273,7 @@ impl Session {
         if let Some(state) = stable_state {
             command.env("XDG_STATE_HOME", state);
         }
-        let mut process = command
+        let child = command
             .env("DAGGER_NO_NAG", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -282,27 +281,12 @@ impl Session {
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("starting {}", dagger.display()))?;
-        let mut stdout = BufReader::new(
-            process
-                .stdout
-                .take()
-                .context("opening Dagger session stdout")?,
-        );
-        let mut line = String::new();
-        ensure!(
-            stdout.read_line(&mut line).await? != 0,
-            "Dagger stopped before opening a session"
-        );
-        let connection: ConnectParams =
-            serde_json::from_str(&line).context("reading Dagger session connection parameters")?;
-        // Dagger writes the connection parameters once and keeps the session
-        // alive until stdin closes. Retain its stdout pipe for that lifetime.
-        process.stdout = Some(stdout.into_inner());
-        let client = SessionClient::new(&connection)?;
-
+        let mut process = Process::new(child, tunnel, job_id);
+        let connection: ConnectParams = serde_json::from_str(&process.connection().await?)
+            .context("reading Dagger session connection parameters")?;
         let session = Self {
-            client,
-            process: Process::new(process),
+            client: SessionClient::new(&connection)?,
+            process,
             authorization,
         };
         let actual: String = session
@@ -735,11 +719,6 @@ impl Session {
             source.display()
         );
         Ok(())
-    }
-
-    /// Keeps the tunnel to the engine open until the session has ended.
-    pub(crate) fn keep(&mut self, tunnel: Option<Tunnel>) {
-        self.process.keep(tunnel);
     }
 
     /// Closes the session before the caller frees the slot.
