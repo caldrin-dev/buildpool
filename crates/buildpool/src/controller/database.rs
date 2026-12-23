@@ -219,17 +219,23 @@ impl Database {
             );
             maintenance::check_startup_pause(&conn, pause)?;
         }
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        // On macOS a plain fsync leaves a commit in the drive's cache, where a power loss can
+        // undo it: a job that had started would look as if it had not, and run twice. This has
+        // no effect elsewhere.
+        conn.execute_batch(
+            "PRAGMA fullfsync=ON; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;",
+        )?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(version <= 3, "database uses a newer schema version");
-        conn.execute_batch(schema::SCHEMA)?;
-        conn.execute_batch(pull::SCHEMA)?;
-        pull::migrate(&conn)?;
-        conn.execute_batch(submission::SCHEMA)?;
-        conn.execute_batch(engine_faults::SCHEMA)?;
-        conn.execute_batch(super::fleet_runtime::SCHEMA)?;
-        conn.execute_batch(super::fleet_replacement::SCHEMA)?;
+        // One transaction: a commit costs milliseconds, and the schema has dozens of statements.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(schema::SCHEMA)?;
+        tx.execute_batch(pull::SCHEMA)?;
+        pull::migrate(&tx)?;
+        tx.execute_batch(submission::SCHEMA)?;
+        tx.execute_batch(engine_faults::SCHEMA)?;
+        tx.execute_batch(super::fleet_runtime::SCHEMA)?;
+        tx.execute_batch(super::fleet_replacement::SCHEMA)?;
         if version == 0 {
             tx.pragma_update(None, "user_version", 1)?;
         }
@@ -243,32 +249,7 @@ impl Database {
         )?;
         tx.execute("INSERT OR IGNORE INTO config_history(version,toml,created_ms) SELECT version,toml,?1 FROM config WHERE id=1", [timestamp_ms(now_ms())])?;
         pull::restart(&tx, now_ms(), pull::since_boot_ms()?)?;
-        let interrupted = {
-            let mut stmt = tx.prepare(&format!(
-                "SELECT id,status FROM jobs WHERE status IN ('scheduling','running','cancelling')
-                 AND id NOT IN ({})",
-                pull::LEASED
-            ))?;
-            stmt.query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for (id, previous) in interrupted {
-            if restart::requeue_in(&tx, id, "controller restarted")? {
-                continue;
-            }
-            let status = if previous == "cancelling" {
-                "cancelled"
-            } else {
-                "interrupted"
-            };
-            tx.execute(
-                "UPDATE jobs SET status=?1, finished_ms=?2,error='controller restarted' WHERE id=?3",
-                params![status, timestamp_ms(now_ms()), id],
-            )?;
-            event(&tx, id, status, &json!({"reason": "controller restarted"}))?;
-        }
+        restart::recover(&tx)?;
         // The prior process ran every other job itself, so those executions are
         // abandoned and their status is uncertain: a trigger makes a paused
         // worker under runtime rollout require a drain verification.

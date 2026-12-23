@@ -143,3 +143,67 @@ fn a_requeued_job_can_no_longer_start() {
     assert!(db.waiting(id).is_err());
     assert!(!db.requeue(id).unwrap());
 }
+
+#[test]
+fn a_job_whose_controller_keeps_crashing_while_it_waits_is_interrupted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(dir.path());
+    let (id, next) = (enqueue(&db), enqueue(&db));
+    // Planned stops do not count, however many there are.
+    for _ in 0..=MAX_REQUEUES {
+        assert_eq!(db.claim().unwrap().unwrap().id, id);
+        assert!(db.requeue(id).unwrap());
+        drop(db);
+        db = open(dir.path());
+    }
+    for _ in 0..MAX_REQUEUES {
+        assert_eq!(db.claim().unwrap().unwrap().id, id);
+        drop(db);
+        db = open(dir.path());
+        assert_eq!(db.job(id).unwrap().unwrap().status, "queued");
+    }
+    assert_eq!(db.claim().unwrap().unwrap().id, id);
+    drop(db);
+
+    let db = open(dir.path());
+    let job = db.job(id).unwrap().unwrap();
+    assert_eq!(job.status, "interrupted");
+    assert!(job.finished_ms.is_some());
+    let error = job.error.unwrap();
+    assert!(error.contains("crashed or was killed 6 times"), "{error}");
+    let last = db.changes(id, 0).unwrap().pop().unwrap();
+    assert_eq!(last.data, json!({"reason": error}));
+    assert_eq!(db.claim().unwrap().unwrap().id, next);
+}
+
+#[test]
+fn a_job_that_started_after_many_crashes_ends_like_any_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(dir.path());
+    let id = enqueue(&db);
+    for _ in 0..MAX_REQUEUES {
+        db.claim().unwrap().unwrap();
+        drop(db);
+        db = open(dir.path());
+    }
+    db.claim().unwrap().unwrap();
+    start(&db, id);
+    db.waiting(id).unwrap();
+    drop(db);
+    let job = open(dir.path()).job(id).unwrap().unwrap();
+    assert_eq!(job.status, "interrupted");
+    assert_eq!(job.error.as_deref(), Some("controller restarted"));
+}
+
+#[test]
+fn a_commit_reaches_the_disk_and_not_only_its_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = open(dir.path())
+        .read(|conn| {
+            let setting = |name| conn.pragma_query_value(None, name, |row| row.get::<_, i64>(0));
+            Ok((setting("synchronous")?, setting("fullfsync")?))
+        })
+        .unwrap();
+    // FULL, which syncs the WAL at every commit, and with F_FULLFSYNC where there is one.
+    assert_eq!(settings, (2, 1));
+}

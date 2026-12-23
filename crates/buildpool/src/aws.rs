@@ -219,11 +219,14 @@ impl Aws {
         let timeouts = TimeoutConfig::builder()
             .operation_timeout(Duration::from_secs(12))
             .build();
-        let sdk = sdk::load(&config.region, config.profile.as_deref(), Some(timeouts)).await;
+        Self::new(&sdk::load(&config.region, config.profile.as_deref(), Some(timeouts)).await)
+    }
+
+    pub(crate) fn new(sdk: &aws_config::SdkConfig) -> Self {
         Self {
-            ec2: aws_sdk_ec2::Client::new(&sdk),
-            scaling: aws_sdk_autoscaling::Client::new(&sdk),
-            sqs: aws_sdk_sqs::Client::new(&sdk),
+            ec2: aws_sdk_ec2::Client::new(sdk),
+            scaling: aws_sdk_autoscaling::Client::new(sdk),
+            sqs: aws_sdk_sqs::Client::new(sdk),
         }
     }
 
