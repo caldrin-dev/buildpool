@@ -8,9 +8,9 @@ use buildpool::{
         pull::PullClient,
     },
 };
-use std::{path::Path, pin::pin, sync::OnceLock, time::Duration};
+use std::{future::poll_fn, path::Path, pin::pin, sync::OnceLock, task::Poll, time::Duration};
 use tokio::{
-    signal::unix::{SignalKind, signal},
+    signal::unix::{Signal, SignalKind, signal},
     time::timeout,
 };
 
@@ -24,15 +24,33 @@ pub(super) fn submitter(url: Option<&str>) -> Result<PullClient> {
     client(url, "BUILDPOOL_SUBMIT_TOKEN")
 }
 
+/// The signals that end a command which must clean up first.
+const SHUTDOWN: &[SignalKind] = &[SignalKind::interrupt(), SignalKind::terminate()];
+
+struct Signals(Vec<Signal>);
+
+impl Signals {
+    fn new(kinds: &[SignalKind]) -> Result<Self> {
+        let signals: Result<_, _> = kinds.iter().map(|kind| signal(*kind)).collect();
+        Ok(Self(signals?))
+    }
+
+    /// Waits for the next one of any kind.
+    async fn next(&mut self) {
+        poll_fn(|cx| {
+            if self.0.iter_mut().any(|one| one.poll_recv(cx).is_ready()) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+}
+
 pub(super) fn shutdown() -> Result<impl Future<Output = ()>> {
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    Ok(async move {
-        tokio::select! {
-            _ = interrupt.recv() => (),
-            _ = terminate.recv() => (),
-        }
-    })
+    let mut signals = Signals::new(SHUTDOWN)?;
+    Ok(async move { signals.next().await })
 }
 
 /// How long a cancellation may take before the user learns how to skip it.
@@ -40,29 +58,28 @@ const CANCEL_NOTICE: Duration = Duration::from_secs(2);
 
 /// The first interruption, which cancels the job, and one after the notice, for
 /// a user who does not wait until the controller has answered the cancellation.
-fn interruptions() -> Result<(impl Future<Output = ()>, impl Future<Output = ()>)> {
-    let first = shutdown()?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
+pub(super) fn interruptions(
+    kinds: &[SignalKind],
+) -> Result<(
+    impl Future<Output = ()> + use<>,
+    impl Future<Output = ()> + use<>,
+)> {
+    let mut stop = Signals::new(kinds)?;
+    let first = async move { stop.next().await };
+    let mut signals = Signals::new(kinds)?;
     let second = async move {
-        let mut next = async || {
-            tokio::select! {
-                _ = interrupt.recv() => (),
-                _ = terminate.recv() => (),
-            }
-        };
-        next().await;
+        signals.next().await;
         // One interruption may arrive twice, from the terminal and from a
         // parent process. That must not cut the cancellation short.
         let repeated = async {
             loop {
-                next().await;
+                signals.next().await;
             }
         };
         let _: Result<(), _> = timeout(CANCEL_NOTICE, repeated).await;
         // The job may also have ended by itself, and its result be on its way.
         eprintln!("buildpool: still waiting for the job to end; interrupt again to leave at once");
-        next().await;
+        signals.next().await;
     };
     Ok((first, second))
 }
@@ -89,7 +106,7 @@ pub(super) async fn run(
     }
     // Listen before submitting, so an interrupt during submission still
     // cancels the job this process owns.
-    let (stop, leave) = interruptions()?;
+    let (stop, leave) = interruptions(SHUTDOWN)?;
     let number = OnceLock::new();
     let ended = async {
         match &how.key {

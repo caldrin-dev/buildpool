@@ -2,26 +2,33 @@
 //!
 //! A controller that restarts keeps the leases of running jobs, and an agent
 //! keeps its job going meanwhile. The submitter must be as patient, because a
-//! foreground job ends with it.
-use super::super::pull::{LEASE_MS, LocalStatus, LocalTicket, PullClient, not_found, unanswered};
+//! foreground job ends with it. The commands for jobs that the controller runs
+//! itself wait as long, so an outage looks the same to every caller.
+use super::super::{
+    Client, JobView, LogPage, Submission,
+    pull::{LEASE_MS, LocalStatus, LocalTicket, PullClient, REQUEST_LIMIT, not_found, unanswered},
+};
 use super::engine_gate::Sink;
+use crate::JobResult;
 use anyhow::{Context, Result};
 use std::{
     sync::{Mutex, PoisonError},
     time::Duration,
 };
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 
 #[cfg(test)]
 mod tests;
 
-/// How long the controller may stay away before a submitter gives up.
+/// How long the controller may stay away before a submitter gives up, from the
+/// start of the first request that got no answer.
 ///
 /// An agent that gets no answer has stopped its job, and stopped reporting its
 /// end, one lease period after its last accepted renewal. The second period
 /// covers what the submitter cannot see: that renewal may have been accepted
-/// after the submitter's first failed request, and the agent's last report may
-/// still wait for its answer. After that, no job that ran when the outage
+/// while the submitter's first failed request was open, which is
+/// [`REQUEST_LIMIT`] at most for a pull job, and the agent's last report may
+/// wait as long for its answer. After that, no job that ran when the outage
 /// began can still end with a result.
 pub(super) const OUTAGE_LIMIT: Duration = Duration::from_millis(2 * LEASE_MS);
 
@@ -31,26 +38,51 @@ const FIRST_PAUSE: Duration = Duration::from_millis(250);
 pub(super) const LONGEST_PAUSE: Duration = Duration::from_secs(1);
 
 struct Silence {
-    /// When the first request of the current outage failed.
+    /// When the first request that failed in the current outage began.
     since: Option<Instant>,
     log: Sink,
 }
 
-pub(super) struct Link<'a> {
-    client: &'a PullClient,
+/// A client whose requests are repeated for up to 60 seconds while the
+/// controller does not answer or fails. It tells on standard error when an
+/// outage begins and ends. A refusal ends a request at once.
+pub struct Link<'a, C = PullClient> {
+    client: &'a C,
     silence: Mutex<Silence>,
 }
 
-impl<'a> Link<'a> {
-    pub(super) fn new(client: &'a PullClient) -> Self {
-        Self::with_sink(client, Box::new(|line| eprintln!("{line}")))
+/// The requests about jobs that the controller runs itself.
+impl Link<'_, Client> {
+    /// See [`Client::supports_submission_replay`].
+    pub async fn supports_submission_replay(&self) -> Result<bool> {
+        self.ask(|| self.client.supports_submission_replay()).await
     }
 
-    fn with_sink(client: &'a PullClient, log: Sink) -> Self {
-        let silence = Mutex::new(Silence { since: None, log });
-        Self { client, silence }
+    /// See [`Client::submit_with_key`]. The key makes repeating it safe.
+    pub async fn submit_with_key(&self, job: &Submission, key: &str) -> Result<JobView> {
+        self.ask(|| self.client.submit_with_key(job, key)).await
     }
 
+    pub async fn job(&self, id: i64) -> Result<JobView> {
+        self.ask(|| self.client.job(id)).await
+    }
+
+    /// The entries after a cursor. A page arrives whole or not at all, so
+    /// repeating the request neither loses nor repeats an entry.
+    pub async fn logs(&self, id: i64, after: i64) -> Result<LogPage> {
+        self.ask(|| self.client.logs(id, after)).await
+    }
+
+    pub async fn result(&self, id: i64) -> Result<JobResult> {
+        self.ask(|| self.client.result(id)).await
+    }
+
+    pub async fn cancel(&self, id: i64) -> Result<JobView> {
+        self.ask(|| self.client.cancel(id)).await
+    }
+}
+
+impl Link<'_> {
     /// Queues the ticket and returns its job number. Repeating it is safe: the
     /// controller stores one job per ticket handle, before it answers.
     pub(super) async fn submit(&self, ticket: &LocalTicket) -> Result<i64> {
@@ -99,25 +131,46 @@ impl<'a> Link<'a> {
         ));
         Ok(())
     }
+}
+
+impl<'a, C> Link<'a, C> {
+    pub fn new(client: &'a C) -> Self {
+        Self::with_sink(client, Box::new(|line| eprintln!("{line}")))
+    }
+
+    fn with_sink(client: &'a C, log: Sink) -> Self {
+        let silence = Mutex::new(Silence { since: None, log });
+        Self { client, silence }
+    }
 
     /// Repeats `request` until the controller answers it, if only to refuse
-    /// it, or has been away for [`OUTAGE_LIMIT`]. An outage counts across
-    /// requests, so once it is over the limit each one is tried only once.
+    /// it, or has been away for [`OUTAGE_LIMIT`]. No try is left open past that,
+    /// except that the first one gets at least [`REQUEST_LIMIT`]: a cancel sent
+    /// late in an outage still reaches a controller that is just back. An outage
+    /// counts across requests, so once it is over the limit each one is tried
+    /// only once.
     async fn ask<T, F>(&self, request: impl Fn() -> F) -> Result<T>
     where
         F: Future<Output = Result<T>>,
     {
         let mut pause = FIRST_PAUSE;
+        let mut least = REQUEST_LIMIT;
         loop {
-            let error = match request().await {
-                Err(error) if unanswered(&error) => error,
-                answer => {
+            let started = Instant::now();
+            let limit = self.left().max(least);
+            least = Duration::ZERO;
+            let answer = timeout(limit, request()).await;
+            let error = match answer.context("waiting for its reply") {
+                Ok(Err(error)) if unanswered(&error) => error,
+                Ok(answer) => {
                     self.answered();
                     return answer;
                 }
+                Err(cut_short) => cut_short,
             };
-            let left = OUTAGE_LIMIT.saturating_sub(self.failed(&error));
-            if left.is_zero() {
+            self.failed(started, &error);
+            sleep(pause.min(self.left())).await;
+            if self.left().is_zero() {
                 return Err(error).with_context(|| {
                     format!(
                         "the controller did not answer for {} seconds",
@@ -125,23 +178,27 @@ impl<'a> Link<'a> {
                     )
                 });
             }
-            sleep(pause.min(left)).await;
             pause = LONGEST_PAUSE.min(pause * 2);
         }
     }
 
-    /// Notes a request without an answer and returns how long the outage has
-    /// lasted.
-    fn failed(&self, error: &anyhow::Error) -> Duration {
+    /// How long the current outage, or one that begins now, may still last.
+    fn left(&self) -> Duration {
+        let silence = self.silence.lock().unwrap_or_else(PoisonError::into_inner);
+        let lasted = silence.since.map(|since| since.elapsed());
+        OUTAGE_LIMIT.saturating_sub(lasted.unwrap_or_default())
+    }
+
+    /// Notes that a request which `started` then got no answer.
+    fn failed(&self, started: Instant, error: &anyhow::Error) {
         let mut silence = self.silence.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(since) = silence.since {
-            return since.elapsed();
+        if silence.since.is_some() {
+            return;
         }
-        silence.since = Some(Instant::now());
+        silence.since = Some(started);
         (silence.log)(&format!(
             "buildpool: the controller does not answer, retrying: {error:#}"
         ));
-        Duration::ZERO
     }
 
     fn answered(&self) {

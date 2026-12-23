@@ -22,8 +22,8 @@ const MAX_RESULT: u64 = 16 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 1024 * 1024;
 
 /// How long an entry stays unbound at most, beyond its job's queue deadline.
-/// A submission may be repeated for a whole outage. That time counts from the
-/// end of its first request, and the last one may start just before it is over.
+/// A submission may be repeated for a whole outage. The submitter then asks once
+/// for the job's state before it binds the number, and the rest is a margin.
 const BINDING_GRACE: Duration = OUTAGE_LIMIT.saturating_add(REQUEST_LIMIT.saturating_mul(2));
 
 pub(super) struct Pending {

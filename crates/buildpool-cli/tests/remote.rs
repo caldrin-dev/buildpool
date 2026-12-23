@@ -1,0 +1,215 @@
+//! Jobs that the controller runs itself, while it is away.
+use std::{
+    io::{BufRead, BufReader},
+    process::{Command, Stdio},
+    sync::mpsc,
+};
+
+mod common;
+#[path = "common/controller.rs"]
+mod controller;
+use controller::{Answer, controller, interrupt, read_until};
+
+const AWAY: &str = "does not answer, retrying";
+const BACK: &str = "buildpool: the controller answers again";
+const WAITING: &str = "still waiting for the job to end; interrupt again to leave at once";
+const RUNNING: &str = r#"{"id":5,"status":"running","config_version":1,"submitted_ms":1}"#;
+const LOST: &str = r#"{"id":5,"status":"failed","config_version":1,"submitted_ms":1,
+    "error":"the worker was lost"}"#;
+const CANCELLED: &str = r#"{"id":5,"status":"cancelled","config_version":1,"submitted_ms":1}"#;
+
+fn buildpool(server: &str, options: &[&str]) -> Command {
+    let mut command = common::buildpool();
+    command
+        .env("BUILDPOOL_API_TOKEN", "token")
+        .args(["--server", server])
+        .args(options)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+/// Each way to lose an answer, in the middle of the log and at its end. The
+/// next request has the cursor of the last line printed.
+#[test]
+fn followed_logs_go_on_after_each_outage_and_repeat_nothing() {
+    for json in [false, true] {
+        let (back, away) = mpsc::channel();
+        drop(back);
+        let server = controller(vec![
+            Answer::At(
+                "GET /v1/jobs/5/logs?after=0",
+                r#"{"entries":[{"cursor":3,"attempt":1,"stream":"stdout","text":"one\n"},
+                    {"cursor":8,"attempt":1,"stream":"stdout","text":"two\n"}],
+                    "status":"running","complete":false}"#,
+            ),
+            Answer::Broken,
+            Answer::Lost,
+            Answer::Away(away),
+            Answer::At(
+                "GET /v1/jobs/5/logs?after=8",
+                r#"{"entries":[{"cursor":9,"attempt":1,"stream":"stdout","text":"three\n"}],
+                    "status":"running","complete":false}"#,
+            ),
+            Answer::Broken,
+            Answer::At(
+                "GET /v1/jobs/5/logs?after=9",
+                r#"{"entries":[],"status":"failed","complete":true}"#,
+            ),
+            Answer::Lost,
+            Answer::At("GET /v1/jobs/5", LOST),
+        ]);
+        let mut follow = buildpool(&server, &["logs", "--follow", "5"]);
+        if json {
+            follow.arg("--json");
+        }
+        let output = follow.output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let printed: Vec<_> = output.stdout.lines().map(Result::unwrap).collect();
+        let expected = if json {
+            [(3, "one"), (8, "two"), (9, "three")].map(|(cursor, text)| {
+                format!(r#"{{"cursor":{cursor},"attempt":1,"stream":"stdout","text":"{text}\n"}}"#)
+            })
+        } else {
+            ["one", "two", "three"].map(str::to_owned)
+        };
+        assert_eq!(printed, expected);
+        let told: Vec<_> = output.stderr.lines().map(Result::unwrap).collect();
+        assert_eq!(told.len(), 7, "{told:?}");
+        for outage in told[..6].chunks(2) {
+            assert!(outage[0].contains(AWAY), "{told:?}");
+            assert_eq!(outage[1], BACK);
+        }
+        assert_eq!(told[6], "the worker was lost");
+    }
+}
+
+/// What the controller did answer is no outage, whether it refuses the request
+/// or its reply makes no sense.
+#[test]
+fn an_answer_ends_followed_logs_at_once() {
+    for (answer, expected) in [
+        (Answer::Unknown, "404 Not Found"),
+        (Answer::Json("{}"), "reading the reply"),
+    ] {
+        let server = controller(vec![answer]);
+        let output = buildpool(&server, &["logs", "--follow", "5"]).output();
+        let output = output.unwrap();
+        assert_eq!(output.status.code(), Some(125), "{output:?}");
+        let told = String::from_utf8_lossy(&output.stderr);
+        assert!(told.contains(expected) && !told.contains(AWAY), "{told}");
+    }
+}
+
+/// The lines read before an error are from the middle of the log. `--failed`
+/// does not show them as the last ones of the job.
+#[test]
+fn logs_of_a_failed_job_that_break_off_show_no_last_lines() {
+    let entry = r#"{"cursor":N,"attempt":1,"stream":"stdout","text":"a line\n"}"#;
+    // A full page, after which also a reader that does not follow goes on.
+    let entries: Vec<_> = (1..=64)
+        .map(|cursor| entry.replace('N', &cursor.to_string()))
+        .collect();
+    let page = format!(
+        r#"{{"entries":[{}],"status":"failed","complete":false}}"#,
+        entries.join(",")
+    );
+    let page: &str = page.leak();
+    for options in [
+        &["logs", "--failed", "5"][..],
+        &["logs", "--failed", "--follow", "5"],
+    ] {
+        let server = controller(vec![
+            Answer::At("GET /v1/jobs/5/logs?after=0", page),
+            Answer::Unknown,
+        ]);
+        let output = buildpool(&server, options).output().unwrap();
+        assert_eq!(output.status.code(), Some(125), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
+}
+
+/// The controller may have stored the job before its answer was lost. Only the
+/// same key, which the scripted controller checks, finds that job again.
+#[test]
+fn a_submission_without_an_answer_is_repeated_with_its_key() {
+    for (options, first) in [
+        (&[][..], Some(Answer::At("GET /v1/submissions", "true"))),
+        (&["--idempotency-key", "build-1"], None),
+    ] {
+        let mut answers: Vec<_> = first.into_iter().collect();
+        answers.extend([
+            Answer::Lost,
+            Answer::Broken,
+            Answer::At("POST /v1/submissions/workspace", RUNNING),
+        ]);
+        let mut run = buildpool(&controller(answers), &["run", "--detach"]);
+        run.args(options);
+        let output = run.args(["--image", "alpine:3.22", "--", "true"]).output();
+        let output = output.unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(output.stdout, b"5\n");
+        let told: Vec<_> = output.stderr.lines().map(Result::unwrap).collect();
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[0].contains(AWAY), "{told:?}");
+        assert_eq!(told[1], BACK);
+    }
+}
+
+/// Starts job 5, which runs until the controller gives these further answers.
+fn run(answers: Vec<Answer>) -> Command {
+    let mut all = vec![
+        Answer::At("GET /v1/submissions", "true"),
+        Answer::At("POST /v1/submissions/workspace", RUNNING),
+        Answer::At("GET /v1/jobs/5", RUNNING),
+    ];
+    all.extend(answers);
+    buildpool(
+        &controller(all),
+        &["run", "--image", "alpine:3.22", "--", "true"],
+    )
+}
+
+#[test]
+fn a_second_interruption_leaves_a_controller_that_is_away() {
+    let mut run = run(Vec::new()).spawn().unwrap();
+    let mut lines = BufReader::new(run.stderr.take().unwrap()).lines();
+    let mut seen = Vec::new();
+    for expected in [AWAY, WAITING] {
+        read_until(&mut lines, expected, &mut seen);
+        interrupt(&run);
+    }
+    seen.extend(lines.map(Result::unwrap));
+    assert_eq!(run.wait().unwrap().code(), Some(130), "{seen:?}");
+    let told = seen.iter().filter(|line| line.contains(AWAY));
+    assert_eq!(told.count(), 1, "{seen:?}");
+    let last = "left before the end of the job was confirmed; job 5 may still run";
+    assert!(seen.last().unwrap().ends_with(last), "{seen:?}");
+}
+
+/// The cancellation is repeated until the controller is back. If it refuses
+/// the request then, the exit code is not the one of a cancelled job.
+#[test]
+fn an_interruption_during_an_outage_cancels_the_job_after_it() {
+    for (answer, code) in [
+        (Answer::At("DELETE /v1/jobs/5", CANCELLED), 130),
+        (Answer::Unknown, 125),
+    ] {
+        let (back, away) = mpsc::channel();
+        let mut run = run(vec![Answer::Away(away), Answer::Broken, answer]);
+        let mut run = run.spawn().unwrap();
+        let mut lines = BufReader::new(run.stderr.take().unwrap()).lines();
+        let mut seen = Vec::new();
+        read_until(&mut lines, AWAY, &mut seen);
+        interrupt(&run);
+        // From here on only the cancellation is asked for.
+        read_until(&mut lines, WAITING, &mut seen);
+        drop(back);
+        seen.extend(lines.map(Result::unwrap));
+        assert_eq!(run.wait().unwrap().code(), Some(code), "{seen:?}");
+        assert!(seen.iter().any(|line| line == BACK), "{seen:?}");
+        let named = "job 5 was not cancelled and may still run";
+        let warned = seen.last().unwrap().contains(named);
+        assert_eq!(warned, code == 125, "{seen:?}");
+    }
+}
