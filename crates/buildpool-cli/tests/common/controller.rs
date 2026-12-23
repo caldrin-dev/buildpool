@@ -1,7 +1,7 @@
 //! A scripted controller, and what a user of a command sees and does meanwhile.
 use std::{
     io::{BufRead, BufReader, Lines, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{Ipv4Addr, TcpListener, TcpStream},
     process::{Child, Command},
     sync::mpsc::{Receiver, Sender, TryRecvError},
     thread,
@@ -74,9 +74,12 @@ fn accept(listener: &TcpListener, last: &mut Request) -> TcpStream {
     stream
 }
 
-/// A controller that gives one answer per connection, and then is gone.
+/// A controller that gives one answer per connection, and then is gone: it
+/// closes each further connection without reading it. It keeps its port until
+/// the test process ends, because a client that still asks for this controller
+/// would otherwise reach the one of another test.
 pub fn controller(answers: Vec<Answer>) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     thread::spawn(move || {
         let mut kept = None;
@@ -111,6 +114,9 @@ pub fn controller(answers: Vec<Answer>) -> String {
                 }
             };
             reply(stream, status, body);
+        }
+        for stream in listener.incoming() {
+            drop(stream);
         }
     });
     url
