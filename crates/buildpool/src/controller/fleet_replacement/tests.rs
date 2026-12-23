@@ -7,7 +7,7 @@ use crate::{
     fleet::{RECONCILE_GATE, dispatch_replacement},
     slots::Slots,
 };
-use std::{cell::Cell, num::NonZeroU32};
+use std::{cell::Cell, num::NonZeroU32, time::Duration};
 
 const GROUP: &str = "codex-test-fleet";
 const OLD: &str = "1111111111111111111111111111111111111111111111111111111111111111";
@@ -393,6 +393,34 @@ async fn stale_spare_observation_cannot_start_an_aws_retirement_bp_dwb_3_7() {
     .await
     .unwrap();
     assert_eq!(calls.get(), 1);
+}
+
+#[tokio::test]
+async fn a_rejection_during_a_short_database_lock_is_not_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fleet.sqlite");
+    let database = Database::open(&path, CONFIG).unwrap();
+    request_retirement(&database, &group(), NonZeroU32::new(7).unwrap());
+    let retirement = || {
+        let replacement = database.fleet_replacement(GROUP, &group()).unwrap();
+        replacement.retirement.unwrap()
+    };
+    let intent = retirement();
+    let slots = Slots::Sqlite(database.clone());
+    let _reconcile = slots.exclusive(RECONCILE_GATE).unwrap().unwrap();
+    dispatch_replacement(&slots, GROUP, 3, &intent, async { Ok(group()) }, async {
+        let other = rusqlite::Connection::open(&path)?;
+        other.execute_batch("BEGIN IMMEDIATE")?;
+        std::thread::spawn(move || {
+            // Longer than one write waits.
+            std::thread::sleep(Duration::from_secs(2));
+            drop(other);
+        });
+        Ok(RetirementRequestOutcome::Rejected)
+    })
+    .await
+    .unwrap();
+    assert!(retirement().definitively_rejected);
 }
 
 #[tokio::test]

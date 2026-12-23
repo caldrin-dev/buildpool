@@ -103,9 +103,12 @@ async fn a_lockout_that_ends_while_the_controller_stops_costs_no_job_its_orderly
     let app = state(dir.path(), fake::dagger(dir.path(), api, &closing));
     let (controller, runs, waits) = run_and_wait(&app, dir.path(), &running).await;
 
-    let other = lock(&app);
     let db = app.database.direct();
+    assert!(db.gate("refused").unwrap());
+    let other = lock(&app);
     until("the lockout", || db.locked_out()).await;
+    // The scheduler repeats no release during the lock, and none once it stops.
+    db.release_gate("refused").unwrap_err();
     app.shutdown.cancel();
     // The command does not wait for the database to be stopped.
     until("the end of the session", || closed.exists()).await;
@@ -114,6 +117,9 @@ async fn a_lockout_that_ends_while_the_controller_stops_costs_no_job_its_orderly
     drop(other);
     stop(app.clone(), controller).await;
 
+    // Taken anew, so it was free.
+    assert!(db.gate("refused").unwrap());
+    assert_eq!(db.maintenance().unwrap().leases, 0);
     let ended = job(&app, runs);
     assert_eq!(ended.status, "interrupted");
     assert_eq!(ended.error.as_deref(), Some("controller shutting down"));

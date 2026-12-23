@@ -38,10 +38,12 @@ mod timings_tests;
 
 /// How long a statement waits for another connection's lock. A backup replicator such as
 /// Litestream briefly takes the write lock to checkpoint the WAL; that must not fail admission.
-/// Other database work queues behind the mutex while a statement waits, and a pull worker
-/// gives up on a renewal after its 5-second request timeout, so stay below that.
-/// [`lockout`] says what happens when a statement has waited this long.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(4);
+/// Other database work queues behind the mutex while a statement waits. So does the thread that
+/// runs all jobs, which then reads no output and notices no cancellation. [`lockout`] says what
+/// happens when a statement has waited this long.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(1);
+/// The same while the database is opened, when nothing else needs it yet.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub(crate) struct Claimed {
     pub id: i64,
@@ -226,7 +228,7 @@ impl Database {
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.busy_timeout(OPEN_TIMEOUT)?;
         if let Some(pause) = pause {
             let metadata = path.metadata()?;
             ensure!(
@@ -275,6 +277,7 @@ impl Database {
             pull::LEASED
         ))?;
         tx.commit()?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         Ok(Self(Arc::new(Inner {
             connection: Mutex::new(conn),
             unreleased: Mutex::default(),

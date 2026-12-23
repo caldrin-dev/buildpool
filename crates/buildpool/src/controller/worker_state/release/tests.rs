@@ -57,7 +57,7 @@ impl Scene {
     /// Whether a repeat `after` the start was tried, and then whether it succeeded.
     fn repeat(&self, after: Duration) -> Option<bool> {
         self.db
-            .repeat_releases(self.start + after)
+            .repeat_releases(Some(self.start + after))
             .map(|released| released.is_ok())
     }
 
@@ -115,6 +115,20 @@ fn a_database_that_stays_locked_is_tried_once_for_all_releases_and_then_after_a_
     assert_eq!(scene.repeat(hour * 2), Some(true));
     assert!(scene.slot().is_some());
     assert!(scene.pool.exclusive("other").unwrap().is_some());
+}
+
+#[test]
+fn a_stopping_controller_repeats_a_release_without_the_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let scene = Scene::open(dir.path());
+    let slot = scene.slot().unwrap();
+    scene.locked(|| {
+        drop(slot);
+        assert_eq!(scene.repeat(Duration::ZERO), Some(false));
+    });
+    assert_eq!(scene.repeat(Duration::ZERO), None);
+    scene.db.repeat_releases(None).unwrap().unwrap();
+    assert!(scene.slot().is_some());
 }
 
 /// SQLite is not known to report an error for a release that it committed. If it ever does,

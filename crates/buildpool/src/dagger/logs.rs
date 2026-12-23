@@ -19,9 +19,8 @@ const RETRY_LIMIT: Duration = Duration::from_secs(30);
 const STREAMS: [&str; 2] = ["stdout", "stderr"];
 
 /// The pause after a write that failed after `took`: [`BATCH_WINDOW`], doubled
-/// with each further failure. A write to a locked database holds up all jobs
-/// for seconds before it fails, so the pause is also at least eight times as
-/// long as the failed try.
+/// with each further failure. A write holds up all jobs until it fails, so the
+/// pause is also at least eight times as long as the failed try.
 pub(crate) fn retry_pause(previous: Option<Duration>, took: Duration) -> Duration {
     previous
         .map_or(BATCH_WINDOW, |pause| pause * 2)
