@@ -121,7 +121,6 @@ impl Database {
         });
         if released.is_ok() {
             *unreleased = Unreleased::default();
-            self.notify().notify_waiters();
         } else {
             let took = started.elapsed();
             let pause = retry_pause(unreleased.retry.map(|(_, pause)| pause), took);
