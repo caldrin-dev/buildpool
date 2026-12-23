@@ -105,6 +105,43 @@ pub struct Completion {
     /// parameter.
     #[serde(skip)]
     pub engine: Option<super::EngineFault>,
+    /// Why the agent ended the job before it had a result. Sent as the query
+    /// parameter `ended`, for the same reason as `engine`. The controller reads
+    /// it only without an exit code and an engine fault: those say more.
+    #[serde(skip)]
+    pub cut: Option<Cut>,
+}
+
+/// Why an agent ended a job that had no result yet and did not fail by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+    /// The submitter that the job belongs to is gone.
+    Abandoned,
+}
+
+#[cfg(feature = "engine")]
+impl Cut {
+    /// The name used on the wire.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Abandoned => "abandoned",
+        }
+    }
+
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        [Self::Abandoned].into_iter().find(|cut| cut.name() == name)
+    }
+
+    /// The status, the outcome and the reason that the controller records.
+    pub(super) const fn recorded(self) -> (&'static str, crate::Outcome, &'static str) {
+        match self {
+            Self::Abandoned => (
+                "cancelled",
+                crate::Outcome::Cancelled,
+                "the submitter left before the job ended",
+            ),
+        }
+    }
 }
 
 /// A local job's state with how the controller ended it. Served by
@@ -378,9 +415,11 @@ impl PullClient {
     }
 
     pub async fn complete(&self, completion: &Completion) -> Result<bool> {
-        let path = match completion.engine {
-            None => "/v1/worker/complete".into(),
-            Some(fault) => format!("/v1/worker/complete?engine={}", fault.name()),
+        let path = "/v1/worker/complete";
+        let path = match (completion.engine, completion.cut) {
+            (None, None) => path.into(),
+            (Some(fault), _) => format!("{path}?engine={}", fault.name()),
+            (None, Some(cut)) => format!("{path}?ended={}", cut.name()),
         };
         self.post(&path, completion).await
     }

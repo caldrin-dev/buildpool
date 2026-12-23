@@ -1,12 +1,12 @@
 //! Outbound Studio worker and paired foreground submitter.
 use super::{
     Submission,
-    pull::{Completion, Lease, LocalTicket, Poll, PullClient, REQUEST_LIMIT, unanswered},
+    pull::{Completion, Cut, Lease, LocalTicket, Poll, PullClient, REQUEST_LIMIT, unanswered},
 };
 use crate::{
     ContainerSource, JobResult, Pool, Provider, Worker,
     egress::LEASED_SETUP,
-    ended::{Unclosed, engine_fault_of, timing_of},
+    ended::{Unclosed, engine_fault_of, outcome_of, timing_of},
     engine::Placement,
     log::Failures,
     queue::Ticket,
@@ -469,12 +469,23 @@ async fn assigned(
     let engine = result
         .as_ref()
         .and_then(|result| engine_fault_of(result.as_ref().err()?));
+    // An execution that failed by itself carries its outcome. Any other error
+    // may only follow from the submitter's private files being gone.
+    let settled = result.as_ref().is_some_and(|result| match result {
+        Ok(_) => true,
+        Err(error) => outcome_of(error).is_some(),
+    });
+    // A detached or keyed job outlives its submitter. One that expired before
+    // it had its number failed, and a cancelled job would keep its key.
+    let foreground = spool::durable(&dir).is_none();
+    let cut = (!settled && foreground && !spool::alive(&dir)).then_some(Cut::Abandoned);
     let result = result.and_then(Result::ok);
     let completion = Completion {
         lease: lease.clone(),
         exit_code: result.as_ref().map(|result| result.exit_code),
         timing,
         engine,
+        cut,
     };
     if hold.complete(&completion, stopping).await? && staged {
         receipt(&dir, completion.exit_code)?;

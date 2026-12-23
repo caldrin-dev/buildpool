@@ -90,6 +90,7 @@ fn a_normal_completion_needs_no_drain_verification_under_rollout() {
         exit_code: Some(0),
         timing: Timing::default(),
         engine: None,
+        cut: None,
     };
     assert!(db.complete_pull(WORKER, &completion, now_ms).unwrap());
     assert_eq!(flag(&db), 0);
@@ -357,6 +358,7 @@ fn queued_aws_tickets_are_demand_and_a_claim_leases_the_ec2_slot() {
         exit_code: Some(0),
         timing: Timing::default(),
         engine: None,
+        cut: None,
     };
     assert!(db.complete_pull(WORKER, &completion, now_ms).unwrap());
     assert_eq!(all_leases(&db), 0);
@@ -402,6 +404,7 @@ fn an_interruption_fails_renewal_and_expiry_frees_both_slots() {
         exit_code: Some(0),
         timing: Timing::default(),
         engine: None,
+        cut: None,
     };
     assert!(!db.complete_pull(WORKER, &completion, now_ms).unwrap());
 }
@@ -434,6 +437,7 @@ fn lost_renewals_cancellation_and_restart_free_the_ec2_slot() {
         exit_code: None,
         timing: Timing::default(),
         engine: None,
+        cut: None,
     };
     assert!(!db.complete_pull(WORKER, &completion, now_ms).unwrap());
     assert_eq!(status(&db, id), "cancelled");

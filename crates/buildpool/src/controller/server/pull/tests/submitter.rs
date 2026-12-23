@@ -25,6 +25,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
+mod ended;
 mod keyed;
 
 /// Turns a hang into a failure.

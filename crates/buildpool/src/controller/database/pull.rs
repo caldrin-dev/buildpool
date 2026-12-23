@@ -8,7 +8,9 @@ use crate::{
     Attempt, JobResult, Market, Outcome, Provider, Timing,
     controller::{
         JobView, StorageResult, engine_faults,
-        pull::{Completion, LEASE_MS, Lease, LocalStatus, LocalTicket, Poll, PullTiming, Remote},
+        pull::{
+            Completion, Cut, LEASE_MS, Lease, LocalStatus, LocalTicket, Poll, PullTiming, Remote,
+        },
     },
 };
 use anyhow::{Result, anyhow, ensure};
@@ -322,18 +324,27 @@ impl Database {
         let (accepted, changed, noted) = self.timed_transaction(clock, |tx, now, lease_now| {
             let lease = &completion.lease;
             let receipt = serde_json::to_vec(completion)?;
-            let outcome = match lookup(tx, worker, lease, lease_now)? {
+            let accepted = match lookup(tx, worker, lease, lease_now)? {
                 State::Unknown => return Ok((false, false, None)),
                 State::Complete(original) => return Ok((original == receipt, false, None)),
-                State::Cancelling => Outcome::Cancelled,
-                State::Active => match completion.exit_code {
-                    Some(0) => Outcome::Passed,
-                    Some(_) => Outcome::ExitNonzero,
-                    None => Outcome::InfrastructureError,
-                },
+                State::Cancelling => false,
+                State::Active => true,
+            };
+            // A cancellation, a result and an engine fault each say more than
+            // that the agent ended the job.
+            let cut = completion
+                .cut
+                .filter(|_| accepted && completion.exit_code.is_none())
+                .filter(|_| completion.engine.is_none())
+                .map(Cut::recorded);
+            let outcome = match (accepted, completion.exit_code, cut) {
+                (false, ..) => Outcome::Cancelled,
+                (true, Some(0), _) => Outcome::Passed,
+                (true, Some(_), _) => Outcome::ExitNonzero,
+                (true, None, Some((_, outcome, _))) => outcome,
+                (true, None, None) => Outcome::InfrastructureError,
             };
             let id = lease.job_id;
-            let accepted = outcome != Outcome::Cancelled;
             let timing = record(tx, id, now, outcome, completion.timing.clone())?;
             release(tx, id, accepted.then_some(receipt), true)?;
             // The lookup matched the lease, so `remote` is the slot that this
@@ -364,13 +375,12 @@ impl Database {
                 },
                 storage_output_key: None,
             });
-            finish_in(
-                tx,
-                id,
-                result.ok_or_else(|| anyhow!("local execution failed")),
-                false,
-                now,
-            )?;
+            if let Some((status, _, reason)) = cut {
+                end(tx, id, now, status, reason)?;
+            } else {
+                let result = result.ok_or_else(|| anyhow!("local execution failed"));
+                finish_in(tx, id, result, false, now)?;
+            }
             Ok((accepted, true, noted))
         })?;
         if let Some(noted) = noted {
@@ -640,12 +650,17 @@ fn interrupt(tx: &Transaction<'_>, now: u64, lease_now: u64) -> Result<bool> {
         if outcome == Outcome::Cancelled {
             finish_in(tx, *id, Err(anyhow!(reason)), false, now)?;
         } else {
-            tx.execute(
-                "UPDATE jobs SET status='interrupted',finished_ms=?1,error=?2 WHERE id=?3",
-                params![timestamp_ms(now), reason, id],
-            )?;
-            event(tx, *id, "interrupted", &json!({"reason":reason}))?;
+            end(tx, *id, now, "interrupted", reason)?;
         }
     }
     Ok(!active.is_empty())
+}
+
+/// Ends a job that has no result, for a reason other than a failure.
+fn end(tx: &Transaction<'_>, id: i64, now: u64, status: &str, reason: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE jobs SET status=?1,finished_ms=?2,error=?3 WHERE id=?4",
+        params![status, timestamp_ms(now), reason, id],
+    )?;
+    event(tx, id, status, &json!({"reason":reason}))
 }

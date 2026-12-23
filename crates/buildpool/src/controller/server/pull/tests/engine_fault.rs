@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::sync::Mutex;
 
 /// An agent's completion of a leased job that never ran, and its controller.
-async fn leased(root: &std::path::Path) -> (App, String, Completion) {
+pub(super) async fn leased(root: &std::path::Path) -> (App, String, Completion) {
     let app = test_state(root);
     let mut config = policy();
     config.workers[0].placement = Placement::Aws;
@@ -40,11 +40,12 @@ async fn leased(root: &std::path::Path) -> (App, String, Completion) {
         exit_code: None,
         timing: Timing::default(),
         engine: None,
+        cut: None,
     };
     (app, url, completion)
 }
 
-fn cooldowns(app: &App) -> usize {
+pub(super) fn cooldowns(app: &App) -> usize {
     let status = app.database.direct().worker_maintenance(&offer().worker);
     status.unwrap().engine_cooldowns.len()
 }
@@ -93,7 +94,7 @@ async fn an_older_agent_and_a_newer_reason_still_end_the_job() {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 #[expect(dead_code, reason = "only its shape matters")]
-struct OldCompletion {
+pub(super) struct OldCompletion {
     lease: Value,
     exit_code: Option<u8>,
     timing: Timing,

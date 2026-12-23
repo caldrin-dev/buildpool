@@ -122,6 +122,7 @@ async fn agent_requests_waiting_for_the_database_stall_no_other_route_and_then_f
         exit_code: Some(0),
         timing: Timing::default(),
         engine: None,
+        cut: None,
     };
     let receipt = tokio::spawn(async move { local.complete(&completion).await });
     wait_for_work(&state, 4).await;

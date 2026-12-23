@@ -285,7 +285,10 @@ They give up after 60 seconds without an answer, twice the lease period. By then
 no job that ran when the controller went away can still end with a result.
 
 - A foreground job without a key ends with its submitter, with exit code 125: no
-  agent starts it, or keeps it running, once the submitter is gone.
+  agent starts it, or keeps it running, once the submitter is gone. If the agent
+  ends it for that reason, the controller records it as `cancelled` with the
+  error `the submitter left before the job ended`. When the agent or the
+  controller is v0.14.0 or older, it is `failed` with `local execution failed`.
 - A detached or keyed job stays as it is. `jobs watch --pull --json` reports
   `status` `unknown` and `outcome` `infrastructure`. Watch the job again, or
   submit it again with the same key. If the job number never reached this Mac and

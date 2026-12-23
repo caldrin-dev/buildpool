@@ -3,7 +3,7 @@ use crate::{
     config::valid_name,
     controller::{
         Admission, EngineFault, SystemClock,
-        pull::{Completion, Lease, LocalTicket, Poll, identifier},
+        pull::{Completion, Cut, Lease, LocalTicket, Poll, identifier},
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -434,10 +434,12 @@ async fn renew(
 #[derive(Deserialize)]
 struct CompleteQuery {
     engine: Option<String>,
+    ended: Option<String>,
 }
 
-/// `?engine=` says how the leased engine failed the job. A value this
-/// controller does not know reads as none, so that the job still ends.
+/// `?engine=` says how the leased engine failed the job, and `?ended=` why the
+/// job was ended without a result. A value this controller does not know reads
+/// as none, so that the job still ends.
 async fn complete(
     State(app): State<App>,
     Extension(id): Principal,
@@ -446,6 +448,7 @@ async fn complete(
 ) -> ApiResult<Json<bool>> {
     id.lease(&completion.lease)?;
     completion.engine = query.engine.as_deref().and_then(EngineFault::parse);
+    completion.cut = query.ended.as_deref().and_then(Cut::parse);
     Ok(Json(
         app.database
             .run(move |db| db.complete_pull(&id.name, &completion, SystemClock))
