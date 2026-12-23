@@ -7,11 +7,12 @@
 //! controller with that key, and each worker's bootstrap, which configures
 //! its proxy to trust the key.
 use super::{
-    Attestation, Egress, JobEgress, ProxyAccess, access, canonical, expires_at, proxy_url,
+    Attestation, Egress, JobEgress, ProxyAccess, access, canonical, expires_at, expiry_from, now,
+    proxy_url,
 };
 use crate::{
     Network, Networks,
-    config::LeasedEgressSettings,
+    config::{LeasedEgressSettings, instance_id},
     controller::pull::{EgressGrant, EgressRequest},
     egress_token,
 };
@@ -95,16 +96,34 @@ impl EgressRequest {
 
 impl Egress {
     /// Signs one leased job's egress: exactly the hosts its ticket asked for
-    /// per phase, the job's only attempt, valid from now for its timeout, the
-    /// leased setup time and the usual grace.
-    pub(crate) fn grant(&self, request: &EgressRequest, job: i64) -> Result<EgressGrant> {
+    /// per phase, the job's only attempt, bound to the leased EC2 `worker`. The
+    /// tokens are valid from the claim for the job's timeout, the leased setup
+    /// time and the usual grace, so signing again for a replayed poll does not
+    /// extend them. `claimed` is the claim's time since the epoch. One in the
+    /// future, after the clock was set back, counts as now.
+    pub(crate) fn grant(
+        &self,
+        request: &EgressRequest,
+        job: i64,
+        worker: &str,
+        claimed: Duration,
+    ) -> Result<EgressGrant> {
         request.validate()?;
-        let expires_at = expires_at(Duration::from_millis(request.timeout_ms) + LEASED_SETUP)?;
+        let instance = worker
+            .strip_prefix("ec2-")
+            .filter(|id| instance_id(id))
+            .context("leased worker is not an EC2 instance")?;
+        let lifetime = Duration::from_millis(request.timeout_ms) + LEASED_SETUP;
+        let expires_at = expiry_from(claimed.min(now()?), lifetime)?;
         let job = job.to_string();
         let sign = |network: &Network| match network {
-            Network::Allow { hosts } => {
-                Some(self.sign(&canonical(hosts), &job, LEASED_ATTEMPT, expires_at))
-            }
+            Network::Allow { hosts } => Some(self.sign(
+                &canonical(hosts),
+                &job,
+                LEASED_ATTEMPT,
+                expires_at,
+                Some(instance),
+            )),
             Network::None {} => None,
         };
         Ok(EgressGrant {
@@ -147,9 +166,7 @@ pub(crate) fn accept(
         proxy_url(&grant.proxy)? == *proxy,
         "the controller named an egress proxy other than this agent's [leased_egress] proxy"
     );
-    let now = egress_token::unix_now()
-        .context("the system clock reads before the Unix epoch")?
-        .as_secs();
+    let now = now()?.as_secs();
     let earliest = expires_at(timeout)?;
     let latest = expires_at(timeout.saturating_add(LEASED_SETUP + CLOCK_SKEW))?;
     let phase = |network: &Network, token: Option<&String>| -> Result<Option<ProxyAccess>> {

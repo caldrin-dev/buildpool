@@ -51,11 +51,22 @@ impl Harness {
     }
 
     fn token_expiring(&self, hosts: &[&str], expires_at: u64) -> String {
+        self.token_for(hosts, expires_at, None)
+    }
+
+    /// A token for example.com that only the proxy of `worker` may honour.
+    fn token_bound_to(&self, worker: &str) -> String {
+        let expires_at = unix_now().unwrap().as_secs() + 3600;
+        self.token_for(&["example.com"], expires_at, Some(worker))
+    }
+
+    fn token_for(&self, hosts: &[&str], expires_at: u64, worker: Option<&str>) -> String {
         let claims = Claims {
             job: "job".into(),
             attempt: 1,
             hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
             expires_at,
+            worker: worker.map(str::to_owned),
         };
         sign(&claims, &self.key)
     }
@@ -64,14 +75,19 @@ impl Harness {
         self.dialed.lock().unwrap().is_empty()
     }
 
-    /// Sends `request` and returns the status of the answer, read to the close.
-    async fn status_of(&self, request: &[u8]) -> u16 {
+    /// Sends `request` and returns the answer, read to the close.
+    async fn answer_to(&self, request: &[u8]) -> String {
         let mut stream = TcpStream::connect(self.proxy).await.unwrap();
         stream.write_all(request).await.unwrap();
         let mut answer = Vec::new();
         stream.read_to_end(&mut answer).await.unwrap();
-        let text = String::from_utf8(answer).unwrap();
-        text.split(' ').nth(1).unwrap().parse().unwrap()
+        String::from_utf8(answer).unwrap()
+    }
+
+    /// The status of the answer to `request`.
+    async fn status_of(&self, request: &[u8]) -> u16 {
+        let answer = self.answer_to(request).await;
+        answer.split(' ').nth(1).unwrap().parse().unwrap()
     }
 
     /// Opens a tunnel to `host` and returns the stream after the proxy's 200.
@@ -91,6 +107,16 @@ async fn start(answers: &[(&'static str, IpAddr)]) -> Harness {
 }
 
 async fn start_with(answers: &[(&'static str, IpAddr)], limits: Limits, clock: Clock) -> Harness {
+    start_on(Some("i-0123456789abcdef0"), answers, limits, clock).await
+}
+
+/// Starts the proxy of `worker`, or one that does not know its worker.
+async fn start_on(
+    worker: Option<&str>,
+    answers: &[(&'static str, IpAddr)],
+    limits: Limits,
+    clock: Clock,
+) -> Harness {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr = upstream.local_addr().unwrap();
     tokio::spawn(async move {
@@ -112,8 +138,16 @@ async fn start_with(answers: &[(&'static str, IpAddr)], limits: Limits, clock: C
         upstream: upstream_addr,
         dialed: Arc::clone(&dialed),
     };
-    let proxy =
-        Arc::new(Proxy::new(key.verifying_key(), resolver, connector, limits, clock).unwrap());
+    let worker = worker.map(str::to_owned);
+    let proxy = Proxy::new(
+        key.verifying_key(),
+        worker,
+        resolver,
+        connector,
+        limits,
+        clock,
+    );
+    let proxy = Arc::new(proxy.unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -180,6 +214,37 @@ async fn the_proxy_connects_to_the_vetted_address_without_a_second_lookup() {
         *harness.dialed.lock().unwrap(),
         vec![SocketAddr::new(GLOBAL, 443)]
     );
+}
+
+#[tokio::test]
+async fn a_bound_token_works_only_on_its_own_worker() {
+    let harness = start(&[]).await;
+    let own = harness.token_bound_to("i-0123456789abcdef0");
+    harness.tunnel("example.com", &own).await;
+    let other = harness.token_bound_to("i-0fedcba9876543210");
+    let head = connect_head("example.com:443", Some(&basic(&other)));
+    let answer = harness.answer_to(head.as_bytes()).await;
+    assert!(
+        answer.starts_with("HTTP/1.1 403 Token Is For Another Worker\r\n"),
+        "{answer}"
+    );
+    assert_eq!(harness.lookups.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_proxy_that_does_not_know_its_worker_refuses_bound_tokens_only() {
+    let harness = start_on(None, &[], Limits::default(), unix_now).await;
+    let bound = harness.token_bound_to("i-0123456789abcdef0");
+    let head = connect_head("example.com:443", Some(&basic(&bound)));
+    let answer = harness.answer_to(head.as_bytes()).await;
+    assert!(
+        answer.starts_with("HTTP/1.1 403 ") && answer.contains("Does Not Know Its Own"),
+        "{answer}"
+    );
+    assert!(harness.nothing_dialed());
+    // A token of an older controller, or of a job a controller runs itself.
+    let unbound = harness.token(&["example.com"]);
+    harness.tunnel("example.com", &unbound).await;
 }
 
 #[tokio::test]

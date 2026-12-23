@@ -30,7 +30,44 @@ fn job_request(network: &Networks) -> EgressRequest {
 }
 
 fn now() -> u64 {
-    egress_token::unix_now().unwrap().as_secs()
+    super::now().unwrap().as_secs()
+}
+
+const WORKER: &str = "ec2-i-0123456789abcdef0";
+
+/// A grant for job 42, claimed just now.
+fn grant_now(signer: &Egress, request: &EgressRequest) -> EgressGrant {
+    signer
+        .grant(request, 42, WORKER, super::now().unwrap())
+        .unwrap()
+}
+
+#[test]
+fn a_grant_is_bound_to_its_worker_and_expires_by_its_claim() {
+    let directory = tempfile::tempdir().unwrap();
+    let signer = signer(&directory);
+    let network = networks(allow(&["index.crates.io"]), allow(&["example.org"]));
+    let request = job_request(&network);
+    let claims = |claimed: Duration| {
+        let grant = signer.grant(&request, 42, WORKER, claimed).unwrap();
+        [grant.run, grant.build].map(|token| {
+            egress_token::verify(&token.unwrap(), &signer.key.verifying_key(), 0).unwrap()
+        })
+    };
+    let lifetime = (TIMEOUT + LEASED_SETUP + TOKEN_GRACE).as_secs();
+    let claimed = now() - 500;
+    for claims in claims(Duration::from_secs(claimed)) {
+        assert_eq!(claims.worker.as_deref(), Some("i-0123456789abcdef0"));
+        assert_eq!(claims.expires_at, claimed + lifetime);
+    }
+    // The clock was set back since the claim.
+    let before = now();
+    for claims in claims(Duration::from_secs(before + 3600)) {
+        assert!((before + lifetime..=now() + lifetime).contains(&claims.expires_at));
+    }
+    for worker in ["i-0123456789abcdef0", "ec2-engine", "engine"] {
+        assert!(signer.grant(&request, 42, worker, Duration::ZERO).is_err());
+    }
 }
 
 #[test]
@@ -65,7 +102,7 @@ fn the_controller_signs_exactly_the_ticket_for_that_job_and_its_timeout() {
         Network::None {},
     );
     let before = now();
-    let grant = signer.grant(&job_request(&network), 42).unwrap();
+    let grant = grant_now(&signer, &job_request(&network));
     assert!(grant.build.is_none());
     assert_eq!(grant.proxy, "http://10.87.0.1:3128/");
     let key = signer.key.verifying_key();
@@ -91,7 +128,7 @@ fn the_agent_accepts_a_grant_for_its_own_job() {
     let signer = signer(&directory);
     let pinned = pinned(&signer);
     let network = networks(allow(&["index.crates.io"]), allow(&["example.org"]));
-    let grant = signer.grant(&job_request(&network), 42).unwrap();
+    let grant = grant_now(&signer, &job_request(&network));
     let (egress, attestation) = accept(&grant, Some(&pinned), &network, "42", 1, TIMEOUT).unwrap();
     let run = egress.run.as_ref().unwrap();
     assert_eq!(&run.token, grant.run.as_ref().unwrap());
@@ -119,7 +156,7 @@ fn unsorted_and_duplicate_job_hosts_match_their_canonical_grant() {
         Network::None {},
     );
     for asked in [&job, &sorted] {
-        let grant = signer.grant(&job_request(asked), 42).unwrap();
+        let grant = grant_now(&signer, &job_request(asked));
         let (egress, _) = accept(&grant, Some(&pinned), &job, "42", 1, TIMEOUT).unwrap();
         assert!(egress.run.is_some());
     }
@@ -137,7 +174,7 @@ fn timeouts_at_both_bounds_are_signed_and_accepted() {
     ] {
         let asked = request(&network, timeout).unwrap().unwrap();
         asked.validate().unwrap();
-        let grant = signer.grant(&asked, 42).unwrap();
+        let grant = grant_now(&signer, &asked);
         accept(&grant, Some(&pinned), &network, "42", 1, timeout).unwrap();
     }
 }
@@ -148,7 +185,7 @@ fn the_agent_refuses_a_grant_that_does_not_match_its_job() {
     let signer = signer(&directory);
     let pinned = pinned(&signer);
     let network = networks(allow(&["index.crates.io"]), Network::None {});
-    let grant = signer.grant(&job_request(&network), 42).unwrap();
+    let grant = grant_now(&signer, &job_request(&network));
     let refused = |grant: &EgressGrant, network: &Networks, job: &str, attempt: u16| {
         accept(grant, Some(&pinned), network, job, attempt, TIMEOUT).is_err()
     };
@@ -157,10 +194,10 @@ fn the_agent_refuses_a_grant_that_does_not_match_its_job() {
         allow(&["index.crates.io", "evil.example"]),
         Network::None {},
     );
-    let widened = signer.grant(&job_request(&wider), 42).unwrap();
+    let widened = grant_now(&signer, &job_request(&wider));
     assert!(refused(&widened, &network, "42", 1));
     let both = networks(allow(&["index.crates.io"]), allow(&["index.crates.io"]));
-    let extra_phase = signer.grant(&job_request(&both), 42).unwrap();
+    let extra_phase = grant_now(&signer, &job_request(&both));
     assert!(refused(&extra_phase, &network, "42", 1));
     // A grant for another job or attempt.
     assert!(refused(&grant, &network, "43", 1));
@@ -185,7 +222,7 @@ fn the_agent_trusts_only_its_pinned_key_and_proxy() {
     let signer = signer(&directory);
     let pinned = pinned(&signer);
     let network = networks(allow(&["index.crates.io"]), Network::None {});
-    let grant = signer.grant(&job_request(&network), 42).unwrap();
+    let grant = grant_now(&signer, &job_request(&network));
     let error = |grant: &EgressGrant, pinned: Option<&Pinned>| {
         format!(
             "{:#}",
@@ -204,6 +241,7 @@ fn the_agent_trusts_only_its_pinned_key_and_proxy() {
                 attempt: 1,
                 hosts: hosts.clone(),
                 expires_at,
+                worker: None,
             },
             &other,
         )),
@@ -251,8 +289,8 @@ fn the_agent_refuses_expired_short_or_overlong_credentials() {
     let network = networks(allow(&["index.crates.io"]), Network::None {});
     let hosts = vec!["index.crates.io".to_owned()];
     let with_expiry = |expires_at| EgressGrant {
-        run: Some(signer.sign(&hosts, "42", 1, expires_at)),
-        ..signer.grant(&job_request(&network), 42).unwrap()
+        run: Some(signer.sign(&hosts, "42", 1, expires_at, None)),
+        ..grant_now(&signer, &job_request(&network))
     };
     let accepted = |expires_at| {
         accept(

@@ -972,6 +972,20 @@ SHA-256, installs the proxy as an unprivileged systemd service, and checks
 its listener on the Dagger gateway at `10.87.0.1:3128`. Take a worker out
 of the pool before reapplying the bootstrap.
 
+A token for a slot leased to a pull agent names the leased EC2 instance, and
+the proxy of any other worker refuses it with 403. This protection starts on a
+worker only when its bootstrap has been applied with a proxy release that
+checks the instance. The pinned `v0.2.1` does not: it ignores the instance and
+honours the token on any worker, and `/attest` does not tell the two apart.
+The first release after v0.15.0 checks it, once the bootstrap pins that proxy.
+A proxy that checks logs at its start which instance ID it honours. The
+bootstrap's service reads that ID as root from IMDSv2 before every start, and
+the proxy does not start while the read fails. A proxy run without the ID
+(`--worker` or `BUILDPOOL_EGRESS_WORKER`), such as on a host that is no EC2
+instance, refuses every token that names one. Tokens for jobs that a
+controller or a direct run executes itself, and those of older controllers,
+name no instance, and every proxy that trusts the key honours them.
+
 ### Verifying releases from before the transfer
 
 GitHub no longer serves the original attestations through the repository API.

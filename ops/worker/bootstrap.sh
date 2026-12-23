@@ -217,6 +217,34 @@ After=buildpool-firewall.service
 TimeoutStopSec=150
 EOF
 
+# The proxy honours a leased slot's token only on the instance it names. Its own
+# user cannot reach the metadata service, so root reads the ID at every start,
+# which also keeps an image of this worker from carrying the ID along. If the
+# read fails, the proxy does not start and systemd tries again.
+install -d -m 0755 /usr/local/libexec
+cat >/usr/local/libexec/buildpool-egress-worker <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+metadata=http://169.254.169.254/latest
+request=(curl --fail --silent --show-error --noproxy '*' --max-time 3
+  --retry 4 --retry-all-errors --retry-delay 1)
+token=$("${request[@]}" --request PUT \
+  --header 'X-aws-ec2-metadata-token-ttl-seconds: 60' "$metadata/api/token")
+[[ "$token" =~ ^[A-Za-z0-9+/=_.-]+$ ]]
+instance=$(printf 'header = "X-aws-ec2-metadata-token: %s"\n' "$token" |
+  "${request[@]}" --config - "$metadata/meta-data/instance-id")
+if [[ ! "$instance" =~ ^i-([0-9a-f]{8}|[0-9a-f]{17})$ ]]; then
+  echo 'the metadata service returned no EC2 instance ID' >&2
+  exit 1
+fi
+printf 'BUILDPOOL_EGRESS_WORKER=%s\n' "$instance" >"$1"
+EOF
+chmod 0755 /usr/local/libexec/buildpool-egress-worker
+
+# The `-` before the environment file matters: systemd also reads it for
+# ExecStartPre, which writes it. A proxy release older than the setting ignores
+# it and honours bound tokens on any worker.
 cat >/etc/systemd/system/buildpool-egress.service <<'EOF'
 [Unit]
 Description=Buildpool job egress proxy
@@ -228,6 +256,8 @@ StartLimitIntervalSec=0
 [Service]
 Type=exec
 User=buildpool-egress
+EnvironmentFile=-/run/buildpool-egress.env
+ExecStartPre=+/usr/local/libexec/buildpool-egress-worker /run/buildpool-egress.env
 ExecStart=/usr/local/bin/buildpool-egress serve --listen 10.87.0.1:3128 --public-key /etc/buildpool/egress.pub
 Restart=on-failure
 RestartSec=1s

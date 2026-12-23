@@ -56,17 +56,21 @@ pub(super) fn claim(
         let admission = admission(app, &limit, caller_gone);
         database.claim_remote_pull(worker, slots, poll, admission, waiting, SystemClock)?
     };
-    // Sign exactly what the ticket asked for, for this job only. A replayed
-    // poll gets fresh credentials for the same job and hosts. A claim that
-    // cannot be signed, such as a replay after the signer was removed, fails
-    // its job and frees both slots instead of failing every poll.
+    // Sign exactly what the ticket asked for, for this job on this EC2 worker
+    // only. A replayed poll gets the credentials of the original claim again,
+    // with the same expiry. A claim that cannot be signed, such as a replay
+    // after the signer was removed, fails its job and frees both slots instead
+    // of failing every poll. A failed read of the claim's time fails only the
+    // poll, which the agent repeats.
     if let Some(claimed) = &mut lease
+        && let Some(remote) = &claimed.remote
         && let Some(request) = &claimed.ticket.egress
     {
+        let since = database.pull_claimed(claimed.job_id)?;
         let granted = pool
             .egress()
             .context("this controller has no egress signing key")
-            .and_then(|signer| signer.grant(request, claimed.job_id));
+            .and_then(|signer| signer.grant(request, claimed.job_id, &remote.worker, since));
         match granted {
             Ok(grant) => claimed.egress = Some(grant),
             Err(error) => {

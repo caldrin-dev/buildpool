@@ -110,6 +110,14 @@ const FORBIDDEN: Reject = Reject {
     status: 403,
     reason: "Forbidden",
 };
+const OTHER_WORKER: Reject = Reject {
+    status: 403,
+    reason: "Token Is For Another Worker",
+};
+const UNKNOWN_WORKER: Reject = Reject {
+    status: 403,
+    reason: "Token Is For One Worker And This Proxy Does Not Know Its Own",
+};
 const METHOD_NOT_ALLOWED: Reject = Reject {
     status: 405,
     reason: "Method Not Allowed",
@@ -148,6 +156,8 @@ pub struct Proxy<R, C> {
     key: VerifyingKey,
     /// The key's fingerprint, computed once at startup: what `GET /attest` answers.
     attest: String,
+    /// The EC2 instance ID of the worker this proxy runs on, when it knows it.
+    worker: Option<String>,
     resolver: R,
     connector: C,
     limits: Limits,
@@ -155,12 +165,15 @@ pub struct Proxy<R, C> {
 }
 
 impl<R: Resolve, C: Connect> Proxy<R, C> {
+    /// Without a `worker`, its own EC2 instance ID, the proxy refuses every token bound to one.
+    ///
     /// # Errors
     ///
     /// The SPKI error when the key's fingerprint cannot be computed, so the proxy refuses to
     /// start instead of failing on a request.
     pub fn new(
         key: VerifyingKey,
+        worker: Option<String>,
         resolver: R,
         connector: C,
         limits: Limits,
@@ -170,6 +183,7 @@ impl<R: Resolve, C: Connect> Proxy<R, C> {
         Ok(Self {
             key,
             attest,
+            worker,
             resolver,
             connector,
             limits,
@@ -288,7 +302,8 @@ impl<R: Resolve, C: Connect> Proxy<R, C> {
         }
     }
 
-    /// `Proxy-Authorization: Basic base64("buildpool:<token>")` with a token that verifies.
+    /// `Proxy-Authorization: Basic base64("buildpool:<token>")` with a token that verifies and is
+    /// not bound to another worker.
     fn authenticate(&self, head: &Head) -> Result<Claims, Reject> {
         let [value] = head.proxy_authorization.as_slice() else {
             return Err(PROXY_AUTH_REQUIRED);
@@ -308,7 +323,14 @@ impl<R: Resolve, C: Connect> Proxy<R, C> {
         }
         // An unreadable clock refuses every token: fail closed.
         let now = (self.clock)().ok_or(PROXY_AUTH_REQUIRED)?;
-        verify(token, &self.key, now.as_secs()).map_err(|_| PROXY_AUTH_REQUIRED)
+        let claims = verify(token, &self.key, now.as_secs()).map_err(|_| PROXY_AUTH_REQUIRED)?;
+        // Controllers that predate the claim, and jobs a controller runs itself, name no worker.
+        match (&claims.worker, &self.worker) {
+            (None, _) => Ok(claims),
+            (Some(bound), Some(own)) if bound == own => Ok(claims),
+            (Some(_), Some(_)) => Err(OTHER_WORKER),
+            (Some(_), None) => Err(UNKNOWN_WORKER),
+        }
     }
 
     /// Resolves `host` and returns its addresses at port 443, or refuses if any is not global.

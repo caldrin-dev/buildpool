@@ -22,6 +22,11 @@ pub struct Claims {
     pub hosts: Vec<String>,
     /// Seconds since the Unix epoch. The token is refused at this second and after it.
     pub expires_at: u64,
+    /// The EC2 instance ID of the only worker whose proxy may honour the token. Without it, any
+    /// proxy that trusts the key does. [`verify`] does not check it, and a proxy or agent older
+    /// than the claim ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
 }
 
 impl Claims {
@@ -144,7 +149,30 @@ mod tests {
             attempt: 2,
             hosts: vec!["index.crates.io".into(), "static.crates.io".into()],
             expires_at: 1_000,
+            worker: None,
         }
+    }
+
+    #[test]
+    fn a_bound_token_carries_its_worker_and_still_reads_as_an_older_release_does() {
+        /// The claims of releases without `worker`.
+        #[derive(Deserialize)]
+        struct OldClaims {
+            job: String,
+            expires_at: u64,
+        }
+        let key = test_key();
+        let bound = Claims {
+            worker: Some("i-0123456789abcdef0".into()),
+            ..claims()
+        };
+        let token = sign(&bound, &key);
+        assert_eq!(verify(&token, &key.verifying_key(), 999), Ok(bound));
+        let payload = URL_SAFE_NO_PAD
+            .decode(token.split_once('.').unwrap().0)
+            .unwrap();
+        let old: OldClaims = serde_json::from_slice(&payload).unwrap();
+        assert_eq!((old.job.as_str(), old.expires_at), ("job-1", 1_000));
     }
 
     #[test]

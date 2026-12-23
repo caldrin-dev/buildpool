@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     Config, Network, Outcome, Pool,
     config::LeasedEgressSettings,
+    controller::pull::{EgressGrant, EgressRequest},
     egress::{Egress, LEASED_SETUP, Pinned},
     ended::{Unclosed, engine_fault_of, outcome_of, timing_of},
     engine::fake::{
@@ -212,6 +213,14 @@ async fn a_job_cancelled_before_connecting_reports_no_connection_time() {
     assert_eq!(connections.load(Ordering::SeqCst), 0);
 }
 
+/// The grant of job 7, claimed just now.
+fn granted_now(signer: &Egress, request: &EgressRequest) -> EgressGrant {
+    let now = crate::egress_token::unix_now().unwrap();
+    signer
+        .grant(request, 7, "ec2-i-0123456789abcdef0", now)
+        .unwrap()
+}
+
 #[tokio::test]
 async fn a_grant_that_setup_outlasts_is_refused_before_the_job_starts() {
     let dir = tempfile::tempdir().unwrap();
@@ -236,7 +245,7 @@ async fn a_grant_that_setup_outlasts_is_refused_before_the_job_starts() {
         pool.connect(slot, Some(target), &allowing, "7", 1, granted)
             .await
     };
-    let grant = signer.grant(&request, 7).unwrap();
+    let grant = granted_now(&signer, &request);
     let ready = connect(asked, &grant).await.unwrap();
     assert!(ready.session.is_some());
 
@@ -246,7 +255,7 @@ async fn a_grant_that_setup_outlasts_is_refused_before_the_job_starts() {
     let left = 3;
     let dagger = dir.path().join("dagger");
     let script = std::fs::read_to_string(&dagger).unwrap();
-    let grant = signer.grant(&request, 7).unwrap();
+    let grant = granted_now(&signer, &request);
     let over = crate::egress_token::unix_now().unwrap().as_secs() + left + 1;
     let wait = format!("#!/bin/sh\nwhile [ \"$(date +%s)\" -le {over} ]; do sleep 0.1; done\n");
     std::fs::write(&dagger, script.replacen("#!/bin/sh\n", &wait, 1)).unwrap();
@@ -272,7 +281,7 @@ async fn a_grant_the_agent_cannot_accept_is_refused_before_the_wait() {
     let request = crate::egress::request(&allowing.network, timeout)
         .unwrap()
         .unwrap();
-    let grant = signer.grant(&request, 7).unwrap();
+    let grant = granted_now(&signer, &request);
     let other_key = Pinned::load(&LeasedEgressSettings {
         public_key: STANDARD.encode(SigningKey::from_bytes(&[8; 32]).verifying_key().as_bytes()),
         proxy: "http://10.87.0.1:3128".into(),
