@@ -44,7 +44,16 @@ impl LogTarget<'_> {
     /// is offline, so its output holds no egress credential to redact.
     pub(crate) fn record_finished(self, stdout: &str, stderr: &str) -> Result<()> {
         let [stdout, stderr] = [stdout, stderr].map(Rest::Next);
-        self.append(&finished_rows(stdout, stderr, LIMIT))
+        self.append_last(finished_rows(stdout, stderr, LIMIT))
+    }
+
+    /// The last write of an attempt. A controller database that another
+    /// process has locked keeps the rows and writes them before the job ends.
+    fn append_last(self, rows: Vec<(&'static str, String)>) -> Result<()> {
+        match self {
+            Self::Database(database, job, attempt) => database.append_last_logs(job, attempt, rows),
+            Self::Spool(..) => self.append(&rows),
+        }
     }
 
     /// How many bytes of live output to gather before a write. The spool is
@@ -268,7 +277,8 @@ impl<'a> Capture<'a> {
     }
 
     /// Runs `execution` and records its output, live if there is a `response`.
-    /// Everything recorded is written before this returns or is dropped.
+    /// Everything recorded is written, or left with a locked database, before
+    /// this returns or is dropped.
     async fn follow(
         mut self,
         response: Option<reqwest::Response>,
@@ -296,7 +306,8 @@ impl<'a> Capture<'a> {
 /// becomes terminal only after that, and then takes no more output.
 impl Drop for Capture<'_> {
     fn drop(&mut self) {
-        if self.flush().is_err() {
+        let last = std::mem::take(&mut self.batch);
+        if self.target.append_last(last).is_err() {
             crate::log_line!("buildpool: could not persist live job logs");
         }
     }
