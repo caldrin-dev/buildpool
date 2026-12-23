@@ -16,7 +16,7 @@ use std::{
     collections::{HashMap, HashSet},
     time::Duration,
 };
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 const STATIC_CONNECTION_TIMEOUT: Duration = Duration::from_secs(12);
 const MANAGED_CONNECTION_TIMEOUT: Duration = Duration::from_secs(25);
@@ -171,15 +171,16 @@ impl Pool {
                         break;
                     }
                 }
-                let connected = timeout(
-                    budget,
+                let until = Instant::now() + budget;
+                let connected = timeout_at(
+                    until,
                     self.connect(
                         slot,
                         candidate.target,
                         job,
                         &ticket.id,
                         attempt,
-                        (job_timeout, storage, None),
+                        (job_timeout, storage, None, Some(until)),
                     ),
                 )
                 .await
@@ -265,6 +266,8 @@ impl Pool {
         )
     }
 
+    /// A caller that gives up at `until` says so, to learn why the slot was not
+    /// ready by then if its engine still has an earlier session.
     pub(super) async fn connect(
         &self,
         mut slot: Slot,
@@ -272,7 +275,12 @@ impl Pool {
         job: &Job,
         job_id: &str,
         attempt: u16,
-        (job_timeout, storage, granted): (Duration, bool, Option<&EgressGrant>),
+        (job_timeout, storage, granted, until): (
+            Duration,
+            bool,
+            Option<&EgressGrant>,
+            Option<Instant>,
+        ),
     ) -> Result<Connected> {
         let start = Instant::now();
         if slot.worker.platform == "darwin/arm64" {
@@ -295,7 +303,6 @@ impl Pool {
             super::tart::ready(&self.tart, &slot.worker).await?;
             return Ok(Connected {
                 session: None,
-                _tunnel: None,
                 slot,
                 target,
                 connection_ms: milliseconds(start.elapsed()),
@@ -331,7 +338,7 @@ impl Pool {
         } else {
             STATIC_CONNECTION_TIMEOUT
         };
-        let (session, tunnel, verify_proxy, dagger_session_ms) =
+        let (session, verify_proxy, dagger_session_ms) =
             timeout(allowed(connection_timeout), async {
                 let mut tunnel = None;
                 if let Some(target) = &target
@@ -363,7 +370,7 @@ impl Pool {
                 let session_start = Instant::now();
                 let session = Session::open(
                     &self.dagger,
-                    &slot.worker,
+                    (&slot.worker, tunnel),
                     &job.source,
                     job_id,
                     attempt,
@@ -373,7 +380,6 @@ impl Pool {
                 .await?;
                 Ok::<_, anyhow::Error>((
                     session,
-                    tunnel,
                     verify_proxy,
                     milliseconds(session_start.elapsed()),
                 ))
@@ -390,7 +396,7 @@ impl Pool {
             )
             .await
             .context("the engine did not name its slot in time")??;
-            self.occupancy.ended(&session, &slot, job_id).await?;
+            self.occupancy.ended(&session, &slot, job_id, until).await?;
         }
         let checks_start = Instant::now();
         timeout(allowed(NETWORK_ADMISSION_TIMEOUT), async {
@@ -414,7 +420,6 @@ impl Pool {
         }
         Ok(Connected {
             session: Some(session),
-            _tunnel: tunnel,
             slot,
             target,
             connection_ms: milliseconds(start.elapsed()),

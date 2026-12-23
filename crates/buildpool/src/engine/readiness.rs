@@ -289,7 +289,7 @@ impl Monitor {
         timeout(Duration::from_secs(35), async {
             let session = Session::open(
                 dagger,
-                &self.worker,
+                (&self.worker, None),
                 dir.path(),
                 "readiness",
                 1,

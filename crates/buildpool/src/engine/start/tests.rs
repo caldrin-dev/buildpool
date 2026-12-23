@@ -50,7 +50,7 @@ async fn a_leased_job_opens_its_session_once_the_engine_answers() {
             &job(dir.path()),
             "7",
             1,
-            (Duration::from_secs(60), false, None),
+            (Duration::from_secs(60), false, None, None),
         )
         .await
         .unwrap();
@@ -232,7 +232,7 @@ async fn a_grant_that_setup_outlasts_is_refused_before_the_job_starts() {
     let connect = async |timeout: Duration, grant| {
         let (url, _) = engine(1).await;
         let (slot, target) = leased(&url);
-        let granted = (timeout, false, Some(grant));
+        let granted = (timeout, false, Some(grant), None);
         pool.connect(slot, Some(target), &allowing, "7", 1, granted)
             .await
     };
@@ -290,7 +290,7 @@ async fn a_grant_the_agent_cannot_accept_is_refused_before_the_wait() {
             &allowing,
             "7",
             1,
-            (timeout, false, Some(&grant)),
+            (timeout, false, Some(&grant), None),
         );
         let error = tokio::time::timeout(Duration::from_secs(30), connect)
             .await
