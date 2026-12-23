@@ -5,6 +5,7 @@
 //! else, such as an AWS inventory refresh. A job that cannot use the slot is
 //! passed over and holds nobody back.
 use super::admission::{admits, is_spot, matches_request};
+use crate::controller::is_locked;
 use crate::{
     config::AwsConfig,
     fleet::{Candidate, FleetMembership},
@@ -153,7 +154,7 @@ impl Place<'_> {
         {
             own.avoid = Some(avoid);
             let served = match waiting.serve(aws, slots, room) {
-                Err((key, error)) if key == self.key => return Err(error),
+                Err((key, error)) if key == self.key || is_locked(&error) => return Err(error),
                 served => served.map_err(|(_, error)| error),
             };
             waiting.failures.report(&served);

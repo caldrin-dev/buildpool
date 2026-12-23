@@ -250,7 +250,7 @@ async fn end(
         _ = fixture.capture().follow(Some(response), execution) => {}
     }
     let error = Err(anyhow!("no result"));
-    fixture.db.finish(fixture.id, error, shutdown).unwrap();
+    fixture.db.finish(fixture.id, &error, shutdown).unwrap();
     let job = fixture.db.job(fixture.id).unwrap().unwrap();
     assert!(job.is_terminal());
     (job.status, fixture.saved())

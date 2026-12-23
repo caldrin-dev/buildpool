@@ -8,7 +8,13 @@ use crate::{
 use aws_config::{BehaviorVersion, Region, SdkConfig};
 use aws_credential_types::{Credentials, provider::SharedCredentialsProvider};
 use axum::Router;
-use std::num::NonZeroU16;
+use std::{
+    num::NonZeroU16,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -88,22 +94,49 @@ pub(crate) fn current_inventory(pool: &Pool, workers: Vec<Candidate>) {
 pub(crate) async fn ec2(
     pool: &Pool,
     id: &str,
-    state: &str,
+    state: &'static str,
     asked: CancellationToken,
     answer: CancellationToken,
 ) {
+    let answer = move |_| {
+        let (asked, answer) = (asked.clone(), answer.clone());
+        async move {
+            asked.cancel();
+            answer.cancelled().await;
+            state
+        }
+    };
+    ec2_answering(pool, id, answer).await;
+}
+
+/// Gives `pool` an EC2 API that says instance `id` runs, and at every later request that it is
+/// terminated.
+pub(crate) async fn departing_ec2(pool: &Pool, id: &str) {
+    let state = |asked| std::future::ready(if asked == 0 { "running" } else { "terminated" });
+    ec2_answering(pool, id, state).await;
+}
+
+/// Gives `pool` an EC2 API that says instance `id` is in the state that `state` returns.
+/// `state` gets how often the API was asked before.
+async fn ec2_answering<Fut>(
+    pool: &Pool,
+    id: &str,
+    state: impl Fn(usize) -> Fut + Clone + Send + Sync + 'static,
+) where
+    Fut: Future<Output = &'static str> + Send + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let reply = format!(
-        "<DescribeInstancesResponse><reservationSet><item><instancesSet><item>\
-         <instanceId>{id}</instanceId>\
-         <instanceState><name>{state}</name></instanceState>\
-         </item></instancesSet></item></reservationSet></DescribeInstancesResponse>"
-    );
+    let id = id.to_owned();
+    let asked = Arc::new(AtomicUsize::new(0));
     let app = Router::new().fallback(move || async move {
-        asked.cancel();
-        answer.cancelled().await;
-        reply
+        let state = state(asked.fetch_add(1, Ordering::SeqCst)).await;
+        format!(
+            "<DescribeInstancesResponse><reservationSet><item><instancesSet><item>\
+             <instanceId>{id}</instanceId>\
+             <instanceState><name>{state}</name></instanceState>\
+             </item></instancesSet></item></reservationSet></DescribeInstancesResponse>"
+        )
     });
     tokio::spawn(async move { axum::serve(listener, app).await });
     assert!(pool.aws.set(Aws::new(&settings(endpoint))).is_ok());

@@ -450,14 +450,14 @@ impl Pool {
                     ..Timing::default()
                 },
             };
-            if let Err(error) = ticket.waiting() {
+            if let Err(error) = ticket.waiting().await {
                 report.outcome = if cancel.is_cancelled() {
                     Outcome::Cancelled
                 } else {
                     Outcome::InfrastructureError
                 };
                 report.timing.queue_ms = prior_queue_ms;
-                return Err(self.fail(ticket, report, span, error));
+                return Err(self.fail(ticket, report, span, error).await);
             }
             let wait = options.wait_for_slot.saturating_sub(Duration::from_millis(
                 prior_queue_ms.saturating_sub(ticket.paused_queue_ms),
@@ -506,7 +506,7 @@ impl Pool {
                     if held && connecting {
                         report.timing.connection_ms = Some(milliseconds(started.elapsed()));
                     }
-                    return Err(self.fail(ticket, report, span, error));
+                    return Err(self.fail(ticket, report, span, error).await);
                 }
             };
             report.worker = Some(slot.worker.name.clone());
@@ -536,7 +536,10 @@ impl Pool {
             } else {
                 None
             };
-            let execution = match (ticket.leased(&slot.worker.name, slot.number), &session) {
+            let execution = match (
+                ticket.leased(&slot.worker.name, slot.number).await,
+                &session,
+            ) {
                 (Ok(()), None) => {
                     let settings = SourceSettings {
                         logs: ticket.log_target(number),
@@ -618,7 +621,7 @@ impl Pool {
                         if cancel.is_cancelled() {
                             report.outcome = Outcome::Cancelled;
                         }
-                        return Err(self.fail(ticket, report, span, error)).context(Unclosed);
+                        return Err(self.fail(ticket, report, span, error).await).context(Unclosed);
                     }
                     _ => {}
                 }
@@ -628,7 +631,7 @@ impl Pool {
             if (cancel.is_cancelled() && !finished) || execution.is_none() {
                 report.outcome = Outcome::Cancelled;
                 let error = anyhow::anyhow!("job cancelled");
-                return Err(self.fail(ticket, report, span, error));
+                return Err(self.fail(ticket, report, span, error).await);
             }
             match execution.expect("no execution result is only possible on cancellation") {
                 Ok(Ok(mut result)) => {
@@ -646,7 +649,7 @@ impl Pool {
                     };
                     result.attempts = number;
                     result.timing = report.timing.clone();
-                    self.record(ticket, report, span);
+                    self.record(ticket, report, span).await;
                     let storage_output_key = transfer
                         .as_ref()
                         .filter(|_| result.exit_code == 0)
@@ -658,7 +661,7 @@ impl Pool {
                 }
                 Err(error) => {
                     report.outcome = Outcome::Timeout;
-                    return Err(self.fail(ticket, report, span, error.into()))
+                    return Err(self.fail(ticket, report, span, error.into()).await)
                         .context("job exceeded its execution deadline");
                 }
                 Ok(Err(error)) => {
@@ -671,7 +674,7 @@ impl Pool {
                             _ = cancel.cancelled() => {
                                 report.outcome = Outcome::Cancelled;
                                 let error = anyhow::anyhow!("job cancelled");
-                                return Err(self.fail(ticket, report, span, error));
+                                return Err(self.fail(ticket, report, span, error).await);
                             }
                             lost = self.confirm_worker_loss(target, &slot.worker.name) => lost,
                         }
@@ -681,10 +684,12 @@ impl Pool {
                     if lost {
                         report.outcome = Outcome::Interrupted;
                     }
-                    let error = self.fail(ticket, report, span, error);
+                    let error = self.fail(ticket, report, span, error).await;
                     if lost {
                         // A stale inventory can still list a reclaimed instance.
-                        self.slots.mark_draining(&slot.worker.name)?;
+                        self.slots
+                            .patiently(|| self.slots.mark_draining(&slot.worker.name))
+                            .await?;
                         if number < limit {
                             continue;
                         }
@@ -701,13 +706,18 @@ impl Pool {
             return false;
         };
         let aws = self.aws(config).await;
+        // An interruption notice that arrives while the database is locked is not on record yet,
+        // so EC2 is asked for longer then.
+        let mut unrecorded = false;
         // Dagger can disconnect before the new EC2 state is visible.
         timeout(Duration::from_secs(15), async {
             loop {
+                unrecorded |= self.slots.locked_out();
                 match aws.state(&target.id).await {
                     Ok(InstanceState::Gone | InstanceState::Stopped) => return true,
                     Ok(state)
                         if state == InstanceState::Stopping
+                            || unrecorded
                             || self.slots.worker_flags(worker).is_ok_and(|flags| flags.0) =>
                     {
                         sleep(Duration::from_secs(1)).await;
@@ -721,7 +731,7 @@ impl Pool {
     }
 
     /// Record a failed attempt and tag its error with how the attempt ended.
-    fn fail(
+    async fn fail(
         &self,
         ticket: &Ticket,
         attempt: Attempt,
@@ -729,11 +739,11 @@ impl Pool {
         error: anyhow::Error,
     ) -> anyhow::Error {
         let outcome = attempt.outcome;
-        let timing = self.record(ticket, attempt, (start, queued_ms));
+        let timing = self.record(ticket, attempt, (start, queued_ms)).await;
         ended(error, outcome, timing)
     }
 
-    fn record(
+    async fn record(
         &self,
         ticket: &Ticket,
         mut attempt: Attempt,
@@ -741,7 +751,7 @@ impl Pool {
     ) -> Timing {
         attempt.finished_ms = now_ms();
         attempt.timing.total_ms = queued_ms.saturating_add(milliseconds(start.elapsed()));
-        if let Err(error) = ticket.record(&attempt) {
+        if let Err(error) = ticket.record(&attempt).await {
             crate::log_line!("buildpool: could not record job timing: {error:#}");
         }
         attempt.timing

@@ -8,6 +8,7 @@ use crate::{
 use tokio::task::JoinHandle;
 
 mod busy;
+mod locked;
 mod stopping;
 
 const LIMIT: Duration = Duration::from_secs(10);

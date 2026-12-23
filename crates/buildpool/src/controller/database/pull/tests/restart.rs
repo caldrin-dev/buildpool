@@ -7,10 +7,10 @@ mod clock;
 mod repeated;
 mod stopping;
 
-const EC2: &str = "ec2-i-0123456789abcdef0";
+pub(super) const EC2: &str = "ec2-i-0123456789abcdef0";
 
 #[derive(Clone, Copy, Debug)]
-enum Place {
+pub(super) enum Place {
     Local,
     Aws,
 }
@@ -29,7 +29,7 @@ fn restart(db: Database, dir: &Path) -> (Database, u64, u64) {
     (db, before + LEASE_MS, now_ms() + LEASE_MS)
 }
 
-fn submit(db: &Database, place: Place, handle: &str) -> i64 {
+pub(super) fn submit(db: &Database, place: Place, handle: &str) -> i64 {
     let market = match place {
         Local => None,
         Aws => Some(Market::Spot),
@@ -39,7 +39,7 @@ fn submit(db: &Database, place: Place, handle: &str) -> i64 {
 
 /// A poll for the one slot of `place`. AWS polls come from different agent
 /// slots, so only the EC2 slot can turn one down.
-fn claim(db: &Database, place: Place, agent: u16, now: u64) -> Option<Lease> {
+pub(super) fn claim(db: &Database, place: Place, agent: u16, now: u64) -> Option<Lease> {
     claim_at(db, place, agent, || now)
 }
 

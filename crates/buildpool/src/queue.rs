@@ -173,7 +173,7 @@ impl Ticket {
         }
     }
 
-    pub fn waiting(&self) -> Result<()> {
+    pub async fn waiting(&self) -> Result<()> {
         match &self.storage {
             Storage::Reserved { .. } => Ok(()),
             Storage::Files { dir, .. } => {
@@ -182,23 +182,31 @@ impl Ticket {
                 new.persist(dir.path().join("waiting.json"))?;
                 Ok(())
             }
-            Storage::Sqlite { database, id, .. } => database.waiting(*id),
+            Storage::Sqlite { database, id, .. } => {
+                database.patiently(|| database.waiting(*id)).await
+            }
         }
     }
 
-    pub fn leased(&self, worker: &str, slot: u16) -> Result<()> {
+    pub async fn leased(&self, worker: &str, slot: u16) -> Result<()> {
         match &self.storage {
             Storage::Reserved { .. } => Ok(()),
             Storage::Files { dir, .. } => Ok(fs::remove_file(dir.path().join("waiting.json"))?),
-            Storage::Sqlite { database, id, .. } => database.running(*id, worker, slot),
+            Storage::Sqlite { database, id, .. } => {
+                database
+                    .patiently(|| database.running(*id, worker, slot))
+                    .await
+            }
         }
     }
 
-    pub fn record(&self, attempt: &Attempt) -> Result<()> {
+    pub async fn record(&self, attempt: &Attempt) -> Result<()> {
         match &self.storage {
             Storage::Reserved { .. } => Ok(()),
             Storage::Files { root, .. } => history::append(root, attempt),
-            Storage::Sqlite { database, id, .. } => database.record(*id, attempt),
+            Storage::Sqlite { database, id, .. } => {
+                database.patiently(|| database.record(*id, attempt)).await
+            }
         }
     }
 }

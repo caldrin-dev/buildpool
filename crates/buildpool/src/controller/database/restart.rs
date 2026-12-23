@@ -2,7 +2,7 @@
 use super::{Database, event, pull, timestamp_ms};
 use crate::queue::now_ms;
 use anyhow::Result;
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 use serde_json::json;
 
 #[cfg(test)]
@@ -65,8 +65,8 @@ pub(super) fn recover(tx: &Transaction<'_>) -> Result<()> {
 /// keeps it, so without it the job has at most opened an engine session for the admission
 /// checks. A recorded attempt means that the job was already ending. A pull job is never
 /// `scheduling`: its lease has its own rules.
-fn has_run_nothing(tx: &Transaction<'_>, id: i64) -> Result<bool> {
-    Ok(tx.query_row(
+fn has_run_nothing(conn: &Connection, id: i64) -> Result<bool> {
+    Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM jobs
          WHERE id=?1 AND status='scheduling' AND started_ms IS NULL
          AND NOT EXISTS (SELECT 1 FROM attempts WHERE job_id=jobs.id))",
@@ -91,6 +91,12 @@ fn requeue_in(tx: &Transaction<'_>, id: i64, reason: &str) -> Result<()> {
 }
 
 impl Database {
+    /// Whether [`Self::requeue`] would return the job to the queue now. Works while the database
+    /// is locked.
+    pub(crate) fn has_run_nothing(&self, id: i64) -> Result<bool> {
+        self.read(|conn| has_run_nothing(conn, id))
+    }
+
     /// Leaves a job to the next controller if nothing of it has run, and says whether it did.
     /// After this the job can no longer start here, because `running` refuses a queued job.
     pub(crate) fn requeue(&self, id: i64) -> Result<bool> {

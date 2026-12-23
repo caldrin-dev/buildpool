@@ -23,6 +23,8 @@ use std::{
 use tokio::sync::Notify;
 
 mod in_flight;
+mod lockout;
+pub(crate) use lockout::{Locked, is_locked, unless_locked};
 mod logs;
 pub(super) mod maintenance;
 pub(super) mod observer;
@@ -38,6 +40,7 @@ mod timings_tests;
 /// Litestream briefly takes the write lock to checkpoint the WAL; that must not fail admission.
 /// Other database work queues behind the mutex while a statement waits, and a pull worker
 /// gives up on a renewal after its 5-second request timeout, so stay below that.
+/// [`lockout`] says what happens when a statement has waited this long.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub(crate) struct Claimed {
@@ -65,6 +68,9 @@ struct Inner {
     connection: Mutex<Connection>,
     /// Always locked before `connection`.
     unreleased: Mutex<Unreleased>,
+    /// Always locked after `connection`, like `unsaved`.
+    lock: lockout::Lock,
+    unsaved: Mutex<pull::Unsaved>,
     _owner: slots::FileLock,
     path: PathBuf,
     notify: Notify,
@@ -135,7 +141,7 @@ fn record_in(connection: &Connection, id: i64, attempt: &Attempt) -> Result<()> 
 fn finish_in(
     tx: &Transaction<'_>,
     id: i64,
-    result: Result<StorageResult>,
+    result: &Result<StorageResult>,
     shutdown: bool,
     now: u64,
 ) -> Result<()> {
@@ -153,7 +159,7 @@ fn finish_in(
                 } else {
                     "failed"
                 };
-                (status, Some(serde_json::to_string(&result)?), None)
+                (status, Some(serde_json::to_string(result)?), None)
             }
             Err(_) if shutdown => (
                 "interrupted",
@@ -270,6 +276,8 @@ impl Database {
         Ok(Self(Arc::new(Inner {
             connection: Mutex::new(conn),
             unreleased: Mutex::default(),
+            lock: lockout::Lock::default(),
+            unsaved: Mutex::default(),
             _owner: owner,
             path,
             notify: Notify::new(),
@@ -296,19 +304,28 @@ impl Database {
         f(&conn)
     }
 
+    /// Every write goes through here. An error for which [`is_locked`] holds means that `f` was
+    /// not called, so the write can be repeated.
     pub(crate) fn transaction<T>(
         &self,
         f: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        let mut conn = self
-            .0
-            .connection
+        self.read(|conn| {
+            let tx = self.0.lock.state()?.begin(conn)?;
+            let mut unsaved = self.unsaved()?;
+            unsaved.save(&tx)?;
+            let value = f(&tx)?;
+            tx.commit()?;
+            unsaved.clear();
+            Ok(value)
+        })
+    }
+
+    fn unsaved(&self) -> Result<MutexGuard<'_, pull::Unsaved>> {
+        self.0
+            .unsaved
             .lock()
-            .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let value = f(&tx)?;
-        tx.commit()?;
-        Ok(value)
+            .map_err(|_| anyhow::anyhow!("unsaved lease renewals lock poisoned"))
     }
 
     pub(super) fn unreleased(&self) -> Result<MutexGuard<'_, Unreleased>> {
@@ -471,7 +488,7 @@ impl Database {
                     Err((part, error)) => finish_in(
                         tx,
                         id,
-                        Err(anyhow::anyhow!(
+                        &Err(anyhow::anyhow!(
                             "this job was stored by another Buildpool version and its stored {part} no longer parses ({error}); submit it again"
                         )),
                         false,
@@ -528,7 +545,7 @@ impl Database {
     pub(crate) fn finish(
         &self,
         id: i64,
-        result: Result<StorageResult>,
+        result: &Result<StorageResult>,
         shutdown: bool,
     ) -> Result<()> {
         self.transaction(|tx| finish_in(tx, id, result, shutdown, now_ms()))?;
@@ -585,7 +602,7 @@ impl Database {
                 finish_in(
                     tx,
                     *id,
-                    Err(anyhow::anyhow!("job exceeded its queue deadline")),
+                    &Err(anyhow::anyhow!("job exceeded its queue deadline")),
                     false,
                     now,
                 )?;

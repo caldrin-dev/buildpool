@@ -10,6 +10,7 @@ use std::sync::{
 };
 
 mod restart;
+mod unsaved;
 
 const WORKER: &str = "pull:studio";
 const PLATFORM: &str = "linux/arm64";
@@ -90,7 +91,7 @@ fn terminal_logs_resume_across_attempts_and_restart_without_other_jobs_or_late_r
     db.append_logs(other, 1, &[("stderr", "other".into())])
         .unwrap();
     db.append_logs(id, 2, &[("stderr", "two".into())]).unwrap();
-    db.finish(id, Err(anyhow::anyhow!("failed")), false)
+    db.finish(id, &Err(anyhow::anyhow!("failed")), false)
         .unwrap();
     db.append_logs(id, 2, &[("stdout", "late".into())]).unwrap();
     drop(db);

@@ -4,7 +4,7 @@
 use super::timestamp_ms;
 use crate::{boot_clock::since_boot_ms, queue::now_ms};
 use anyhow::Result;
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 
 /// `controller_state` key of the wall-clock time minus the time since boot
 /// that the stored deadlines are based on.
@@ -16,6 +16,7 @@ const OFFSET: &str = "pull-clock";
 /// them with, and the tolerance saves a write per reading.
 const DRIFT_MS: i64 = 1_000;
 
+#[derive(Clone, Copy)]
 pub(crate) struct Reading {
     /// The wall-clock time.
     pub(super) wall: u64,
@@ -29,6 +30,7 @@ pub(crate) trait Clock {
     fn read(self, offset: i64) -> Result<Reading>;
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct SystemClock;
 
 impl Clock for SystemClock {
@@ -68,14 +70,25 @@ pub(super) fn base(tx: &Transaction<'_>, wall: u64, boot: u64) -> Result<()> {
     Ok(())
 }
 
-/// Reads the clock. If the wall clock was set, moves every deadline with it, so
-/// that each lease keeps the time it had left.
-pub(super) fn read(tx: &Transaction<'_>, clock: impl Clock) -> Result<Now> {
-    let offset: i64 = tx.query_row(
+fn offset(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row(
         "SELECT value FROM controller_state WHERE key=?1",
         [OFFSET],
         |row| row.get(0),
-    )?;
+    )?)
+}
+
+/// What the stored deadlines are compared with, for a caller that cannot write.
+pub(super) fn lease_now(conn: &Connection, clock: impl Clock) -> Result<u64> {
+    let offset = offset(conn)?;
+    let Reading { boot, .. } = clock.read(offset)?;
+    Ok(u64::try_from(timestamp_ms(boot) + offset)?)
+}
+
+/// Reads the clock. If the wall clock was set, moves every deadline with it, so
+/// that each lease keeps the time it had left.
+pub(super) fn read(tx: &Transaction<'_>, clock: impl Clock) -> Result<Now> {
+    let offset = offset(tx)?;
     let Reading { wall, boot } = clock.read(offset)?;
     let lease_now = timestamp_ms(boot) + offset;
     let step = timestamp_ms(wall) - lease_now;

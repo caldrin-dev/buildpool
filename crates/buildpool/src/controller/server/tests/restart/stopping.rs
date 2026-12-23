@@ -20,7 +20,7 @@ fn refuse(app: &App, id: i64, status: &str) {
 
 /// Starts a controller with one job that runs on the only slot and one that waits for it, and
 /// returns once both have got that far.
-async fn run_and_wait(
+pub(super) async fn run_and_wait(
     app: &App,
     root: &FsPath,
     running: &CancellationToken,
@@ -36,7 +36,7 @@ async fn run_and_wait(
     (controller, runs, waits)
 }
 
-async fn failure(controller: JoinHandle<Result<()>>) -> String {
+pub(super) async fn failure(controller: JoinHandle<Result<()>>) -> String {
     let ended = tokio::time::timeout(LIMIT, controller)
         .await
         .expect("the controller did not stop")
