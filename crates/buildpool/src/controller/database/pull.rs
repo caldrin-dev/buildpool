@@ -414,7 +414,9 @@ impl Database {
             for &(id, leases_aws) in &expired {
                 let mut reason = "job exceeded its queue deadline".to_owned();
                 if leases_aws && let Some(paused) = engine_faults::paused(tx, now)? {
-                    reason = format!("{reason}; paused after an engine fault: {paused}");
+                    reason = format!(
+                        "{reason}; meanwhile paused after an engine fault, for any job: {paused}"
+                    );
                 }
                 record(tx, id, now, Outcome::QueueDeadline, Timing::default())?;
                 finish_in(tx, id, Err(anyhow!(reason)), false, now)?;

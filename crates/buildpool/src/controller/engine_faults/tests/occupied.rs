@@ -140,8 +140,8 @@ fn a_job_that_waited_in_vain_says_which_slots_are_paused() {
     assert_eq!(
         error("leased", Some(Market::OnDemand), 0),
         format!(
-            "{plain}; paused after an engine fault: slot 1 of {} (occupied), \
-             all slots of {} (refused)",
+            "{plain}; meanwhile paused after an engine fault, for any job: \
+             slot 1 of {} (occupied), all slots of {} (refused)",
             offer.worker, dead.worker
         )
     );

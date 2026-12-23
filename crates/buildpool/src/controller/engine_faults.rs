@@ -25,7 +25,7 @@ use std::collections::HashSet;
 pub(super) const COOLDOWN_MS: u64 = 15 * 60 * 1000;
 
 /// A worker found dead is tried after the others until one of its engines
-/// answers, or for this long. So is a slot found occupied, until a job works on
+/// answers, or for this long. So is a slot with a fault, until a job works on
 /// it. An instance that is gone leaves its row behind.
 const REMEMBERED_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -86,18 +86,15 @@ pub(super) fn paused(conn: &Connection, now: u64) -> Result<Option<String>> {
     Ok((!places.is_empty()).then(|| places.join(", ")))
 }
 
-/// Whether an engine of `worker` was found dead and none has answered since, or
-/// `slot`, which the worker would give next, was found occupied and not used
-/// since.
+/// Whether all of `worker` was found dead and no job has worked there since, or
+/// `slot`, which the worker would give next, has a fault on record.
 pub(super) fn suspect(conn: &Connection, worker: &str, slot: Option<u16>) -> Result<bool> {
     Ok(conn
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM engine_faults
-             WHERE worker=?1 AND (fault<>?3 OR slot=?2))",
+             WHERE worker=?1 AND (whole OR slot=?2))",
         )?
-        .query_row(params![worker, slot, EngineFault::Occupied.name()], |row| {
-            row.get(0)
-        })?)
+        .query_row(params![worker, slot], |row| row.get(0))?)
 }
 
 /// The slots of `worker` with a fault on record, also after its cool-down.
@@ -181,13 +178,15 @@ pub(super) fn report(
         remote.slot,
         fault.name()
     );
-    let works: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM jobs
-             WHERE finished_ms>=(SELECT started_ms FROM jobs WHERE id=?1)
-             AND CASE WHEN json_valid(result) THEN json_extract(result,'$.worker')=?2 END)",
-        params![job, worker],
-        |row| row.get(0),
-    )?;
+    // An engine with an earlier session answered, which is proof enough.
+    let works = occupied
+        || tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs
+                 WHERE finished_ms>=(SELECT started_ms FROM jobs WHERE id=?1)
+                 AND CASE WHEN json_valid(result) THEN json_extract(result,'$.worker')=?2 END)",
+            params![job, worker],
+            |row| row.get(0),
+        )?;
     if works && !occupied && (shared || unanswered) {
         return Ok(format!(
             "{found}, but another job finished there meanwhile; still leasing it"
@@ -199,7 +198,7 @@ pub(super) fn report(
              still leasing {worker}"
         ));
     }
-    let whole = !works && !occupied;
+    let whole = !works;
     tx.execute(
         "INSERT OR REPLACE INTO engine_faults(worker,slot,fault,reporter,shared,whole,at_ms)
          VALUES(?1,?2,?3,?4,?5,?6,?7)",

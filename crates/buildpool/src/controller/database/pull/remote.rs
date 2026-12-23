@@ -300,9 +300,9 @@ impl Database {
             else {
                 return Ok((None, false));
             };
-            // A worker whose engine was found dead is the last choice, even
-            // after its cool-down, until a job has worked there again. So is
-            // one that has only a slot left where a job found an earlier session.
+            // A worker found dead is the last choice, even after its cool-down,
+            // until a job has worked there again. So is one that has only slots
+            // left whose own engine was dead or had an earlier session.
             engine_faults::prune(tx, now)?;
             let mut ranked = offers
                 .iter()
