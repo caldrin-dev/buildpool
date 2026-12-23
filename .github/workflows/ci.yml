@@ -62,8 +62,9 @@ jobs:
       - run: cargo test --locked -p buildpool --no-default-features
 
   test-macos:
-    # Controllers and pull agents also run on Macs, with code of their own for
-    # Tart, the sandbox and the clock that the Linux jobs never compile.
+    # Controllers and pull agents also run on Macs. The Linux jobs compile that
+    # code, but run it with Linux's clock, filesystem and tools, and leave out
+    # the Tart slot tests.
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
