@@ -3,6 +3,7 @@ use crate::{
     Provider,
     config::{Config, Worker},
     controller::Admission,
+    engine::admission::admits,
     fleet::{Candidate, FleetMembership, Target},
 };
 use std::{num::NonZeroU16, path::Path};
@@ -172,9 +173,9 @@ fn a_controller_job_never_lands_on_a_pull_leases_only_entry() {
             pull: false,
             ..request("linux/amd64", age)
         };
-        let names: Vec<_> = pool
-            .admitted(candidates(), &push)
+        let names: Vec<_> = candidates()
             .into_iter()
+            .filter(|candidate| admits(Some(aws), candidate, &push))
             .map(|candidate| candidate.worker.name)
             .collect();
         assert_eq!(names, ["ec2-i-00000000000000001"], "spot {spot} age {age}");
@@ -194,13 +195,15 @@ fn a_controller_job_never_lands_on_a_pull_leases_only_entry() {
         pull: false,
         ..request("linux/amd64", 600)
     };
-    let candidates = fleet::cached(unflagged.config.aws.as_ref().unwrap(), &unflagged.slots)
+    let aws = unflagged.config.aws.as_ref();
+    let candidates = fleet::cached(aws.unwrap(), &unflagged.slots)
         .unwrap()
         .candidates;
-    assert_eq!(unflagged.admitted(candidates, &push).len(), 3);
+    let admitted = candidates.iter().filter(|c| admits(aws, c, &push));
+    assert_eq!(admitted.count(), 3);
 }
 
-/// The scheduler itself, not just the `admitted` filter, keeps a controller
+/// The scheduler itself, not just the `admits` filter, keeps a controller
 /// job off a pull-leases-only entry: admission tries the SSM instance and
 /// never attempts a connection to the flagged fleets.
 #[tokio::test]

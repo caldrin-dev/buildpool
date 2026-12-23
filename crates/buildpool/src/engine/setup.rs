@@ -1,13 +1,16 @@
 //! Builds a pool: from worker settings alone, from a config file, or for a
 //! controller.
-use super::{Pool, close, readiness, start, tart};
+use super::{Pool, close, inventory, line, readiness, start, tart};
 use crate::egress::{self, Egress};
 use crate::slots::Slots;
 use crate::source_files::SourceFiles;
 use crate::storage::Storage;
 use crate::{Config, Worker, controller};
 use anyhow::{Context, Result, ensure};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::sync::OnceCell;
 
 impl Pool {
@@ -19,10 +22,12 @@ impl Pool {
             egress: None,
             leased_egress: None,
             slots: Slots::open(state)?,
+            line: line::Line::default(),
             source_files: None,
             storage: None,
             dagger,
-            aws: OnceCell::new(),
+            aws: Arc::new(OnceCell::new()),
+            refreshes: inventory::Refreshes::default(),
             tart: tart::Host::default(),
             start: start::Start::default(),
             closing: close::Closing::default(),
@@ -112,10 +117,12 @@ impl Pool {
             egress,
             leased_egress: None,
             slots: Slots::Sqlite(database),
+            line: line::Line::default(),
             source_files,
             storage,
             dagger,
-            aws: OnceCell::new(),
+            aws: Arc::new(OnceCell::new()),
+            refreshes: inventory::Refreshes::default(),
             tart: tart::Host::default(),
             start: start::Start::default(),
             closing: close::Closing::default(),

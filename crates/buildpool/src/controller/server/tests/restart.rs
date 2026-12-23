@@ -132,6 +132,50 @@ async fn a_job_waiting_for_a_slot_survives_a_stop_and_a_kill_and_then_runs_once(
 }
 
 #[tokio::test]
+async fn a_requeued_job_runs_before_one_submitted_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = fake::session_api(Run::Exits(0)).await;
+    let dagger = fake::dagger(dir.path(), api, "exit 0");
+    let app = state(dir.path(), dagger.clone());
+    let db = app.database.direct().clone();
+    assert_eq!(db.lease("engine", 1, &[]).unwrap(), Some(1));
+    let old = submit(&app, dir.path()).await;
+    let controller = start(&app).await;
+    until("the claim", || job(&app, old).status == "scheduling").await;
+    let new = submit_as(&app, dir.path(), "ci:restart:2", None).await;
+    stop(app.clone(), controller).await;
+    assert_eq!(job(&app, old).status, "queued");
+    drop((app, db));
+
+    let app = state(dir.path(), dagger);
+    *app.max_in_flight.lock().unwrap() = NonZeroUsize::new(2).unwrap();
+    let db = app.database.direct().clone();
+    assert_eq!(db.lease("engine", 1, &[]).unwrap(), Some(1));
+    let controller = start(&app).await;
+    until("both claims", || {
+        [old, new]
+            .iter()
+            .all(|id| job(&app, *id).status == "scheduling")
+    })
+    .await;
+    db.release_slot("engine", 1).unwrap();
+    until("the end of both jobs", || {
+        [old, new].iter().all(|id| job(&app, *id).is_terminal())
+    })
+    .await;
+    let started = [old, new].map(|id| {
+        let events = db.changes(id, 0).unwrap();
+        events
+            .iter()
+            .find(|event| event.kind == "running")
+            .unwrap()
+            .id
+    });
+    assert!(started[0] < started[1], "{started:?}");
+    stop(app, controller).await;
+}
+
+#[tokio::test]
 async fn a_stop_requeues_a_job_that_is_still_connecting_and_frees_its_slot() {
     let dir = tempfile::tempdir().unwrap();
     // This engine accepts the session and never answers.
