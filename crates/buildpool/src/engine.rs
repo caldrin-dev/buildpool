@@ -2,7 +2,7 @@ use crate::aws::{Aws, InstanceState, Tunnel};
 use crate::dagger::{self, Session, SourceSettings};
 use crate::egress::{self, Egress};
 use crate::ended::{Unclosed, ended};
-use crate::fleet::{self, Inventory, Target};
+use crate::fleet::{self, Target};
 use crate::queue::{Request, Ticket, milliseconds, now_ms};
 use crate::slots::{Slot, Slots};
 use crate::source_files::SourceFiles;
@@ -14,6 +14,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -27,6 +28,7 @@ mod authorization;
 mod close;
 #[cfg(test)]
 pub(crate) mod fake;
+mod inventory;
 mod line;
 mod readiness;
 mod remote;
@@ -48,7 +50,8 @@ pub struct Pool {
     source_files: Option<SourceFiles>,
     storage: Option<Storage>,
     dagger: PathBuf,
-    aws: OnceCell<Aws>,
+    aws: Arc<OnceCell<Aws>>,
+    refreshes: inventory::Refreshes,
     tart: tart::Host,
     /// How long a leased engine may take to start.
     start: start::Start,
@@ -178,13 +181,6 @@ impl Pool {
                 .collect(),
             problems: inventory.problems,
         })
-    }
-
-    async fn cloud_candidates(&self) -> Result<Inventory> {
-        let Some(config) = &self.config.aws else {
-            return Ok(Inventory::default());
-        };
-        fleet::refresh(config, self.aws(config), &self.slots).await
     }
 
     pub fn history(&self, since: Duration) -> Result<Vec<Attempt>> {

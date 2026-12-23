@@ -1,9 +1,9 @@
 use super::{
     Connected, Pool,
-    line::{Grant, Want},
+    line::{Avoid, Grant, Need},
 };
 use crate::aws::Tunnel;
-use crate::config::Transport;
+use crate::config::{AwsConfig, Transport};
 use crate::controller::pull::EgressGrant;
 use crate::dagger::Session;
 use crate::fleet::{self, Candidate, Target};
@@ -35,11 +35,8 @@ impl Pool {
         storage: bool,
     ) -> Result<Connected> {
         let request = &ticket.request;
-        let spot_first = self
-            .config
-            .aws
-            .as_ref()
-            .is_some_and(|config| fleet::spot_first(config, request));
+        let aws = self.config.aws.as_ref();
+        let spot_first = aws.is_some_and(|config| fleet::spot_first(config, request));
         let candidates: Vec<Candidate> = self
             .workers()
             .iter()
@@ -54,18 +51,18 @@ impl Pool {
                 || matches!(&job.container, crate::ContainerSource::Image(image)
                     if candidate.worker.engine.as_deref().and_then(|e| e.strip_prefix("tart://")) == Some(image.as_str())))
             .collect();
-        let managed = self
-            .config
-            .aws
-            .as_ref()
-            .is_some_and(|config| fleet::supports(config, request));
+        let managed = aws.is_some_and(|config| fleet::supports(config, request));
         ensure!(
             !candidates.is_empty() || managed,
             "no configured worker matches {} and the selected provider and market",
             request.platform
         );
-        let place = self.line.join(ticket.order());
-        let mut cloud = Vec::new();
+        let need = Need {
+            request: request.clone(),
+            spot_first,
+            workers: candidates,
+        };
+        let place = self.line.join(ticket.order(), need);
         let deadline = Instant::now()
             .checked_add(if wait.is_zero() {
                 STATIC_CONNECTION_TIMEOUT + NETWORK_ADMISSION_TIMEOUT
@@ -73,7 +70,7 @@ impl Pool {
                 wait
             })
             .context("slot wait is too long")?;
-        let mut errors = HashMap::new();
+        let mut errors: HashMap<String, (Instant, String)> = HashMap::new();
         let mut slot_errors: HashMap<String, HashMap<u16, (Instant, String)>> = HashMap::new();
         let mut cloud_problem = None;
         let mut refresh = spot_first;
@@ -86,13 +83,14 @@ impl Pool {
                 );
                 tokio::select! {
                     biased;
-                    // A slot is there now. If it fails, refresh before waiting again.
+                    // A slot is there now, and the refresh ends by itself. If the
+                    // slot fails, refresh again before waiting.
                     () = place.granted() => refresh = false,
                     inventory = inventory => match inventory {
                         Ok(Ok(inventory)) => {
-                            cloud = self.admitted(inventory.candidates, request);
                             cloud_problem = (!inventory.problems.is_empty())
                                 .then(|| inventory.problems.join("; "));
+                            place.renew(inventory.candidates);
                         }
                         Ok(Err(error)) => cloud_problem = Some(format!("{error:#}")),
                         Err(_) => cloud_problem = Some("AWS inventory refresh timed out".into()),
@@ -102,39 +100,31 @@ impl Pool {
             // One pass tries each worker at most once.
             let mut tried: HashSet<String> = HashSet::new();
             loop {
-                let now = Instant::now();
-                if now >= deadline {
+                if Instant::now() >= deadline {
                     break;
                 }
-                let mut wants: Vec<_> = candidates
+                let cooling = errors
                     .iter()
-                    .chain(&cloud)
-                    .filter(|candidate| {
-                        let name = &candidate.worker.name;
-                        matches_request(candidate, request, spot_first)
-                            && !tried.contains(name)
-                            && errors.get(name).is_none_or(|(until, _)| now >= *until)
-                    })
-                    .map(|candidate| Want {
-                        candidate: candidate.clone(),
-                        excluded: slot_errors
-                            .get(&candidate.worker.name)
-                            .into_iter()
-                            .flat_map(|failures| failures.keys().copied())
-                            .collect(),
-                    })
-                    .collect();
-                if spot_first {
-                    wants.sort_by_key(|want| !is_spot(&want.candidate));
-                }
-                let Some(Grant { want, rest, slot }) = place.ask(wants, &self.slots)? else {
+                    .map(|(name, (until, _))| (name.clone(), Some(*until)));
+                let avoid = Avoid {
+                    workers: cooling
+                        .chain(tried.iter().map(|name| (name.clone(), None)))
+                        .collect(),
+                    slots: slot_errors
+                        .iter()
+                        .map(|(name, failures)| (name.clone(), failures.keys().copied().collect()))
+                        .collect(),
+                };
+                let Some(Grant {
+                    candidate,
+                    rest,
+                    slot,
+                }) = place.ask(avoid, aws, &self.slots)?
+                else {
                     break;
                 };
-                let Want {
-                    candidate,
-                    excluded,
-                } = want;
                 let name = candidate.worker.name.clone();
+                let failed_slots = slot_errors.get(&name).map_or(0, HashMap::len);
                 // Each Tart slot has its own lock, so a held slot must
                 // not keep the scheduler from the worker's other slots.
                 let resource_worker = candidate
@@ -144,15 +134,13 @@ impl Pool {
                     || candidate.worker.platform == "darwin/arm64";
                 let failed_slot = resource_worker.then_some(slot.number);
                 let mut budget = deadline.saturating_duration_since(Instant::now());
-                if resource_worker && excluded.len() + 1 < usize::from(candidate.worker.slots.get())
-                {
+                if resource_worker && failed_slots + 1 < usize::from(candidate.worker.slots.get()) {
                     budget = budget.min(ADMISSION_WITH_FALLBACK_TIMEOUT);
                 }
                 // Leave time for a free fallback without leasing it. The
                 // current lease drops on failure before the next iteration.
                 for other in rest
                     .iter()
-                    .map(|want| &want.candidate)
                     .filter(|other| !spot_first || is_spot(other) == is_spot(&candidate))
                 {
                     let worker = &other.worker;
@@ -396,25 +384,19 @@ impl Pool {
             network_checks_ms: Some(milliseconds(checks_start.elapsed())),
         })
     }
-
-    /// The inventory candidates this controller may run `request` on. An
-    /// entry kept for pull leases only never runs a controller job: the
-    /// controller may have no route to its engine.
-    pub(super) fn admitted(&self, candidates: Vec<Candidate>, request: &Request) -> Vec<Candidate> {
-        let aws = self.config.aws.as_ref();
-        candidates
-            .into_iter()
-            .filter(|candidate| {
-                candidate
-                    .target
-                    .as_ref()
-                    .is_none_or(|target| aws.is_some_and(|aws| fleet::admits(aws, request, target)))
-            })
-            .collect()
-    }
 }
 
-fn is_spot(candidate: &Candidate) -> bool {
+/// Whether this controller may run `request` on `candidate`. An entry kept for
+/// pull leases only never runs a controller job: the controller may have no
+/// route to its engine.
+pub(super) fn admits(aws: Option<&AwsConfig>, candidate: &Candidate, request: &Request) -> bool {
+    candidate
+        .target
+        .as_ref()
+        .is_none_or(|target| aws.is_some_and(|aws| fleet::admits(aws, request, target)))
+}
+
+pub(super) fn is_spot(candidate: &Candidate) -> bool {
     candidate
         .target
         .as_ref()

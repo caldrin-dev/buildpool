@@ -1,6 +1,7 @@
 use super::*;
 use crate::{Provider, config::Worker};
-use std::num::NonZeroU16;
+use std::{num::NonZeroU16, path::Path, time::Duration};
+use tempfile::TempDir;
 
 fn worker(name: &str, slots: u16) -> Worker {
     Worker {
@@ -12,13 +13,25 @@ fn worker(name: &str, slots: u16) -> Worker {
     }
 }
 
-fn wants(worker: &Worker, excluded: &[u16]) -> Want {
-    Want {
-        candidate: Candidate {
-            worker: worker.clone(),
-            target: None,
+fn candidate(worker: &Worker) -> Candidate {
+    Candidate {
+        worker: worker.clone(),
+        target: None,
+    }
+}
+
+/// A job that can use `workers`, the best one first.
+fn need(workers: &[&Worker]) -> Need {
+    Need {
+        request: Request {
+            platform: "linux/amd64".into(),
+            provider: None,
+            spot: false,
+            submitted_ms: 0,
+            pull: false,
         },
-        excluded: excluded.into(),
+        spot_first: false,
+        workers: workers.iter().map(|worker| candidate(worker)).collect(),
     }
 }
 
@@ -26,74 +39,155 @@ fn slot(grant: Option<Grant>) -> Option<(String, u16)> {
     grant.map(|grant| (grant.slot.worker.name.clone(), grant.slot.number))
 }
 
+struct Scene {
+    dir: TempDir,
+    slots: Slots,
+    line: Line,
+}
+
+impl Scene {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let slots = Slots::open(dir.path()).unwrap();
+        let line = Line::default();
+        Self { dir, slots, line }
+    }
+
+    /// `place` looks for a slot and leaves nothing out.
+    fn look(&self, place: &Place) -> Result<Option<Grant>> {
+        place.ask(Avoid::default(), None, &self.slots)
+    }
+
+    /// Takes every slot of `worker`.
+    fn fill(&self, worker: &Worker) -> Vec<Slot> {
+        std::iter::from_fn(|| self.slots.try_acquire(worker).unwrap()).collect()
+    }
+}
+
+/// Makes every question about `worker` fail.
+fn break_worker(state: &Path, worker: &Worker) {
+    std::fs::create_dir(state.join(format!("{}.gate", worker.name))).unwrap();
+}
+
 #[test]
 fn an_older_job_does_not_hold_back_a_slot_it_cannot_use() {
-    let dir = tempfile::tempdir().unwrap();
-    let slots = Slots::open(dir.path()).unwrap();
-    let line = Line::default();
+    let scene = Scene::new();
     let (failed, paused, pair) = (worker("failed", 1), worker("paused", 1), worker("pair", 2));
-    slots.mark_draining("paused").unwrap();
-    let busy = slots.try_acquire(&pair).unwrap().unwrap();
+    scene.slots.mark_draining("paused").unwrap();
+    let busy = scene.slots.try_acquire(&pair).unwrap().unwrap();
     assert_eq!(busy.number, 1);
 
-    // The older job failed on slot 2 and on the other worker, and may still use a paused one.
-    let old = line.join(1);
-    let first = old
-        .ask(vec![wants(&paused, &[]), wants(&pair, &[2])], &slots)
-        .unwrap();
-    assert!(first.is_none());
-    let new = line.join(2);
-    let ask = |want| slot(new.ask(vec![want], &slots).unwrap());
-    assert_eq!(ask(wants(&paused, &[])), None);
-    assert_eq!(ask(wants(&failed, &[])), Some(("failed".into(), 1)));
-    assert_eq!(ask(wants(&pair, &[])), Some(("pair".into(), 2)));
+    // The older job failed on slot 2 and on another worker, and may still use a paused one.
+    let old = scene.line.join(1, need(&[&failed, &paused, &pair]));
+    let avoid = Avoid {
+        workers: HashMap::from([("failed".into(), None)]),
+        slots: HashMap::from([("pair".into(), vec![2])]),
+    };
+    assert!(old.ask(avoid, None, &scene.slots).unwrap().is_none());
+    let new = |worker| {
+        let place = scene.line.join(2, need(&[worker]));
+        slot(scene.look(&place).unwrap())
+    };
+    assert_eq!(new(&paused), None);
+    assert_eq!(new(&failed), Some(("failed".into(), 1)));
+    assert_eq!(new(&pair), Some(("pair".into(), 2)));
 
     // The slot the older job can use goes to it.
+    let other = scene.slots.try_acquire(&pair).unwrap().unwrap();
+    assert_eq!(other.number, 2);
     drop(busy);
-    assert_eq!(ask(wants(&pair, &[2])), None);
-    let given = old.ask(Vec::new(), &slots).unwrap();
+    assert_eq!(new(&pair), None);
+    let given = scene.look(&old).unwrap();
     assert_eq!(slot(given), Some(("pair".into(), 1)));
 }
 
 #[test]
 fn a_job_gets_one_slot_by_its_own_preference() {
-    let dir = tempfile::tempdir().unwrap();
-    let slots = Slots::open(dir.path()).unwrap();
-    let line = Line::default();
+    let scene = Scene::new();
     let (one, two) = (worker("one", 1), worker("two", 1));
-    let busy = [&one, &two].map(|worker| slots.try_acquire(worker).unwrap().unwrap());
-    let both = || vec![wants(&two, &[]), wants(&one, &[])];
+    let busy = [&one, &two].map(|worker| scene.fill(worker));
     // Two direct jobs can be submitted in the same millisecond.
-    let (old, new) = (line.join(1), line.join(1));
-    assert!(old.ask(both(), &slots).unwrap().is_none());
+    let [old, new] = [(); 2].map(|()| scene.line.join(1, need(&[&two, &one])));
+    assert!(scene.look(&old).unwrap().is_none());
     drop(busy);
 
-    let last = new.ask(both(), &slots).unwrap().unwrap();
+    let last = scene.look(&new).unwrap().unwrap();
     assert_eq!(last.slot.worker.name, "one");
     assert!(last.rest.is_empty());
-    let first = old.ask(both(), &slots).unwrap().unwrap();
-    assert_eq!(first.want.candidate.worker.name, "two");
+    let first = scene.look(&old).unwrap().unwrap();
+    assert_eq!(first.candidate.worker.name, "two");
     assert_eq!(first.slot.worker.name, "two");
     assert_eq!(first.rest.len(), 1);
 }
 
 #[tokio::test]
 async fn a_job_that_leaves_gives_back_the_slot_it_did_not_take() {
-    let dir = tempfile::tempdir().unwrap();
-    let slots = Slots::open(dir.path()).unwrap();
-    let line = Line::default();
+    let scene = Scene::new();
     let only = worker("only", 1);
-    let busy = slots.try_acquire(&only).unwrap().unwrap();
-    let (old, new) = (line.join(1), line.join(2));
-    assert!(old.ask(vec![wants(&only, &[])], &slots).unwrap().is_none());
+    let busy = scene.fill(&only);
+    let [old, new] = [1, 2].map(|order| scene.line.join(order, need(&[&only])));
+    assert!(scene.look(&old).unwrap().is_none());
     assert!(futures::poll!(std::pin::pin!(old.granted())).is_pending());
     drop(busy);
 
-    let ask = || slot(new.ask(vec![wants(&only, &[])], &slots).unwrap());
-    assert_eq!(ask(), None);
+    assert!(scene.look(&new).unwrap().is_none());
     old.granted().await;
-    assert_eq!(slots.occupied(&only).unwrap(), 1);
+    assert_eq!(scene.slots.occupied(&only).unwrap(), 1);
     drop(old);
-    assert_eq!(slots.occupied(&only).unwrap(), 0);
-    assert_eq!(ask(), Some(("only".into(), 1)));
+    assert_eq!(scene.slots.occupied(&only).unwrap(), 0);
+    assert_eq!(slot(scene.look(&new).unwrap()), Some(("only".into(), 1)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_job_that_failed_on_a_worker_is_served_again_once_that_has_cooled() {
+    let scene = Scene::new();
+    let only = worker("only", 1);
+    let [old, new] = [1, 2].map(|order| scene.line.join(order, need(&[&only])));
+    let until = Instant::now() + Duration::from_secs(5);
+    let avoid = Avoid {
+        workers: HashMap::from([("only".into(), Some(until))]),
+        slots: HashMap::new(),
+    };
+    assert!(old.ask(avoid, None, &scene.slots).unwrap().is_none());
+
+    assert!(scene.look(&new).unwrap().is_some());
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert!(scene.look(&new).unwrap().is_none());
+    assert!(scene.look(&old).unwrap().is_some());
+}
+
+#[test]
+fn an_error_ends_the_round_and_reaches_only_the_job_that_looks() {
+    let scene = Scene::new();
+    let (one, two, broken) = (worker("one", 1), worker("two", 1), worker("broken", 1));
+    break_worker(scene.dir.path(), &broken);
+    let first = scene.line.join(1, need(&[&one]));
+    let second = scene.line.join(2, need(&[&broken]));
+    let third = scene.line.join(3, need(&[&two]));
+    assert!(scene.look(&second).is_err());
+    assert!(scene.look(&third).is_err());
+    assert_eq!(scene.slots.occupied(&two).unwrap(), 0);
+
+    // The slot the first job got before the error is still its own.
+    assert_eq!(slot(scene.look(&first).unwrap()), Some(("one".into(), 1)));
+    drop(second);
+    assert_eq!(slot(scene.look(&third).unwrap()), Some(("two".into(), 1)));
+}
+
+#[test]
+fn a_worker_is_not_asked_again_for_what_it_refused() {
+    let (pair, other) = (
+        candidate(&worker("pair", 2)),
+        candidate(&worker("other", 2)),
+    );
+    let mut refusals = Refusals::default();
+    assert!(!refusals.cover(&pair, &[]) && !refusals.cover(&pair, &[1]));
+    assert!(refusals.cover(&pair, &[2, 1]), "no slot is left to ask for");
+
+    refusals.0.push((pair.clone(), vec![1]));
+    assert!(refusals.cover(&pair, &[1]));
+    assert!(!refusals.cover(&pair, &[]) && !refusals.cover(&pair, &[2]));
+    assert!(!refusals.cover(&other, &[1]));
+    refusals.0.push((pair.clone(), Vec::new()));
+    assert!(refusals.cover(&pair, &[]) && refusals.cover(&pair, &[2]));
 }

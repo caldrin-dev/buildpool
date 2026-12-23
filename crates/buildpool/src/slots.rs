@@ -126,6 +126,7 @@ impl Drop for Exclusive {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum Slots {
     Files(PathBuf),
     Sqlite(Database),
