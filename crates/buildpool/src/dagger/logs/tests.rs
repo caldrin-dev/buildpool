@@ -1,5 +1,6 @@
 use super::{
-    BATCH_LIMIT, BATCH_WINDOW, Capture, LIMIT, LogTarget, RETRY_LIMIT, finished_rows as rows,
+    BATCH_LIMIT, BATCH_WINDOW, Capture, LogTarget, RETRY_LIMIT,
+    limit::{END, LIMIT, RECORDS},
     retry_pause,
 };
 use crate::{
@@ -23,10 +24,6 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-const NOTICE: (&str, &str) = (
-    "notice",
-    "Log limit reached. Use the finished job result for full output.\n",
-);
 const TRACE: &str = "trace";
 const OPEN: JobEgress = JobEgress {
     run: None,
@@ -340,7 +337,7 @@ async fn output_held_back_by_failed_writes_stops_at_the_limit_and_says_so() {
     fixture.execute_batch(REFUSE);
     let quarter = "x".repeat(LIMIT / 4);
     let observe = async {
-        for _ in 0..5 {
+        for _ in 0..4 {
             engine.prints(&quarter);
             sleep(BATCH_WINDOW * 2).await;
         }
@@ -354,7 +351,9 @@ async fn output_held_back_by_failed_writes_stops_at_the_limit_and_says_so() {
         let (stream, text) = saved.pop().unwrap();
         assert_eq!(stream, "notice");
         assert!(text.starts_with("Live log limit reached."), "{text}");
-        assert!(saved == stdout([&quarter; 4]));
+        // The last one is cut, to leave room for the end of the output.
+        let cut = &quarter[END..];
+        assert!(saved == stdout([&quarter, &quarter, &quarter, cut]));
     };
     tokio::select! {
         _ = fixture.capture().follow(Some(response), pending()) => panic!("the command ended"),
@@ -428,53 +427,184 @@ async fn the_record_limit_counts_batched_rows() {
     let result = fixture.capture().follow(Some(response), execution).await;
     assert!(result.is_ok());
     let mut saved = fixture.saved();
+    // Four records are left for the end, which here needs one.
+    assert_eq!(saved.pop(), Some(("stdout".into(), "x".repeat(12))));
     let (stream, text) = saved.pop().unwrap();
     assert_eq!(stream, "notice");
     assert!(text.starts_with("Live log limit reached."), "{text}");
-    assert_eq!(saved.len(), 8192);
+    assert_eq!(saved.len(), RECORDS - 4);
+    assert!(saved == stdout(vec!["x"; RECORDS - 4]));
 }
 
-#[test]
-fn finished_output_is_cut_at_the_limit_and_stderr_keeps_its_share() {
-    assert_eq!(
-        rows("out\n", "", 10),
-        [("stdout", "out\n".to_owned())],
-        "short output is kept whole"
-    );
-    let long = "o".repeat(30);
-    assert_eq!(
-        rows(&long, "err\n", 10),
-        [
-            ("stdout", "o".repeat(6)),
-            ("stderr", "err\n".into()),
-            (NOTICE.0, NOTICE.1.into())
-        ],
-        "oversized stdout is cut, not dropped, and leaves room for stderr"
-    );
-    assert_eq!(
-        rows(&long, &"e".repeat(30), 10),
-        [
-            ("stdout", "o".repeat(5)),
-            ("stderr", "e".repeat(5)),
-            (NOTICE.0, NOTICE.1.into())
-        ]
-    );
-    assert_eq!(
-        rows("o\n", &"e".repeat(30), 10),
-        [
-            ("stdout", "o\n".into()),
-            ("stderr", "e".repeat(8)),
-            (NOTICE.0, NOTICE.1.into())
-        ],
-        "stderr uses what stdout leaves"
-    );
-    // A three-byte character never splits.
-    assert_eq!(
-        rows("aaéé", "", 4),
-        [("stdout", "aaé".into()), (NOTICE.0, NOTICE.1.into())]
-    );
-    assert_eq!(
-        rows("ab€", "", 4),
-        [("stdout", "ab".into()), (NOTICE.0, NOTICE.1.into())]
-    );
+/// The numbered lines of a command that prints more than the limit.
+fn numbered(lines: usize) -> String {
+    (0..lines).map(|n| format!("{n:07} {:056}\n", 0)).collect()
+}
+
+/// Prints `text` at once, in a few pieces that each fit into one event.
+fn burst(engine: &Engine, mut text: &str) {
+    while !text.is_empty() {
+        let (piece, rest) = text.split_at(text.floor_char_boundary(1_300_000));
+        engine.prints(piece);
+        text = rest;
+    }
+}
+
+/// What the log holds of a failed command that printed `text` in a burst,
+/// with `stderr` only in the result. It ends once the live output is saved.
+async fn printed(text: &str, stderr: &str) -> Vec<(String, String)> {
+    let fixture = Fixture::new();
+    let (engine, response) = Engine::new();
+    burst(&engine, text);
+    let execution = async {
+        sleep(BATCH_WINDOW * 2).await;
+        let mut result = exited(text);
+        result.exit_code = 17;
+        result.stderr = stderr.into();
+        Ok(result)
+    };
+    let result = fixture.capture().follow(Some(response), execution).await;
+    assert!(result.is_ok());
+    fixture.saved()
+}
+
+/// Checks a log that holds the start of `text`, one live notice, one notice
+/// of the gap and the end of `text`, and that fills the limit but for `spare`.
+fn assert_start_and_end(saved: &[(String, String)], text: &str, spare: usize) {
+    let live = saved
+        .iter()
+        .position(|(_, text)| text.starts_with("Live log limit reached."))
+        .expect("no live notice");
+    let start: String = saved[..live].iter().map(|(_, text)| &**text).collect();
+    let [(stream, _), (gap, missing), (last, end)] = &saved[live..] else {
+        panic!("{} rows after the start", saved.len() - live);
+    };
+    assert_eq!([stream, gap, last], ["notice", "notice", "stdout"]);
+    assert!(text.starts_with(&start) && text.ends_with(end.as_str()));
+    let kept = start.len() + end.len();
+    assert!(kept <= LIMIT && kept + spare >= LIMIT, "{kept} bytes kept");
+    let bytes = format!(" {} bytes of stdout are missing here.", text.len() - kept);
+    assert!(missing.contains(&bytes), "{missing}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_burst_is_kept_up_to_the_limit_with_its_last_lines() {
+    let text = numbered(80_000) + "FINAL ERROR\n";
+    // One line is 65 bytes, and there are two cuts.
+    let saved = printed(&text, "").await;
+    assert_start_and_end(&saved, &text, 2 * 65);
+    let cut = &saved[1].1;
+    assert!(cut.ends_with('\n'), "the live output ends inside a line");
+    let (_, end) = saved.last().unwrap();
+    assert!(end.ends_with("0\nFINAL ERROR\n"));
+    assert!(end.lines().count() > 900 && end.as_bytes()[7] == b' ');
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_huge_line_is_cut_between_characters() {
+    // The odd start puts both cuts inside a three-byte character.
+    for start in ["", "a", "ab"] {
+        let text = format!("{start}{}", "€".repeat(LIMIT / 2));
+        let saved = printed(&text, "").await;
+        assert_start_and_end(&saved, &text, 4);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_burst_that_the_live_stream_missed_is_cut_the_same_way() {
+    let fixture = Fixture::new();
+    let text = numbered(80_000);
+    let execution = async { Ok(exited(&text)) };
+    let result = fixture.capture().follow(None, execution).await;
+    assert!(result.is_ok());
+    let saved = fixture.saved();
+    let [(_, start), (stream, _), (_, end)] = &saved[..] else {
+        panic!("{} rows", saved.len());
+    };
+    assert_eq!(stream, "notice");
+    assert!(text.starts_with(start.as_str()) && text.ends_with(end.as_str()));
+    let kept = start.len() + end.len();
+    assert!(kept <= LIMIT && kept + 2 * 65 >= LIMIT, "{kept} bytes kept");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_error_on_stderr_follows_oversized_stdout() {
+    let text = numbered(80_000);
+    let saved = printed(&text, "error: failed\n").await;
+    let (error, rest) = saved.split_last().unwrap();
+    assert_eq!(*error, ("stderr".into(), "error: failed\n".into()));
+    assert_start_and_end(rest, &text, 14 + 2 * 65);
+}
+
+#[tokio::test(start_paused = true)]
+async fn output_just_within_the_limit_is_complete() {
+    let text = numbered(LIMIT / 65);
+    let mut saved = printed(&text, "").await;
+    saved.retain(|(stream, _)| stream != "notice");
+    let kept: String = saved.iter().map(|(_, text)| &**text).collect();
+    assert!(kept == text, "{} of {} bytes kept", kept.len(), text.len());
+}
+
+/// What the log holds of a command that printed `text`, if the live stream
+/// carried only `live`.
+async fn printed_with_gaps(live: &[&str], text: &str) -> Vec<(String, String)> {
+    let fixture = Fixture::new();
+    let (engine, response) = Engine::new();
+    for piece in live {
+        burst(&engine, piece);
+    }
+    let execution = async {
+        sleep(BATCH_WINDOW * 2).await;
+        Ok(exited(text))
+    };
+    let result = fixture.capture().follow(Some(response), execution).await;
+    assert!(result.is_ok());
+    fixture.saved()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_character_split_over_two_lost_records_does_not_hide_the_end() {
+    // The engine cannot encode half a character, so it drops both records.
+    let text = "one\nprix : 5 €\nthree\nFINAL ERROR\n";
+    let mut saved = printed_with_gaps(&["one\n", "three\n"], text).await;
+    let end = "prix : 5 €\nthree\nFINAL ERROR\n";
+    assert_eq!(saved.pop(), Some(("stdout".into(), end.into())));
+    let (stream, notice) = saved.pop().unwrap();
+    assert_eq!(stream, "notice");
+    assert!(notice.contains("may repeat lines"), "{notice}");
+    assert_eq!(saved, stdout(["one\n", "three\n"]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_live_log_with_a_gap_still_gets_the_end_of_the_result() {
+    let text = numbered(80_000) + "FINAL ERROR\n";
+    let saved = printed_with_gaps(&[&text[..650], &text[1300..]], &text).await;
+    let [.., (live, full), (gap, differs), (stream, end)] = &saved[..] else {
+        panic!("{} rows", saved.len());
+    };
+    assert_eq!([live, gap, stream], ["notice", "notice", "stdout"]);
+    assert!(full.starts_with("Live log limit reached."), "{full}");
+    assert!(differs.contains("live stdout differs"), "{differs}");
+    assert!(text.ends_with(end.as_str()) && end.ends_with("0\nFINAL ERROR\n"));
+    assert!(end.len() <= END && end.len() + 65 > END, "{}", end.len());
+    let output = saved.iter().filter(|(stream, _)| stream != "notice");
+    let kept: usize = output.map(|(_, text)| text.len()).sum();
+    assert!(kept <= LIMIT, "{kept} bytes kept");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stopped_attempt_keeps_the_start_of_a_burst_and_one_notice() {
+    let fixture = Fixture::new();
+    let (engine, response) = Engine::new();
+    let text = numbered(80_000);
+    burst(&engine, &text);
+    let attempt = fixture.capture().follow(Some(response), pending());
+    assert!(timeout(BATCH_WINDOW * 2, attempt).await.is_err());
+    let saved = fixture.saved();
+    let ((stream, notice), kept) = saved.split_last().unwrap();
+    assert_eq!(stream, "notice");
+    assert!(kept.iter().all(|(stream, _)| stream == "stdout"));
+    let start: String = kept.iter().map(|(_, text)| &**text).collect();
+    assert!(text.starts_with(&start) && start.len() + 65 > LIMIT - END);
+    assert!(notice.starts_with("Live log limit reached."), "{notice}");
 }
