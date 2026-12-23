@@ -147,6 +147,14 @@ impl Slots {
         }
     }
 
+    /// Whether another process has the controller database locked.
+    pub(crate) fn locked_out(&self) -> bool {
+        match self {
+            Self::Files(_) => false,
+            Self::Sqlite(database) => database.locked_out(),
+        }
+    }
+
     pub(crate) fn exclusive(&self, name: &str) -> Result<Option<Exclusive>> {
         match self {
             Self::Files(dir) => Ok(lock(&dir.join(format!("{name}.gate")), false)?

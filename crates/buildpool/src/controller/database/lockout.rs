@@ -127,6 +127,14 @@ impl Database {
         }
     }
 
+    /// Whether the last write was refused because another process has the database locked.
+    pub(crate) fn locked_out(&self) -> bool {
+        self.0
+            .lock
+            .state()
+            .is_ok_and(|lockout| lockout.patience.is_some())
+    }
+
     /// From now on [`Self::patiently`] tries only once, and a write that waits already is tried
     /// only once more, so that a controller can stop during a lockout.
     pub(crate) fn stop_waiting(&self) {

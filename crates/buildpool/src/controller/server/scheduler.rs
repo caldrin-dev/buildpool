@@ -3,7 +3,7 @@ use super::{App, StateData, observer, prepare};
 use crate::{
     controller::{
         Database, SystemClock,
-        database::{Claimed, unless_locked},
+        database::{Claimed, is_locked, unless_locked},
     },
     log::Failures,
     queue::{Ticket, now_ms},
@@ -49,7 +49,7 @@ const TICK: Duration = Duration::from_millis(250);
 /// How long a stopping controller waits for a locked database before it leaves the rest to its
 /// successor, which returns the jobs that ran nothing to the queue and interrupts the others.
 const STOP_PATIENCE: Duration = if cfg!(test) {
-    Duration::from_millis(300)
+    Duration::from_secs(2)
 } else {
     Duration::from_secs(10)
 };
@@ -176,14 +176,18 @@ async fn execute(
         tokio::select! {
             biased;
             _ = state.shutdown.cancelled() => {
-                let requeued = database
-                    .requeue(id)
+                let requeued = return_to_queue(database, id)
+                    .await
                     .with_context(|| format!("returning job {id} to the queue"));
-                if matches!(requeued, Ok(true)) {
-                    (None, requeued)
-                } else {
-                    cancel.cancel();
-                    (Some(work.await), requeued)
+                match &requeued {
+                    Ok(true) => (None, requeued),
+                    // The job has run nothing. Without a record of an attempt or an end, the
+                    // next controller returns it to the queue.
+                    Err(error) if is_locked(error) => (None, requeued),
+                    _ => {
+                        cancel.cancel();
+                        (Some(work.await), requeued)
+                    }
                 }
             }
             outcome = &mut work => (Some(outcome), Ok(false)),
@@ -205,6 +209,18 @@ async fn execute(
         .map_err(|_| anyhow::anyhow!("active job map poisoned"))?
         .remove(&id);
     requeued.and(finished)
+}
+
+/// Returns a job to the queue if nothing of it has run, and says whether it did. Only such a job
+/// waits for a locked database here: any other one still has a command to stop.
+///
+/// The caller must not poll the job's work meanwhile, or the job could start. The write checks
+/// again, because the job can be cancelled while this waits.
+async fn return_to_queue(database: &Database, id: i64) -> Result<bool> {
+    if !database.has_run_nothing(id)? {
+        return Ok(false);
+    }
+    database.patiently(|| database.requeue(id)).await
 }
 
 async fn reconcile(state: App, database: &Database) {

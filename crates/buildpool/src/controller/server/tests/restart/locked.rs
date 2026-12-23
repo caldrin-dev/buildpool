@@ -84,4 +84,37 @@ async fn a_controller_stops_during_a_lockout_and_leaves_its_jobs_to_the_next_one
     let app = state(dir.path(), dagger);
     assert_eq!(job(&app, runs).status, "interrupted");
     assert_eq!(job(&app, waits).status, "queued");
+    let attempts = app.database.direct().attempts(waits).unwrap();
+    assert!(attempts.is_empty(), "{attempts:?}");
+}
+
+#[tokio::test]
+async fn a_lockout_that_ends_while_the_controller_stops_costs_no_job_its_orderly_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = CancellationToken::new();
+    let api = fake::session_api(Run::Endless(running.clone())).await;
+    // The session of the running job records that it was asked to close.
+    let closed = dir.path().join("closed");
+    let closing = format!(": >'{}'", closed.display());
+    let app = state(dir.path(), fake::dagger(dir.path(), api, &closing));
+    let (controller, runs, waits) = run_and_wait(&app, dir.path(), &running).await;
+
+    let other = lock(&app);
+    let db = app.database.direct();
+    until("the lockout", || db.locked_out()).await;
+    app.shutdown.cancel();
+    // The command does not wait for the database to be stopped.
+    until("the end of the session", || closed.exists()).await;
+    tokio::time::sleep(PATIENCE).await;
+    assert!(!controller.is_finished(), "the controller did not wait");
+    drop(other);
+    stop(app.clone(), controller).await;
+
+    let ended = job(&app, runs);
+    assert_eq!(ended.status, "interrupted");
+    assert_eq!(ended.error.as_deref(), Some("controller shutting down"));
+    assert_eq!(db.attempts(runs).unwrap().len(), 1);
+    assert_eq!(job(&app, waits).status, "queued");
+    let attempts = db.attempts(waits).unwrap();
+    assert!(attempts.is_empty(), "{attempts:?}");
 }

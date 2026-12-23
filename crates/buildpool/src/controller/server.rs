@@ -353,7 +353,8 @@ impl IntoResponse for ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
-        // The database logs a lockout itself. Clients repeat a request after any 5xx status.
+        // The database logs a lockout itself. Agents repeat a request after any 5xx status, and
+        // so do the commands that use `Link`, for up to 60 seconds. Others see this error.
         if is_locked(&error) {
             return Self(StatusCode::SERVICE_UNAVAILABLE, Locked.to_string());
         }

@@ -709,13 +709,18 @@ impl Pool {
             return false;
         };
         let aws = self.aws(config).await;
+        // An interruption notice that arrives while the database is locked is not on record yet,
+        // so EC2 is asked for longer then.
+        let mut unrecorded = false;
         // Dagger can disconnect before the new EC2 state is visible.
         timeout(Duration::from_secs(15), async {
             loop {
+                unrecorded |= self.slots.locked_out();
                 match aws.state(&target.id).await {
                     Ok(InstanceState::Gone | InstanceState::Stopped) => return true,
                     Ok(state)
                         if state == InstanceState::Stopping
+                            || unrecorded
                             || self.slots.worker_flags(worker).is_ok_and(|flags| flags.0) =>
                     {
                         sleep(Duration::from_secs(1)).await;

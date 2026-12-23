@@ -484,9 +484,10 @@ fn expiry(now: u64) -> i64 {
     timestamp_ms(now.saturating_add(LEASE_MS))
 }
 
+/// A fenced lease stays at zero, so that nothing revives it.
 fn renew(tx: &Transaction<'_>, id: i64, now: u64) -> Result<()> {
     tx.execute(
-        "UPDATE pull_jobs SET expires_ms=max(expires_ms,?1) WHERE job_id=?2",
+        "UPDATE pull_jobs SET expires_ms=max(expires_ms,?1) WHERE job_id=?2 AND expires_ms>0",
         params![expiry(now), id],
     )?;
     restart::clear(tx, id)

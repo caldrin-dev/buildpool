@@ -314,6 +314,35 @@ fn tart_host(dir: &Path) -> (PathBuf, PathBuf) {
     (home, bin)
 }
 
+#[tokio::test]
+async fn a_lost_spot_worker_is_recognised_although_its_notice_cannot_be_recorded() {
+    for locked in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("controller.sqlite");
+        let db = controller::Database::open(&path, fake::SPOT_CONFIG).unwrap();
+        let pool = Pool::managed(
+            fake::SPOT_CONFIG,
+            db.clone(),
+            "dagger".into(),
+            &dir.path().canonicalize().unwrap(),
+        )
+        .unwrap();
+        let worker = fake::spot_worker();
+        let (name, target) = (worker.worker.name, worker.target.unwrap());
+        fake::departing_ec2(&pool, &target.id).await;
+        let other = rusqlite::Connection::open(&path).unwrap();
+        if locked {
+            db.read(|conn| Ok(conn.busy_timeout(Duration::ZERO)?))
+                .unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let refused = pool.slots.mark_draining(&name).unwrap_err();
+            assert!(controller::is_locked(&refused), "{refused:#}");
+        }
+        // Without a notice, a running instance means that the job itself failed.
+        assert_eq!(pool.confirm_worker_loss(&target, &name).await, locked);
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_held_tart_slot_leaves_the_other_slot_to_the_scheduler() {

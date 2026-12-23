@@ -15,7 +15,8 @@ use tokio_util::sync::CancellationToken;
 pub(crate) mod leased;
 mod spot;
 pub(crate) use spot::{
-    SPOT_CONFIG, aws_worker, current_inventory, ec2, reclaimed_spot_worker, silent_ec2, spot_worker,
+    SPOT_CONFIG, aws_worker, current_inventory, departing_ec2, ec2, reclaimed_spot_worker,
+    silent_ec2, spot_worker,
 };
 
 /// An engine behind a forward that accepts every connection. It drops the

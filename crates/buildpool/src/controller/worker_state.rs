@@ -146,7 +146,8 @@ impl Database {
         self.transaction(|tx| {
             tx.execute(
                 "INSERT INTO workers(name,activity_ms,draining,retiring) VALUES(?1,?2,1,?3)
-         ON CONFLICT(name) DO UPDATE SET draining=1,retiring=workers.retiring OR excluded.retiring",
+                 ON CONFLICT(name) DO UPDATE
+                 SET draining=1,retiring=workers.retiring OR excluded.retiring",
                 params![name, timestamp_ms(now_ms()), retiring],
             )?;
             Ok(())
@@ -197,7 +198,13 @@ impl Database {
     }
 
     pub(crate) fn save_state(&self, key: &str, value: &[u8]) -> Result<()> {
-        self.transaction(|tx| { tx.execute("INSERT INTO controller_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        params![key,value],)?; Ok(()) })
+        self.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO controller_state(key,value) VALUES(?1,?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, value],
+            )?;
+            Ok(())
+        })
     }
 }
