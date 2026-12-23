@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use buildpool::{
     Config, ContainerSource, Job, Network, Networks, Output, Pool, Provider, RunOptions,
     controller::{self, Client, ControllerCapacity, ControllerConfig, ServeOptions, Submission},
@@ -20,6 +20,7 @@ mod manage;
 mod output;
 use output::{print_job_timings, print_json, print_result};
 mod pull;
+mod remote;
 mod upgrade;
 
 #[derive(Parser)]
@@ -472,7 +473,7 @@ async fn run(cli: Cli) -> Result<u8> {
                     }
                 }
                 Jobs::Watch { id, timings, .. } => {
-                    return wait_for_job(&client, id, timings, false).await;
+                    return remote::watch(&client, id, timings).await;
                 }
             }
             Ok(0)
@@ -680,19 +681,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 }
                 let client = remote()?;
                 let submission = Submission { job, options };
-                let submitted = if let Some(key) = idempotency_key {
-                    reconnect(|| client.submit_with_key(&submission, &key)).await?
-                } else if reconnect(|| client.supports_submission_replay()).await? {
-                    let key = new_submission_key()?;
-                    reconnect(|| client.submit_with_key(&submission, &key)).await?
-                } else {
-                    client.submit(&submission).await?
-                };
-                if detach {
-                    println!("{}", submitted.id);
-                    return Ok(0);
-                }
-                return wait_for_job(&client, submitted.id, timings, true).await;
+                return remote::run(&client, &submission, idempotency_key, detach, timings).await;
             }
             ensure!(!detach, "--detach requires a controller URL");
             ensure!(
@@ -714,70 +703,6 @@ async fn run(cli: Cli) -> Result<u8> {
 
 fn token() -> Result<String> {
     std::env::var("BUILDPOOL_API_TOKEN").context("set BUILDPOOL_API_TOKEN for the HTTP controller")
-}
-
-fn new_submission_key() -> Result<String> {
-    let mut random = [0_u8; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
-    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
-}
-
-async fn reconnect<T, F, Fut>(mut request: F) -> Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T>>,
-{
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let delay = Duration::from_millis(250);
-    loop {
-        match tokio::time::timeout_at(deadline, request()).await {
-            Ok(Err(error))
-                if Client::reconnectable(&error)
-                    && tokio::time::Instant::now() + delay < deadline =>
-            {
-                tokio::time::sleep(delay).await
-            }
-            Ok(result) => return result,
-            Err(error) => return Err(error).context("waiting for Buildpool controller"),
-        }
-    }
-}
-
-async fn wait_for_job(
-    client: &Client,
-    id: i64,
-    timings: bool,
-    cancel_on_interrupt: bool,
-) -> Result<u8> {
-    let result = async {
-        let mut previous = String::new();
-        loop {
-            let view = reconnect(|| client.job(id)).await?;
-            if previous != view.status {
-                eprintln!("buildpool: job {id} {}", view.status);
-                previous = view.status.clone();
-            }
-            if view.is_terminal() {
-                return match view.status.as_str() {
-                    "cancelled" => Ok(130),
-                    "interrupted" => bail!("job {id} was interrupted"),
-                    "failed" if view.error.is_some() => {
-                        bail!("job {id}: {}", view.error.unwrap_or_default())
-                    }
-                    _ => print_result(reconnect(|| client.result(id)).await?, timings),
-                };
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    };
-    tokio::select! {
-        result = result => result,
-        signal = tokio::signal::ctrl_c() => {
-            signal.context("waiting for interrupt")?;
-            if cancel_on_interrupt { reconnect(|| client.cancel(id)).await?; }
-            Ok(130)
-        }
-    }
 }
 
 fn main() -> ExitCode {

@@ -288,11 +288,14 @@ back. A submission is repeated with the same ticket, so it never starts a second
 job. A 4xx reply still ends the command at once.
 
 They give up after 60 seconds without an answer, twice the lease period. By then
-no job that ran when the controller went away can still end with a result.
+no job that ran when the controller went away can still end with a result. The 60
+seconds count from the start of the first request that got no answer, so they are
+the same whether the controller refuses connections or never replies.
 
 - A foreground job without a key ends with its submitter, with exit code 125: no
-  agent starts it, or keeps it running, once the submitter is gone. If the agent
-  had the job already and ends it for that reason, the controller records it as
+  agent starts it, or keeps it running, once the submitter is gone. Before the
+  command exits, it tries once more to cancel the job, for up to 5 seconds. If
+  that does not reach the controller and the agent had the job already and ends it for that reason, the controller records it as
   `cancelled` with the error `the submitter left before the job ended`. It is
   `interrupted` instead if its session on a leased engine did not close. It is
   `failed` with `local execution failed` if the submitter left while the job was
@@ -303,6 +306,10 @@ no job that ran when the controller went away can still end with a result.
   the job ended without being started, for example because no agent waits longer
   than 30 seconds for that number or because its queue deadline passed, the same
   key starts a new job. A job that was cancelled keeps its key.
+
+`logs --pull --follow` prints the output as the job writes it, also during an
+outage, because it is on this Mac. If the command gives up, it has printed all
+that was written until then. With `--failed` it prints the last lines.
 
 Interrupting `run --pull` stops the wait for the job at once, also during an
 outage. The command then goes on trying to deliver the cancellation until the 60
@@ -317,6 +324,14 @@ immediately, with exit code 130.
 `jobs cancel --pull` also exits with 125 if the controller accepted the
 cancellation but the state of the job could not be read after that. The error
 says which of the two failed.
+
+For jobs that the controller runs itself, `run --server`, `jobs watch`,
+`logs --follow` and `ci logs --follow` ask again in the same way, for the same
+60 seconds and with the same lines on stderr. `logs --follow` continues after the
+last line it printed. Such a job does not depend on its submitter. If Ctrl-C
+could not cancel it, the command names the job, which may still run, and exits
+with 125, or with 130 if a further Ctrl-C ended the wait. A `run --server`
+interrupted before it has a job number ends at once and cancels nothing.
 
 ### Pull job outcome
 
@@ -704,7 +719,7 @@ Set `source_file_cache = true` in a controller's pool configuration to reuse sou
 Use `--image IMAGE` for an OCI image or `--docker-context DIR` for a directory containing a `Dockerfile`. Dagger builds the latter on the selected worker. Dockerfile builds report context transfer and image preparation together as `environment_ms`, separately from source sync and the command request.
 
 ```sh
-buildpool run --source . --platform linux/amd64 --image rust:1.99.1-bookworm \
+buildpool run --source . --platform linux/amd64 --image rust:1.100.1-bookworm \
   --cache cargo-home=/usr/local/cargo/registry --cache target=/workspace/target \
   -- cargo build --locked
 ```

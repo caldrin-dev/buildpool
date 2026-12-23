@@ -14,7 +14,7 @@ Done means: merged on main; for a change to the buildpool binary, a stable relea
 ## Development and verification
 
 - Prefer Buildpool for builds and tests. See `AGENTS.local.md` if present for machine-specific setup. Specify the required platform and let the scheduler choose the worker. You can run Rust tooling directly on the Mac Studio for benchmarks, bootstrapping, troubleshooting, host-specific checks, or when Buildpool is unavailable.
-- Run `cargo fmt --all --check`, `cargo test --workspace --locked`, and `cargo build --workspace --locked`. The verified setup uses Rust 1.99.1 and matching Dagger v0.21.12 client and engine.
+- Run `cargo fmt --all --check`, `cargo test --workspace --locked`, and `cargo build --workspace --locked`. The verified setup uses Rust 1.100.1 and matching Dagger v0.21.12 client and engine.
 - When changing execution or scheduling, exercise the affected path through the CLI and a real Dagger engine. A local Linux VM is suitable for these checks. Use EC2 for checks that require AWS infrastructure.
 - Use temporary checkouts and controller databases for smoke tests. Clean up test processes and temporary files. If you started a dedicated EC2 test worker, stop it afterward with its EBS disk and build cache intact.
 - When changing build, test, or CI execution, preserve supported behavior and verify isolation and cancellation. See [Build, test, and CI integration](DESIGN.md#build-test-and-ci-integration).

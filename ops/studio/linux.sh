@@ -59,7 +59,7 @@ colima start buildpool --activate=false --template=false --cpus 12 --memory 24 -
 git archive HEAD | "${vm[@]}" 'cd bp-src && tar xf -'
 # The Docker mount expands PWD on the guest.
 # shellcheck disable=SC2016
-"${vm[@]}" 'cd bp-src && docker run --rm -v "$PWD:/src" -w /src rust:1.99.1-bookworm bash -ec "
+"${vm[@]}" 'cd bp-src && docker run --rm -v "$PWD:/src" -w /src rust:1.100.1-bookworm bash -ec "
     cargo test --locked -p buildpool-egress
     cargo build --release --locked -p buildpool-egress
 "'
