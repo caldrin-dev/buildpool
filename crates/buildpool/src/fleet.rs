@@ -4,7 +4,7 @@ use crate::{
     config::{AwsConfig, AwsFleet, AwsInstance, Transport},
     controller::Retirement,
     queue::{Request, now_ms},
-    slots::Slots,
+    slots::{Exclusive, Slots},
 };
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, stream};
@@ -38,7 +38,7 @@ pub(crate) struct Target {
     pub fleet: Option<FleetMembership>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct FleetMembership {
     pub group: String,
     pub launch_template: Option<LaunchTemplate>,
@@ -377,35 +377,56 @@ pub(crate) fn cached(config: &AwsConfig, slots: &Slots) -> Result<Inventory> {
         .unwrap_or_default())
 }
 
-/// Connects to AWS, by awaiting `aws`, only when the saved inventory is too old.
-pub(crate) async fn refresh(
-    config: &AwsConfig,
-    aws: impl Future<Output = &Aws>,
-    slots: &Slots,
-) -> Result<Inventory> {
+pub(crate) enum Refresh {
+    /// The saved inventory will do, or another refresh is running.
+    Current(Box<Inventory>),
+    /// The caller must ask AWS.
+    Due(DueRefresh),
+}
+
+/// A refresh that only its holder may do.
+pub(crate) struct DueRefresh {
+    _gate: Exclusive,
+    /// The problems the previous refresh saved.
+    problems: Vec<String>,
+}
+
+/// Decides without AWS whether the saved inventory is too old.
+pub(crate) fn begin_refresh(config: &AwsConfig, slots: &Slots) -> Result<Refresh> {
     let cached = || cached(config, slots);
     let inventory = cached()?;
     if now_ms().saturating_sub(inventory.refreshed_ms) < 2_000 {
-        return Ok(inventory);
+        return Ok(Refresh::Current(inventory.into()));
     }
-    let Some(_guard) = slots.exclusive(RECONCILE_GATE)? else {
-        return Ok(
-            if now_ms().saturating_sub(inventory.refreshed_ms) <= 20_000 {
-                inventory
-            } else {
-                Inventory::default()
-            },
-        );
+    let Some(gate) = slots.exclusive(RECONCILE_GATE)? else {
+        let usable = now_ms().saturating_sub(inventory.refreshed_ms) <= 20_000;
+        let inventory = if usable {
+            inventory
+        } else {
+            Inventory::default()
+        };
+        return Ok(Refresh::Current(inventory.into()));
     };
     let previous = cached()?;
     if now_ms().saturating_sub(previous.refreshed_ms) < 2_000 {
-        return Ok(previous);
+        return Ok(Refresh::Current(previous.into()));
     }
+    Ok(Refresh::Due(DueRefresh {
+        _gate: gate,
+        problems: previous.problems,
+    }))
+}
 
-    let aws = aws.await;
+/// Asks AWS for the inventory, applies the capacity changes it calls for and saves it.
+pub(crate) async fn refresh(
+    config: &AwsConfig,
+    aws: &Aws,
+    slots: &Slots,
+    due: DueRefresh,
+) -> Result<Inventory> {
     let mut view = inspect(config, aws).await?;
     let problems = interruptions::apply(config, aws, slots, &mut view).await;
-    log_changed_problems(&previous.problems, &problems);
+    log_changed_problems(&due.problems, &problems);
     for (i, (fleet, group)) in view.fleets.iter().enumerate() {
         if !view.held.contains(&i) {
             slots.observe_fleet_members(&fleet.group, &group.members)?;

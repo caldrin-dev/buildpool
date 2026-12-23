@@ -126,6 +126,7 @@ impl Drop for Exclusive {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum Slots {
     Files(PathBuf),
     Sqlite(Database),
@@ -235,10 +236,12 @@ impl Slots {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn try_acquire(&self, worker: &Worker) -> Result<Option<Slot>> {
         self.try_acquire_excluding(worker, &[])
     }
 
+    #[cfg(test)]
     pub(crate) fn try_acquire_excluding(
         &self,
         worker: &Worker,

@@ -42,7 +42,7 @@ buildpool config max-in-flight 8
 buildpool config apply buildpool.toml --expect-version 1
 ```
 
-The server reads source and Docker contexts from its own filesystem and writes exports there. Those paths must be under `--workspace-root`. Use `buildpool jobs cancel ID` to cancel queued or active work. Jobs that have not started survive a restart: they keep their ID, their place in the queue and their slot-wait deadline, which counts from submission. That includes a `scheduling` job without a `started_ms`, which returns to `queued` with a `queued` event that gives the reason. The sixth time the controller crashes or is killed while such a job waits, the job is marked interrupted instead, because it may be the cause. To run such a job again, submit it with a new idempotency key: the old key keeps returning the interrupted job. Jobs the controller runs itself and that have started are marked interrupted when it stops or, after a crash, when it starts again. So is a job that waits for another attempt after its Spot worker was lost. A restart does not end pull jobs, but their agent or submitter may (see [Planned controller restarts](#planned-controller-restarts)). Pending cancellation is preserved. Config changes require an empty queue and no active jobs. The database keeps all config versions and each job's version.
+The server reads source and Docker contexts from its own filesystem and writes exports there. Those paths must be under `--workspace-root`. Use `buildpool jobs cancel ID` to cancel queued or active work. The controller takes the jobs it runs itself from the queue in the order of their job numbers, up to the `max-in-flight` limit, which also counts jobs that wait for a slot. A slot that becomes free goes to the lowest of these job numbers that can use it. A job that cannot use the slot does not hold back the others, for example because its platform, provider or macOS base does not match, because it has just failed to connect to that worker, or because it has only just started to wait and has no list of AWS workers yet. Pull jobs and direct runs are not part of this order. Jobs that have not started survive a restart: they keep their ID, their place in the queue and their slot-wait deadline, which counts from submission. That includes a `scheduling` job without a `started_ms`, which returns to `queued` with a `queued` event that gives the reason. The sixth time the controller crashes or is killed while such a job waits, the job is marked interrupted instead, because it may be the cause. To run such a job again, submit it with a new idempotency key: the old key keeps returning the interrupted job. Jobs the controller runs itself and that have started are marked interrupted when it stops or, after a crash, when it starts again. So is a job that waits for another attempt after its Spot worker was lost. A restart does not end pull jobs, but their agent or submitter may (see [Planned controller restarts](#planned-controller-restarts)). Pending cancellation is preserved. Config changes require an empty queue and no active jobs. The database keeps all config versions and each job's version.
 
 The HTTP API supports submission and listing at `/v1/jobs`, inspection and cancellation at `/v1/jobs/{id}`, and the job's `/result`, `/attempts`, `/timings`, `/logs`, and `/events` subroutes. The server-sent event stream can resume from `Last-Event-ID`. It carries job and attempt events.
 
@@ -54,8 +54,12 @@ fragments (up to 1,024 characters each). A completed failure exits 1 and cancell
 The controller stores up to 2 MiB or 8,192 records per attempt. It saves live
 output in batches, up to 250 ms after it arrives. What is left is saved before the
 job ends, also on a cancellation, a timeout or a planned stop. If the controller
-is killed or loses power, at most the last batch is lost. If live telemetry
-is unavailable, output can arrive at completion. Use the job result for full
+is killed or loses power, output not yet saved is lost, normally at most the last
+batch. When output cannot be saved, for example because the disk is full, it
+stays in memory within the same limits and is tried again after 250 ms, then
+after longer pauses of up to 30 seconds (longer at once if the failed try was
+slow), and once more when the attempt ends. The job is not affected. If live
+telemetry is unavailable, output can arrive at completion. Use the job result for full
 output. Pull workers and macOS VMs do not stream command output.
 
 ### CI commands

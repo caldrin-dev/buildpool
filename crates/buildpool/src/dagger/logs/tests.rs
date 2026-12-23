@@ -1,4 +1,7 @@
-use super::{BATCH_LIMIT, BATCH_WINDOW, Capture, LogTarget, finished_rows as rows};
+use super::{
+    BATCH_LIMIT, BATCH_WINDOW, Capture, LIMIT, LogTarget, RETRY_LIMIT, finished_rows as rows,
+    retry_pause,
+};
 use crate::{
     controller::{Database, pull::LocalTicket},
     dagger::ExecResult,
@@ -31,6 +34,9 @@ const OPEN: JobEgress = JobEgress {
 };
 /// Long enough on the paused clock for all other tasks to run.
 const MOMENT: Duration = Duration::from_millis(10);
+/// Makes every log write fail until the trigger is dropped.
+const REFUSE: &str = "CREATE TRIGGER refuse BEFORE INSERT ON job_logs
+    BEGIN SELECT RAISE(ABORT,'no space left'); END;";
 
 /// A database with one job, whose log a [`Capture`] writes.
 struct Fixture {
@@ -292,10 +298,7 @@ async fn a_finished_command_saves_its_batch_and_the_missing_rest_once() {
 async fn a_failed_write_is_repeated_with_the_last_one() {
     let fixture = Fixture::new();
     let (engine, response) = Engine::new();
-    fixture.execute_batch(
-        "CREATE TRIGGER refuse BEFORE INSERT ON job_logs
-         BEGIN SELECT RAISE(ABORT,'no space left'); END;",
-    );
+    fixture.execute_batch(REFUSE);
     let execution = async {
         engine.prints("one\n");
         sleep(BATCH_WINDOW * 2).await;
@@ -306,6 +309,109 @@ async fn a_failed_write_is_repeated_with_the_last_one() {
     let result = fixture.capture().follow(Some(response), execution).await;
     assert!(result.is_ok());
     assert_eq!(fixture.saved(), stdout(["one\n", "two\n"]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_output_goes_on_after_a_failed_write() {
+    let fixture = Fixture::new();
+    let (engine, response) = Engine::new();
+    fixture.execute_batch(REFUSE);
+    let execution = async {
+        engine.prints("one\n");
+        sleep(BATCH_WINDOW + MOMENT).await;
+        engine.prints("two\n");
+        fixture.execute_batch("DROP TRIGGER refuse;");
+        sleep(BATCH_WINDOW).await;
+        assert_eq!(fixture.saved(), stdout(["one\n", "two\n"]));
+        engine.prints("three\n");
+        sleep(BATCH_WINDOW + MOMENT).await;
+        assert_eq!(fixture.saved(), stdout(["one\n", "two\n", "three\n"]));
+        Ok(exited("one\ntwo\nthree\n"))
+    };
+    let result = fixture.capture().follow(Some(response), execution).await;
+    assert!(result.is_ok());
+    assert_eq!(fixture.saved(), stdout(["one\n", "two\n", "three\n"]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn output_held_back_by_failed_writes_stops_at_the_limit_and_says_so() {
+    let fixture = Fixture::new();
+    let (engine, response) = Engine::new();
+    fixture.execute_batch(REFUSE);
+    let quarter = "x".repeat(LIMIT / 4);
+    let observe = async {
+        for _ in 0..5 {
+            engine.prints(&quarter);
+            sleep(BATCH_WINDOW * 2).await;
+        }
+        assert_eq!(fixture.saved(), []);
+        // The engine is not left to fill a stream that nothing reads.
+        assert!(engine.0.is_closed(), "the response is still open");
+        fixture.execute_batch("DROP TRIGGER refuse;");
+        // Reception is over, but what it held back is still saved live.
+        sleep(RETRY_LIMIT).await;
+        let mut saved = fixture.saved();
+        let (stream, text) = saved.pop().unwrap();
+        assert_eq!(stream, "notice");
+        assert!(text.starts_with("Live log limit reached."), "{text}");
+        assert!(saved == stdout([&quarter; 4]));
+    };
+    tokio::select! {
+        _ = fixture.capture().follow(Some(response), pending()) => panic!("the command ended"),
+        () = observe => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_output_does_not_hurry_a_failed_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("logs");
+    // Nothing can be written here until the directory is gone.
+    std::fs::create_dir(&spool).unwrap();
+    let (engine, response) = Engine::new();
+    let capture = Capture::new(LogTarget::Spool(&spool, 1), &OPEN, TRACE.into());
+    let observe = async {
+        engine.prints("line 0\n");
+        // The pauses have grown to the longest by now.
+        sleep(RETRY_LIMIT * 3).await;
+        std::fs::remove_dir(&spool).unwrap();
+        let mut waited = Duration::ZERO;
+        let mut lines = 1;
+        while !spool.exists() && waited <= RETRY_LIMIT {
+            engine.prints(&format!("line {lines}\n"));
+            lines += 1;
+            sleep(BATCH_WINDOW).await;
+            waited += BATCH_WINDOW;
+        }
+        assert!(waited > BATCH_WINDOW * 2, "written after {waited:?}");
+        assert!(waited <= RETRY_LIMIT, "written after {waited:?}");
+        let written = std::fs::read_to_string(&spool).unwrap();
+        assert_eq!(written.lines().count(), lines);
+        for (n, line) in written.lines().enumerate() {
+            assert!(line.contains(&format!("line {n}\\n")), "{line}");
+        }
+    };
+    tokio::select! {
+        _ = capture.follow(Some(response), pending()) => panic!("the command ended"),
+        () = observe => {}
+    }
+}
+
+#[test]
+fn the_pause_after_a_failed_write_grows_with_the_failures_and_the_try() {
+    let quick = Duration::from_millis(1);
+    let mut pause = None;
+    for millis in [250, 500, 1000, 2000, 4000, 8000, 16000, 30000, 30000] {
+        pause = Some(retry_pause(pause, quick));
+        assert_eq!(pause, Some(Duration::from_millis(millis)));
+    }
+    let second = Duration::from_secs(1);
+    assert_eq!(retry_pause(None, second), second * 8);
+    assert_eq!(retry_pause(Some(BATCH_WINDOW), second), second * 8);
+    assert_eq!(retry_pause(Some(second * 8), quick), second * 16);
+    // A try that waited its full time for a locked database.
+    assert_eq!(retry_pause(None, second * 4), RETRY_LIMIT);
+    assert_eq!(retry_pause(None, Duration::MAX), RETRY_LIMIT);
 }
 
 #[tokio::test(start_paused = true)]

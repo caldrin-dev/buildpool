@@ -163,13 +163,12 @@ fn a_build_allow_with_an_image_source_is_refused() {
 
 #[tokio::test(start_paused = true)]
 async fn one_job_reserves_only_one_slot_during_admission() {
-    use std::{os::unix::fs::PermissionsExt, pin::pin};
+    use std::pin::pin;
 
     let dir = tempfile::tempdir().unwrap();
     let dagger = dir.path().join("dagger");
     // Hold the Dagger handshake until the job is dropped.
-    std::fs::write(&dagger, "#!/bin/sh\nread -r _\n").unwrap();
-    std::fs::set_permissions(&dagger, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fake::script(&dagger, "read -r _");
     let config = Config::parse(&format!(
         "{CONFIG}\n[[workers]]\nname = \"second\"\nprovider = \"mac\"\nplatform = \"linux/amd64\"\nslots = 1\nengine = \"tcp://127.0.0.1:1234\""
     ))

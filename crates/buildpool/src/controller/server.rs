@@ -27,7 +27,10 @@ use std::{
     time::Duration,
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::{OwnedRwLockReadGuard, RwLock};
+use tokio::{
+    runtime::Handle,
+    sync::{OwnedRwLockReadGuard, RwLock},
+};
 use tokio_util::sync::CancellationToken;
 
 mod fleet_runtime;
@@ -255,6 +258,7 @@ async fn run(
     let expiry = scheduler::expire_while_stopping(&state, &pull_stop);
     let ((http, background), worker_http, ()) = tokio::join!(own, agents, expiry);
     signal.abort();
+    state.current_pool().await.finish_refreshes().await;
     state.database.finish().await;
     background?;
     worker_http?;
@@ -568,6 +572,8 @@ async fn put_config(
                             .into(),
                     )
                 })?;
+            // No job is left, but a refresh one of them started may still act on the old config.
+            Handle::current().block_on(pool.finish_refreshes());
             *pool = Arc::new(replacement);
             pool.start_readiness(&database);
             Ok(Json(updated))
