@@ -80,8 +80,9 @@ fn an_older_job_does_not_hold_back_a_slot_it_cannot_use() {
     // The older job failed on slot 2 and on another worker, and may still use a paused one.
     let old = scene.line.join(1, need(&[&failed, &paused, &pair]));
     let avoid = Avoid {
-        workers: HashMap::from([("failed".into(), None)]),
+        workers: HashMap::from([("failed".into(), Instant::now() + Duration::from_secs(3600))]),
         slots: HashMap::from([("pair".into(), vec![2])]),
+        ..Avoid::default()
     };
     assert!(old.ask(avoid, None, &scene.slots).unwrap().is_none());
     let new = |worker| {
@@ -145,8 +146,8 @@ async fn a_job_that_failed_on_a_worker_is_served_again_once_that_has_cooled() {
     let [old, new] = [1, 2].map(|order| scene.line.join(order, need(&[&only])));
     let until = Instant::now() + Duration::from_secs(5);
     let avoid = Avoid {
-        workers: HashMap::from([("only".into(), Some(until))]),
-        slots: HashMap::new(),
+        workers: HashMap::from([("only".into(), until)]),
+        ..Avoid::default()
     };
     assert!(old.ask(avoid, None, &scene.slots).unwrap().is_none());
 
@@ -157,16 +158,43 @@ async fn a_job_that_failed_on_a_worker_is_served_again_once_that_has_cooled() {
 }
 
 #[test]
-fn an_error_ends_the_round_and_reaches_only_the_job_that_looks() {
+fn a_job_that_failed_on_a_slot_keeps_its_turn_for_the_workers_other_slots() {
+    let scene = Scene::new();
+    let pair = worker("pair", 2);
+    let [first, second] = [(); 2].map(|()| scene.slots.try_acquire(&pair).unwrap().unwrap());
+    let [old, new] = [1, 2].map(|order| scene.line.join(order, need(&[&pair])));
+    drop(first);
+    let avoid = Avoid {
+        tried: HashSet::from(["pair".into()]),
+        slots: HashMap::from([("pair".into(), vec![1])]),
+        ..Avoid::default()
+    };
+    assert!(old.ask(avoid, None, &scene.slots).unwrap().is_none());
+
+    // The older job is busy, for example with an AWS inventory refresh.
+    drop(second);
+    let given = scene.look(&new).unwrap().unwrap();
+    assert_eq!(given.slot.number, 1);
+    assert_eq!(scene.slots.occupied(&pair).unwrap(), 2);
+    let given = scene.look(&old).unwrap();
+    assert_eq!(slot(given), Some(("pair".into(), 2)));
+}
+
+#[test]
+fn an_error_ends_the_round_and_reaches_only_the_job_it_is_about() {
     let scene = Scene::new();
     let (one, two, broken) = (worker("one", 1), worker("two", 1), worker("broken", 1));
     break_worker(scene.dir.path(), &broken);
     let first = scene.line.join(1, need(&[&one]));
     let second = scene.line.join(2, need(&[&broken]));
     let third = scene.line.join(3, need(&[&two]));
-    assert!(scene.look(&second).is_err());
-    assert!(scene.look(&third).is_err());
+    let error = scene.look(&second).err().unwrap();
+    assert!(scene.look(&third).unwrap().is_none());
     assert_eq!(scene.slots.occupied(&two).unwrap(), 0);
+    let now = std::time::Instant::now();
+    let again = Err::<(), _>(error);
+    let logged = scene.line.waiting().failures.next_line(&again, now);
+    assert_eq!(logged, None, "the third job's look did not log the error");
 
     // The slot the first job got before the error is still its own.
     assert_eq!(slot(scene.look(&first).unwrap()), Some(("one".into(), 1)));

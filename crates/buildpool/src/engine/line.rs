@@ -8,12 +8,13 @@ use super::admission::{admits, is_spot, matches_request};
 use crate::{
     config::AwsConfig,
     fleet::{Candidate, FleetMembership},
+    log::Failures,
     queue::Request,
     slots::{Slot, Slots},
 };
-use anyhow::Result;
+use anyhow::{Error, Result};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -33,8 +34,10 @@ pub(super) struct Need {
 /// What a job leaves out after its own attempts.
 #[derive(Default)]
 pub(super) struct Avoid {
-    /// Workers, until a time or else until the job looks again.
-    pub workers: HashMap<String, Option<Instant>>,
+    /// Workers, for this look only.
+    pub tried: HashSet<String>,
+    /// Workers, until a time.
+    pub workers: HashMap<String, Instant>,
     pub slots: HashMap<String, Vec<u16>>,
 }
 
@@ -59,11 +62,25 @@ struct Waiter {
 /// The job's own order, then its arrival for jobs that share one.
 type Key = (i64, u64);
 
-#[derive(Default)]
 struct Waiting {
     jobs: BTreeMap<Key, Waiter>,
     /// The AWS workers found by the last job that renewed them.
     inventory: Vec<Candidate>,
+    /// Rounds that ended at the question of a job other than the one that looked.
+    failures: Failures,
+}
+
+impl Default for Waiting {
+    fn default() -> Self {
+        Self {
+            jobs: BTreeMap::new(),
+            inventory: Vec::new(),
+            failures: Failures::new(
+                "buildpool: finding a slot for another waiting job",
+                "failed",
+            ),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -117,7 +134,9 @@ impl Place<'_> {
 
     /// Replaces what this job leaves out, gives every free slot to the first
     /// job in line that can use it, and returns the slot this job got, if any.
-    /// A slot it was given earlier comes first.
+    /// A slot it was given earlier comes first. An error is about this job's own
+    /// question: one about another job's is logged, and that job meets it when
+    /// it looks itself.
     pub(super) fn ask(
         &self,
         avoid: Avoid,
@@ -125,19 +144,24 @@ impl Place<'_> {
         slots: &Slots,
     ) -> Result<Option<Grant>> {
         let mut waiting = self.line.waiting();
-        let mut served = Ok(());
         if let Some(own) = waiting.jobs.get_mut(&self.key)
             && own.grant.is_none()
         {
             own.avoid = Some(avoid);
-            served = waiting.serve(aws, slots);
+            let served = match waiting.serve(aws, slots) {
+                Err((key, error)) if key == self.key => return Err(error),
+                served => served.map_err(|(_, error)| error),
+            };
+            waiting.failures.report(&served);
         }
-        let own = waiting.jobs.get_mut(&self.key);
-        match own.and_then(|own| own.grant.take()) {
-            // An error further down the line does not cost this job its slot.
-            Some(grant) => Ok(Some(grant)),
-            None => served.map(|()| None),
-        }
+        Ok(waiting.jobs.get_mut(&self.key).and_then(|own| {
+            // Another job may look before this one does, and can then give it
+            // another slot of a worker it tried.
+            if let Some(avoid) = &mut own.avoid {
+                avoid.tried.clear();
+            }
+            own.grant.take()
+        }))
     }
 
     /// Returns once another job's look gave this job a slot, which `ask` then returns.
@@ -163,12 +187,12 @@ impl Drop for Place<'_> {
 }
 
 impl Waiting {
-    /// Stops at the first error: the next question would likely fail too, after
-    /// another wait for the database.
-    fn serve(&mut self, aws: Option<&AwsConfig>, slots: &Slots) -> Result<()> {
+    /// Stops at the first error, and says whose question it was: the next one
+    /// would likely fail too, after another wait for the database.
+    fn serve(&mut self, aws: Option<&AwsConfig>, slots: &Slots) -> Result<(), (Key, Error)> {
         let now = Instant::now();
         let mut refusals = Refusals::default();
-        for waiter in self.jobs.values_mut() {
+        for (key, waiter) in &mut self.jobs {
             let Some(avoid) = &waiter.avoid else {
                 continue;
             };
@@ -185,7 +209,8 @@ impl Waiting {
                     continue;
                 }
                 let fleet = membership(candidate);
-                let Some(slot) = slots.try_acquire_for_worker(worker, excluded, fleet)? else {
+                let answer = slots.try_acquire_for_worker(worker, excluded, fleet);
+                let Some(slot) = answer.map_err(|error| (*key, error))? else {
                     refusals.0.push((candidate.clone(), excluded.into()));
                     continue;
                 };
@@ -217,10 +242,11 @@ impl Need {
             .iter()
             .chain(inventory)
             .filter(|candidate| {
-                let left_out = avoid.workers.get(&candidate.worker.name);
+                let name = &candidate.worker.name;
                 matches_request(candidate, &self.request, self.spot_first)
                     && admits(aws, candidate, &self.request)
-                    && left_out.is_none_or(|until| until.is_some_and(|until| now >= until))
+                    && !avoid.tried.contains(name)
+                    && avoid.workers.get(name).is_none_or(|until| now >= *until)
             })
             .collect();
         if self.spot_first {

@@ -103,12 +103,11 @@ impl Pool {
                 if Instant::now() >= deadline {
                     break;
                 }
-                let cooling = errors
-                    .iter()
-                    .map(|(name, (until, _))| (name.clone(), Some(*until)));
                 let avoid = Avoid {
-                    workers: cooling
-                        .chain(tried.iter().map(|name| (name.clone(), None)))
+                    tried: tried.clone(),
+                    workers: errors
+                        .iter()
+                        .map(|(name, (until, _))| (name.clone(), *until))
                         .collect(),
                     slots: slot_errors
                         .iter()

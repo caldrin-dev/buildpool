@@ -1,7 +1,8 @@
 //! AWS inventory refreshes, which go on when the job that started one no longer waits for it.
 //!
 //! A refresh drains workers named in interruption notices, asks for capacity and retires
-//! instances. Dropped midway, it would lose a notice it had received or the answer to a request.
+//! instances. Dropped midway, it would lose the answer to a request, and a notice it had received
+//! but not yet acted on would come back only later.
 use super::{Pool, SESSION_STOP};
 use crate::{
     aws::Aws,
