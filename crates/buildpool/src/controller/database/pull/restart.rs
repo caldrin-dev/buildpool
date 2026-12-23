@@ -1,6 +1,6 @@
 //! Pull leases across controller restarts. An agent runs its job itself, so a
 //! lease outlives the controller that granted it.
-use super::{LEASE_MS, timestamp_ms};
+use super::{LEASE_MS, clock, timestamp_ms};
 use crate::queue::milliseconds;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, Transaction, params};
@@ -56,7 +56,7 @@ pub(in crate::controller::database) fn restart(
     )?;
     tx.execute(
         "UPDATE pull_jobs SET expires_ms=(
-             SELECT CASE WHEN ?2-value<?3 THEN ?1+?3-(?2-value) ELSE 0 END
+             SELECT CASE WHEN ?2-value<?3 THEN ?1+?3-(?2-value) ELSE ?1 END
              FROM controller_state WHERE key=?4||job_id
          ) WHERE expires_ms IS NOT NULL",
         params![
@@ -66,7 +66,7 @@ pub(in crate::controller::database) fn restart(
             HELD
         ],
     )?;
-    Ok(())
+    clock::base(tx, now, boot)
 }
 
 /// The agent renewed the lease, or the lease ended.

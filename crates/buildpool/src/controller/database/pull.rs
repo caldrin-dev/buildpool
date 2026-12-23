@@ -17,11 +17,14 @@ use serde_json::json;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+mod clock;
 mod remote;
 mod restart;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use clock::SystemClock;
+use clock::{Clock, Now};
 pub(crate) use remote::Offer;
 pub(super) use remote::{migrate, pending_remote};
 pub(super) use restart::{LEASED, restart, since_boot_ms};
@@ -30,6 +33,9 @@ pub(super) use restart::{LEASED, restart, since_boot_ms};
 pub(crate) struct Admission {
     /// The most jobs the controller runs at once.
     pub(crate) limit: usize,
+    /// The controller leases no more jobs. A repeated poll still gets the lease whose answer
+    /// was lost: an empty answer is final, and the job would end interrupted without running.
+    pub(crate) stopping: bool,
     /// Cancelled once nobody waits for the poll's answer. A job claimed for such a poll would
     /// hold its slot until the lease expired and then end interrupted, so the poll does nothing.
     pub(crate) caller_gone: CancellationToken,
@@ -41,6 +47,7 @@ impl Admission {
     pub(crate) fn open(limit: usize) -> Self {
         Self {
             limit,
+            stopping: false,
             caller_gone: CancellationToken::new(),
         }
     }
@@ -193,12 +200,16 @@ impl Database {
 
     // The lock and SQLite write transaction may both block. Evaluate the
     // deadline only once we hold both, so contention cannot revive a lease.
+    // `operation` gets the wall-clock time and the time leases are judged by.
     fn timed_transaction<T>(
         &self,
-        clock: impl FnOnce() -> u64,
-        operation: impl FnOnce(&Transaction<'_>, u64) -> Result<T>,
+        clock: impl Clock,
+        operation: impl FnOnce(&Transaction<'_>, u64, u64) -> Result<T>,
     ) -> Result<T> {
-        self.transaction(|tx| operation(tx, clock()))
+        self.transaction(|tx| {
+            let Now { wall, lease_now } = clock::read(tx, clock)?;
+            operation(tx, wall, lease_now)
+        })
     }
 
     pub(crate) fn claim_pull(
@@ -206,9 +217,9 @@ impl Database {
         worker: &str,
         poll: &Poll,
         admission: Admission,
-        clock: impl FnOnce() -> u64,
+        clock: impl Clock,
     ) -> Result<Option<Lease>> {
-        let (lease, changed) = self.timed_transaction(clock, |tx, now| {
+        let (lease, changed) = self.timed_transaction(clock, |tx, now, lease_now| {
             if admission.caller_gone.is_cancelled() {
                 return Ok((None, false));
             }
@@ -218,7 +229,10 @@ impl Database {
                 |row| row.get(0),
             )?;
             if seen {
-                return Ok((replay(tx, worker, poll, now)?, false));
+                return Ok((replay(tx, worker, poll, lease_now)?, false));
+            }
+            if admission.stopping {
+                return Ok((None, false));
             }
             if !admission_available(tx, admission.limit)? || blocked(tx, worker, poll.slot)? {
                 return Ok((None, false));
@@ -229,7 +243,7 @@ impl Database {
             let token = tx.query_row(
                 "UPDATE pull_jobs SET session=?1,nonce=?2,expires_ms=?3,token=lower(hex(randomblob(32)))
                  WHERE job_id=?4 RETURNING token",
-                params![poll.session, poll.nonce, expiry(now), id],
+                params![poll.session, poll.nonce, expiry(lease_now), id],
                 |row| row.get(0),
             )?;
             tx.execute(
@@ -262,13 +276,13 @@ impl Database {
         &self,
         worker: &str,
         lease: &Lease,
-        clock: impl FnOnce() -> u64,
+        clock: impl Clock,
     ) -> Result<bool> {
-        self.timed_transaction(clock, |tx, now| {
-            if !matches!(lookup(tx, worker, lease, now)?, State::Active) {
+        self.timed_transaction(clock, |tx, _, lease_now| {
+            if !matches!(lookup(tx, worker, lease, lease_now)?, State::Active) {
                 return Ok(false);
             }
-            renew(tx, lease.job_id, now)?;
+            renew(tx, lease.job_id, lease_now)?;
             Ok(true)
         })
     }
@@ -281,10 +295,10 @@ impl Database {
         worker: &str,
         lease: &Lease,
         reason: &str,
-        clock: impl FnOnce() -> u64,
+        clock: impl Clock,
     ) -> Result<bool> {
-        let failed = self.timed_transaction(clock, |tx, now| {
-            if !matches!(lookup(tx, worker, lease, now)?, State::Active) {
+        let failed = self.timed_transaction(clock, |tx, now, lease_now| {
+            if !matches!(lookup(tx, worker, lease, lease_now)?, State::Active) {
                 return Ok(false);
             }
             let id = lease.job_id;
@@ -303,12 +317,12 @@ impl Database {
         &self,
         worker: &str,
         completion: &Completion,
-        clock: impl FnOnce() -> u64,
+        clock: impl Clock,
     ) -> Result<bool> {
-        let (accepted, changed, noted) = self.timed_transaction(clock, |tx, now| {
+        let (accepted, changed, noted) = self.timed_transaction(clock, |tx, now, lease_now| {
             let lease = &completion.lease;
             let receipt = serde_json::to_vec(completion)?;
-            let outcome = match lookup(tx, worker, lease, now)? {
+            let outcome = match lookup(tx, worker, lease, lease_now)? {
                 State::Unknown => return Ok((false, false, None)),
                 State::Complete(original) => return Ok((original == receipt, false, None)),
                 State::Cancelling => Outcome::Cancelled,
@@ -368,9 +382,9 @@ impl Database {
         Ok(accepted)
     }
 
-    pub(crate) fn expire_pull(&self, clock: impl FnOnce() -> u64) -> Result<()> {
-        let changed = self.timed_transaction(clock, |tx, now| {
-            let interrupted = interrupt(tx, now)?;
+    pub(crate) fn expire_pull(&self, clock: impl Clock) -> Result<()> {
+        let changed = self.timed_transaction(clock, |tx, now, lease_now| {
+            let interrupted = interrupt(tx, now, lease_now)?;
             if maintenance::admission_paused(tx)? {
                 return Ok(interrupted);
             }
@@ -594,22 +608,29 @@ fn record(
     Ok(attempt.timing)
 }
 
-fn interrupt(tx: &Transaction<'_>, now: u64) -> Result<bool> {
+fn interrupt(tx: &Transaction<'_>, now: u64, lease_now: u64) -> Result<bool> {
     let mut stmt = tx.prepare(
-        "SELECT id,status FROM pull_jobs p JOIN jobs ON id=p.job_id WHERE expires_ms<=?1",
+        "SELECT id,status,expires_ms=0 FROM pull_jobs p JOIN jobs ON id=p.job_id
+         WHERE expires_ms<=?1",
     )?;
     let active = stmt
-        .query_map([timestamp_ms(now)], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        .query_map([timestamp_ms(lease_now)], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, status) in &active {
+    for (id, status, fenced) in &active {
         let outcome = if status == "cancelling" {
             Outcome::Cancelled
         } else {
             Outcome::Interrupted
         };
-        let reason = if restart::held(tx, *id)? {
+        let reason = if *fenced {
+            "worker lease ended: its AWS instance was reclaimed or is no longer running"
+        } else if restart::held(tx, *id)? {
             "worker lease expired: not renewed since the controller restarted"
         } else {
             "worker lease expired"

@@ -1,6 +1,6 @@
 use super::*;
-use crate::Timing;
 use crate::controller::{pull::PullClient, server::tests::test_state};
+use crate::{Timing, queue::now_ms};
 
 mod egress;
 mod engine_fault;

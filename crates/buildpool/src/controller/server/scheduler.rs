@@ -1,7 +1,7 @@
 //! The controller's own work: running queued jobs, reconciling capacity and collecting telemetry.
 use super::{App, StateData, observer, prepare};
 use crate::{
-    controller::{Database, database::Claimed},
+    controller::{Database, SystemClock, database::Claimed},
     log::Failures,
     queue::{Ticket, now_ms},
 };
@@ -63,7 +63,7 @@ pub(super) async fn expire_while_stopping(state: &App, stop: &CancellationToken)
             _ = stop.cancelled() => return,
             _ = tick.tick() => {}
         }
-        expiry.report(&state.database.run(|db| db.expire_pull(now_ms)).await);
+        expiry.report(&state.database.run(|db| db.expire_pull(SystemClock)).await);
     }
 }
 
@@ -71,7 +71,7 @@ async fn schedule(state: App, database: &Database) -> Result<()> {
     let mut jobs = FuturesUnordered::new();
     let mut tick = tokio::time::interval(TICK);
     loop {
-        database.expire_pull(now_ms)?;
+        database.expire_pull(SystemClock)?;
         while !state.shutdown.is_cancelled() {
             let Some(claim) = claim_with_capacity(&state, database, jobs.len())? else {
                 break;

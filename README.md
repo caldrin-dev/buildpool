@@ -335,7 +335,8 @@ fences the attempt itself (a refused lease renewal, 20 seconds without an
 accepted one, a clock jump or the agent stopping), it had no result and its
 session on a leased engine did not close, or a leased Spot instance is reclaimed
 after its interruption notice reached the controller. If the lease was not
-renewed after a controller restart, `error` says so. A Spot engine that
+renewed after a controller restart, or its instance was reclaimed or found gone,
+`error` says so. A Spot engine that
 disappears before the notice is processed reports `infrastructure` if its
 session still closes, and `interrupted` otherwise.
 
@@ -418,14 +419,17 @@ A foreground submitter gives up after 60 seconds without an answer (see
 two failed status requests in a row. To let every job finish, drain first.
 
 The new process holds the slots of a job until its agent reports the end or the
-lease expires. That is 30 seconds from its start, whatever the clock says, or
-from the last renewal it accepted. Then it marks the job `interrupted`. If the
+lease expires. That is 30 seconds from its start, or from the last renewal it
+accepted. A running controller counts them by the time since boot, so setting
+the clock does not change them. Then it marks the job `interrupted`. If the
 controller restarts again before the agent renews, the 30 seconds continue from
 the first start. A reboot begins them again. The slots are freed earlier when
 the leased instance is found gone or a Spot interruption notice arrives for it.
 
-A stopping controller assigns nothing, but keeps answering agents and ending
-expired leases until its own jobs have ended.
+A stopping controller assigns nothing, but keeps renewing and completing leases
+and ending expired ones until its own jobs have ended. An agent that repeats a
+poll because the answer was lost still gets the job leased by the first try.
+Every other poll gets an empty answer.
 
 v0.13.0 and older free every leased slot when they start, even while an agent
 still runs its job. Pause and wait for `safe_to_stop` before rolling back to
