@@ -55,7 +55,12 @@ impl Scene {
 
     /// `place` looks for a slot and leaves nothing out.
     fn look(&self, place: &Place) -> Result<Option<Grant>> {
-        place.ask(Avoid::default(), None, &self.slots)
+        self.look_within(place, usize::MAX)
+    }
+
+    /// The same, when only `room` more jobs may get a slot.
+    fn look_within(&self, place: &Place, room: usize) -> Result<Option<Grant>> {
+        place.ask(Avoid::default(), None, &self.slots, room)
     }
 
     /// Takes every slot of `worker`.
@@ -84,7 +89,8 @@ fn an_older_job_does_not_hold_back_a_slot_it_cannot_use() {
         slots: HashMap::from([("pair".into(), vec![2])]),
         ..Avoid::default()
     };
-    assert!(old.ask(avoid, None, &scene.slots).unwrap().is_none());
+    let looked = old.ask(avoid, None, &scene.slots, usize::MAX).unwrap();
+    assert!(looked.is_none());
     let new = |worker| {
         let place = scene.line.join(2, need(&[worker]));
         slot(scene.look(&place).unwrap())
@@ -149,7 +155,8 @@ async fn a_job_that_failed_on_a_worker_is_served_again_once_that_has_cooled() {
         workers: HashMap::from([("only".into(), until)]),
         ..Avoid::default()
     };
-    assert!(old.ask(avoid, None, &scene.slots).unwrap().is_none());
+    let looked = old.ask(avoid, None, &scene.slots, usize::MAX).unwrap();
+    assert!(looked.is_none());
 
     assert!(scene.look(&new).unwrap().is_some());
     tokio::time::advance(Duration::from_secs(5)).await;
@@ -169,7 +176,8 @@ fn a_job_that_failed_on_a_slot_keeps_its_turn_for_the_workers_other_slots() {
         slots: HashMap::from([("pair".into(), vec![1])]),
         ..Avoid::default()
     };
-    assert!(old.ask(avoid, None, &scene.slots).unwrap().is_none());
+    let looked = old.ask(avoid, None, &scene.slots, usize::MAX).unwrap();
+    assert!(looked.is_none());
 
     // The older job is busy, for example with an AWS inventory refresh.
     drop(second);

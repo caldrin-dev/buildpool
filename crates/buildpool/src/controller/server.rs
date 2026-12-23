@@ -2,7 +2,7 @@ use super::{
     AsyncDatabase, ControllerCapacity, ControllerConfig, Database, JobEvent, JobTimings, JobView,
     StorageResult,
 };
-use crate::{Attempt, ContainerSource, Pool, Stats};
+use crate::{Attempt, ContainerSource, Pool, Stats, queue::JobLimit};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -49,6 +49,7 @@ pub struct ServeOptions {
     pub initial_config: String,
     pub dagger: PathBuf,
     pub token: String,
+    /// The most jobs that have a slot at once, and the most of each kind that wait for one.
     pub max_in_flight: NonZeroUsize,
 }
 
@@ -68,7 +69,7 @@ struct StateData {
     dagger: PathBuf,
     pool: Arc<RwLock<Arc<Pool>>>,
     /// Held during database work, so lock it only inside such work.
-    max_in_flight: Mutex<NonZeroUsize>,
+    max_in_flight: JobLimit,
     token: String,
     maintenance_token: Option<String>,
     observer: Option<observer::Access>,
@@ -198,7 +199,7 @@ pub async fn serve_with_pull(
     let state = Arc::new(StateData {
         pool: Arc::new(RwLock::new(Arc::new(pool))),
         database: AsyncDatabase::new(database),
-        max_in_flight: Mutex::new(max_in_flight),
+        max_in_flight: Arc::new(Mutex::new(max_in_flight)),
         root,
         dagger: options.dagger,
         token: options.token,

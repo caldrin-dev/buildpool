@@ -1,7 +1,7 @@
 //! A local ticket has no remote execution authority. Only its originating
 //! worker can claim it. Local work is never implicitly retryable.
 use super::{
-    Database, JOB_FIELDS, LocalConflict, admission_available, event, finish_in, job_row,
+    Database, JOB_FIELDS, LocalConflict, event, finish_in, in_flight::pull_has_room, job_row,
     maintenance, now_ms, record_in, submission, timestamp_ms,
 };
 use crate::{
@@ -236,7 +236,7 @@ impl Database {
             if admission.stopping {
                 return Ok((None, false));
             }
-            if !admission_available(tx, admission.limit)? || blocked(tx, worker, poll.slot)? {
+            if !pull_has_room(tx,admission.limit)? || blocked(tx, worker, poll.slot)? {
                 return Ok((None, false));
             }
             let Some((id, ticket)) = oldest(tx, worker, &poll.platform, now, false)? else {

@@ -30,17 +30,13 @@ pub(super) async fn background(state: App) -> Result<()> {
 pub(super) fn claim_with_capacity(
     state: &StateData,
     database: &Database,
-    in_flight: usize,
 ) -> Result<Option<Claimed>> {
     // Hold the same lock as the API writer so a lower limit takes effect
-    // before the next claim. Existing work can finish under the new limit.
+    // before the next claim. Jobs that have a slot can finish under the new limit.
     let limit = state
         .max_in_flight
         .lock()
         .map_err(|_| anyhow::anyhow!("controller capacity lock poisoned"))?;
-    if in_flight >= limit.get() {
-        return Ok(None);
-    }
     database.claim_limited(limit.get())
 }
 
@@ -71,7 +67,7 @@ async fn schedule(state: App, database: &Database) -> Result<()> {
         loop {
             database.expire_pull(SystemClock)?;
             while !state.shutdown.is_cancelled() {
-                let Some(claim) = claim_with_capacity(&state, database, jobs.len())? else {
+                let Some(claim) = claim_with_capacity(&state, database)? else {
                     break;
                 };
                 let token = CancellationToken::new();
@@ -133,7 +129,8 @@ async fn execute(
             claim.id,
             claim.request,
             claim.paused_queue_ms,
-        );
+        )
+        .within(state.max_in_flight.clone());
         pool.run_ticket(claim.job.job, claim.job.options, &ticket, &cancel, transfer)
             .await
     };

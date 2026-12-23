@@ -1,6 +1,6 @@
 use super::{
     Connected, Pool,
-    line::{Avoid, Grant, Need},
+    line::{Avoid, Grant, Need, Place},
 };
 use crate::aws::Tunnel;
 use crate::config::{AwsConfig, Transport};
@@ -23,8 +23,18 @@ const MANAGED_CONNECTION_TIMEOUT: Duration = Duration::from_secs(25);
 // The isolation probes have a bounded, spaced retry for rate-limited rejects.
 const NETWORK_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
 const ADMISSION_WITH_FALLBACK_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a job that does not wait for a slot may take to connect to one.
+const IMMEDIATE_ADMISSION_TIMEOUT: Duration =
+    STATIC_CONNECTION_TIMEOUT.saturating_add(NETWORK_ADMISSION_TIMEOUT);
 
 impl Pool {
+    /// Looks for a slot. No pull job can start until this returns, so the two
+    /// together stay within the controller's job limit.
+    fn look(&self, place: &Place<'_>, ticket: &Ticket, avoid: Avoid) -> Result<Option<Grant>> {
+        let room = ticket.room()?;
+        place.ask(avoid, self.config.aws.as_ref(), &self.slots, room.jobs)
+    }
+
     pub(super) async fn acquire(
         &self,
         job: &Job,
@@ -63,9 +73,9 @@ impl Pool {
             workers: candidates,
         };
         let place = self.line.join(ticket.order(), need);
-        let deadline = Instant::now()
+        let mut deadline = Instant::now()
             .checked_add(if wait.is_zero() {
-                STATIC_CONNECTION_TIMEOUT + NETWORK_ADMISSION_TIMEOUT
+                IMMEDIATE_ADMISSION_TIMEOUT
             } else {
                 wait
             })
@@ -118,7 +128,7 @@ impl Pool {
                     candidate,
                     rest,
                     slot,
-                }) = place.ask(avoid, aws, &self.slots)?
+                }) = self.look(&place, ticket, avoid)?
                 else {
                     break;
                 };
@@ -192,10 +202,19 @@ impl Pool {
                 tried.insert(name);
             }
             let now = Instant::now();
-            if now >= deadline || (wait.is_zero() && (refresh || !managed) && !new_slot_failure) {
+            // A job that does not wait for a slot does wait for room under the
+            // controller's job limit, as it would have in the queue. Other jobs
+            // took that room since its claim, so it has not looked yet.
+            let held_back = wait.is_zero() && place.held_back();
+            if held_back {
+                deadline = now + IMMEDIATE_ADMISSION_TIMEOUT;
+            }
+            let waits = !wait.is_zero() || held_back;
+            let looked = (refresh || !managed) && !new_slot_failure;
+            if now >= deadline || (looked && !waits) {
                 break;
             }
-            if !wait.is_zero() && (refresh || !managed) && !new_slot_failure {
+            if looked {
                 // A pass with no new failures found no untried free slot.
                 // Retry an exhausted worker after even its last failure cools.
                 slot_errors.retain(|_, failures| failures.values().any(|(until, _)| now < *until));

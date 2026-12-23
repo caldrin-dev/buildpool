@@ -21,6 +21,7 @@ use std::{
 };
 use tokio::sync::Notify;
 
+mod in_flight;
 mod logs;
 pub(super) mod maintenance;
 pub(super) mod observer;
@@ -414,25 +415,27 @@ impl Database {
         self.claim_limited(usize::MAX)
     }
 
-    /// Claims the oldest queued push job. A job whose stored spec or request no longer parses
-    /// is failed inside the same transaction and skipped, so one bad row never stops the
-    /// scheduler and never sits in `scheduling`.
+    /// Claims the oldest queued push job of a kind that `limit` leaves room for. A job whose
+    /// stored spec or request no longer parses is failed inside the same transaction and skipped,
+    /// so one bad row never stops the scheduler and never sits in `scheduling`.
     pub(crate) fn claim_limited(&self, limit: usize) -> Result<Option<Claimed>> {
         let (claimed, changed) = self.transaction(|tx| {
-            if !admission_available(tx, limit)? {
+            let Some(full) = in_flight::full_kinds(tx, limit)? else {
                 return Ok((None, false));
-            }
+            };
             let select = format!(
                 "SELECT id,spec,request,{credit} FROM jobs WHERE status='queued'
-                 AND NOT EXISTS (SELECT 1 FROM pull_jobs WHERE job_id=jobs.id) ORDER BY id LIMIT 1",
+                 AND NOT EXISTS (SELECT 1 FROM pull_jobs WHERE job_id=jobs.id)
+                 AND {kind} NOT IN (SELECT value FROM json_each(?2)) ORDER BY id LIMIT 1",
                 credit = maintenance::QUEUE_CREDIT,
+                kind = in_flight::KIND,
             );
             let mut changed = false;
             loop {
                 let row: Option<(i64, String, String, i64)> = tx
                     .query_row(
                         &select,
-                        [timestamp_ms(now_ms())],
+                        params![timestamp_ms(now_ms()), full],
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                     )
                     .optional()?;
@@ -690,18 +693,6 @@ impl Database {
             }).collect()
         })
     }
-}
-
-fn admission_available(tx: &Transaction<'_>, limit: usize) -> Result<bool> {
-    if maintenance::admission_paused(tx)? {
-        return Ok(false);
-    }
-    let active: i64 = tx.query_row(
-        "SELECT count(*) FROM jobs WHERE status IN ('scheduling','running','cancelling')",
-        [],
-        |row| row.get(0),
-    )?;
-    Ok(usize::try_from(active)? < limit)
 }
 
 #[cfg(test)]

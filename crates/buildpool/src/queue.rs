@@ -3,7 +3,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    num::NonZeroUsize,
     path::Path,
+    sync::{Arc, Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::{NamedTempFile, TempDir};
@@ -52,13 +54,26 @@ enum Storage {
     Sqlite {
         database: Database,
         id: i64,
+        limit: Option<JobLimit>,
     },
+}
+
+/// The controller's `max-in-flight`. Whoever starts a job holds the lock from counting the
+/// jobs that have a slot until the new job has its own, so two together never exceed it.
+pub(crate) type JobLimit = Arc<Mutex<NonZeroUsize>>;
+
+/// How many more jobs may get a slot while this is held.
+pub(crate) struct Room<'a> {
+    pub jobs: usize,
+    _limit: Option<MutexGuard<'a, NonZeroUsize>>,
 }
 
 impl Ticket {
     pub(crate) fn log_target(&self, attempt: u16) -> Option<LogTarget<'_>> {
         match &self.storage {
-            Storage::Sqlite { database, id } => Some(LogTarget::Database(database, *id, attempt)),
+            Storage::Sqlite { database, id, .. } => {
+                Some(LogTarget::Database(database, *id, attempt))
+            }
             Storage::Reserved { logs } => Some(LogTarget::Spool(logs, attempt)),
             Storage::Files { .. } => None,
         }
@@ -105,8 +120,41 @@ impl Ticket {
             id: id.to_string(),
             request,
             paused_queue_ms,
-            storage: Storage::Sqlite { database, id },
+            storage: Storage::Sqlite {
+                database,
+                id,
+                limit: None,
+            },
         }
+    }
+
+    /// Gives a controller job a slot only while fewer jobs than `limit` have one.
+    pub(crate) fn within(mut self, limit: JobLimit) -> Self {
+        if let Storage::Sqlite { limit: own, .. } = &mut self.storage {
+            *own = Some(limit);
+        }
+        self
+    }
+
+    pub(crate) fn room(&self) -> Result<Room<'_>> {
+        let Storage::Sqlite {
+            database,
+            limit: Some(limit),
+            ..
+        } = &self.storage
+        else {
+            return Ok(Room {
+                jobs: usize::MAX,
+                _limit: None,
+            });
+        };
+        let limit = limit
+            .lock()
+            .map_err(|_| anyhow::anyhow!("controller capacity lock poisoned"))?;
+        Ok(Room {
+            jobs: database.room(limit.get())?,
+            _limit: Some(limit),
+        })
     }
 
     pub fn is_managed(&self) -> bool {
@@ -134,7 +182,7 @@ impl Ticket {
                 new.persist(dir.path().join("waiting.json"))?;
                 Ok(())
             }
-            Storage::Sqlite { database, id } => database.waiting(*id),
+            Storage::Sqlite { database, id, .. } => database.waiting(*id),
         }
     }
 
@@ -142,7 +190,7 @@ impl Ticket {
         match &self.storage {
             Storage::Reserved { .. } => Ok(()),
             Storage::Files { dir, .. } => Ok(fs::remove_file(dir.path().join("waiting.json"))?),
-            Storage::Sqlite { database, id } => database.running(*id, worker, slot),
+            Storage::Sqlite { database, id, .. } => database.running(*id, worker, slot),
         }
     }
 
@@ -150,7 +198,7 @@ impl Ticket {
         match &self.storage {
             Storage::Reserved { .. } => Ok(()),
             Storage::Files { root, .. } => history::append(root, attempt),
-            Storage::Sqlite { database, id } => database.record(*id, attempt),
+            Storage::Sqlite { database, id, .. } => database.record(*id, attempt),
         }
     }
 }

@@ -154,7 +154,7 @@ async fn maintenance_drains_claims_and_preserves_queue_after_restart() {
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let running: JobView = serde_json::from_str(&body).unwrap();
     assert_eq!(
-        claim_with_capacity(&state, state.database.direct(), 0)
+        claim_with_capacity(&state, state.database.direct())
             .unwrap()
             .unwrap()
             .id,
@@ -202,7 +202,7 @@ async fn maintenance_drains_claims_and_preserves_queue_after_restart() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        claim_with_capacity(&state, state.database.direct(), 0)
+        claim_with_capacity(&state, state.database.direct())
             .unwrap()
             .is_none()
     );
@@ -270,7 +270,7 @@ async fn maintenance_drains_claims_and_preserves_queue_after_restart() {
         "cancelled"
     );
     assert!(
-        claim_with_capacity(&state, state.database.direct(), 0)
+        claim_with_capacity(&state, state.database.direct())
             .unwrap()
             .is_none()
     );
@@ -285,7 +285,7 @@ async fn maintenance_drains_claims_and_preserves_queue_after_restart() {
     assert_eq!(status, StatusCode::OK);
     for index in [0, 2] {
         assert_eq!(
-            claim_with_capacity(&state, state.database.direct(), 0)
+            claim_with_capacity(&state, state.database.direct())
                 .unwrap()
                 .unwrap()
                 .id,
@@ -295,7 +295,7 @@ async fn maintenance_drains_claims_and_preserves_queue_after_restart() {
             // A durable scheduling claim occupies the sole slot even before
             // the executor has registered its in-process future.
             assert!(
-                claim_with_capacity(&state, state.database.direct(), 0)
+                claim_with_capacity(&state, state.database.direct())
                     .unwrap()
                     .is_none()
             );

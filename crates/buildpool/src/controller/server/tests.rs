@@ -37,7 +37,7 @@ fn test_state_with_observer(root: &FsPath, config: &str, token: Option<String>) 
         root,
         dagger: PathBuf::from("dagger"),
         pool: Arc::new(RwLock::new(Arc::new(pool))),
-        max_in_flight: Mutex::new(max_in_flight),
+        max_in_flight: Arc::new(Mutex::new(max_in_flight)),
         token: TOKEN.into(),
         maintenance_token: Some(MAINTENANCE_TOKEN.into()),
         observer,
@@ -158,14 +158,14 @@ async fn capacity_changes_immediately_without_interrupting_claimed_jobs() {
         ids.push(serde_json::from_str::<JobView>(&body).unwrap().id);
     }
     assert_eq!(
-        claim_with_capacity(&state, state.database.direct(), 0)
+        claim_with_capacity(&state, state.database.direct())
             .unwrap()
             .unwrap()
             .id,
         ids[0]
     );
     assert!(
-        claim_with_capacity(&state, state.database.direct(), 1)
+        claim_with_capacity(&state, state.database.direct())
             .unwrap()
             .is_none()
     );
@@ -179,14 +179,14 @@ async fn capacity_changes_immediately_without_interrupting_claimed_jobs() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        claim_with_capacity(&state, state.database.direct(), 1)
+        claim_with_capacity(&state, state.database.direct())
             .unwrap()
             .unwrap()
             .id,
         ids[1]
     );
     assert!(
-        claim_with_capacity(&state, state.database.direct(), 2)
+        claim_with_capacity(&state, state.database.direct())
             .unwrap()
             .is_none()
     );
@@ -200,7 +200,7 @@ async fn capacity_changes_immediately_without_interrupting_claimed_jobs() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        claim_with_capacity(&state, state.database.direct(), 2)
+        claim_with_capacity(&state, state.database.direct())
             .unwrap()
             .is_none()
     );
