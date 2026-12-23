@@ -135,10 +135,41 @@ def sweep(lock):
     recorded nowhere, such as those of an older controller, are left alone.
     """
     stale = recorded(lock)
-    if stale and sp.run([TART, "get", stale], stdout=sp.DEVNULL,
-                        stderr=sp.DEVNULL, timeout=30, check=False).returncode == 0:
-        tart("delete", stale)
+    if stale:
+        discard(stale)
     record(lock, "")
+
+
+def discard(name):
+    """Delete a clone that no process uses any more.
+
+    Returns only once its directory is gone, and raises otherwise, so that the
+    caller keeps the record and a later run tries again.
+    """
+    clone = HOME / "vms" / name
+    # A failing tart command says nothing about the clone: only its directory does.
+    if not present(clone):
+        return
+    deleted = sp.run([TART, "delete", name], stdin=sp.DEVNULL, capture_output=True,
+                     timeout=30, check=False)
+    # Exit 2 is Tart's "does not exist". With the directory still there, Tart could
+    # not open a VM in it, as after an interrupted delete. The slot lock and the
+    # name, unique to one run, make it safe to remove.
+    if deleted.returncode == 2 and present(clone):
+        shutil.rmtree(clone)
+    if present(clone):
+        reason = deleted.stderr.decode(errors="replace").strip()[-512:]
+        raise RuntimeError(f"clone {name} is still on disk, so it stays recorded: "
+                           f"tart delete exit {deleted.returncode}: {reason}")
+
+
+def present(path):
+    """Whether something is at the path. An error other than absence is raised."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 @contextmanager
@@ -165,7 +196,7 @@ def guarded(lock):
             os.close(using)
             os.read(supervisor, 1)
             recover(lock, users)
-        except (OSError, sp.SubprocessError):
+        except (OSError, RuntimeError, sp.SubprocessError):
             traceback.print_exc()
         finally:
             os._exit(0)
@@ -264,7 +295,8 @@ def supervise(base, work, request, lock, using):
         # Record the clone before creating it, so that if this supervisor is
         # killed the guard, or else the slot's next holder, deletes it.
         record(lock, name)
-        tart("clone", base, name, pass_fds=(using,))
+        # The lock too: a clone that outlives every other process stays recorded.
+        tart("clone", base, name, pass_fds=(lock, using))
         # Tart inherits the slot lock: the slot stays held while the VM runs,
         # even if this supervisor and its guard die first.
         vm = sp.Popen([TART, "run", name, "--no-graphics", "--no-audio", "--no-clipboard",

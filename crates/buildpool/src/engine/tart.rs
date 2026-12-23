@@ -606,11 +606,20 @@ mod tests {
             )
             .map(|left| left.trim().to_owned())
         };
+        // The record is cleared only once the clone's directory is gone, so this
+        // stand-in also removes it.
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\n/bin/rm -r \"$TART_HOME/vms/$2\"\n",
+                log.display()
+            ),
+        )?;
+        let directory = tmp.path().join("vms").join(&clone);
+        std::fs::create_dir_all(&directory)?;
         assert_eq!(sweep(&clone)?, "b''", "the record is cleared");
-        assert_eq!(
-            std::fs::read_to_string(&log)?,
-            format!("get {clone}\ndelete {clone}\n")
-        );
+        assert_eq!(std::fs::read_to_string(&log)?, format!("delete {clone}\n"));
+        assert!(!directory.exists());
         std::fs::remove_file(&log)?;
         for foreign in ["", "golden-gate", "bp-job-../../etc"] {
             assert_eq!(sweep(foreign)?, "b''");

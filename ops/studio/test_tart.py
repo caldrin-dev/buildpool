@@ -35,8 +35,10 @@ if command == "clone":
     while (home / "slow-clone").exists():
         time.sleep(0.02)
     vm.mkdir()
+elif command in ("get", "delete") and (home / "broken").exists():
+    sys.exit("tart is broken")
 elif command == "get":
-    sys.exit(not vm.is_dir())
+    sys.exit(0 if vm.is_dir() else 2)
 elif command == "run":
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
     shares = [a for a in args if a.startswith("--dir=result:")]
@@ -69,6 +71,9 @@ elif command == "stop":
     while guest():
         time.sleep(0.02)
 elif command == "delete":
+    # As Tart does without the VM's config, whether or not the directory is there.
+    if not vm.is_dir() or (vm / "no-config").exists():
+        sys.exit(2)
     if guest():
         sys.exit("the VM is running")
     for path in vm.iterdir():
@@ -186,7 +191,7 @@ class Supervisor(unittest.TestCase):
         self.wait_for(self.free, "the slot is free again")
         self.assertFalse(self.alive(guest), "the slot is held until the guest has ended")
         self.assert_clean(name)
-        self.assertEqual(self.commands(name)[-3:], ["stop", "get", "delete"])
+        self.assertEqual(self.commands(name)[-2:], ["stop", "delete"])
         self.assert_taken_over(name)
         self.assertEqual(self.guard_lines(2), [])
         self.assertTrue(self.alive(neighbour_guest))
@@ -271,6 +276,70 @@ class Supervisor(unittest.TestCase):
         self.assert_clean(name)
         self.assertEqual(self.guard_lines(), [])
         end_it()
+
+    def leave_clone(self):
+        """A clone that an earlier holder of slot 1 recorded and never removed."""
+        name = "bp-job-" + "0" * 32
+        (self.vms / name).mkdir()
+        (self.vms / name / "disk.img").touch()
+        self.lock().parent.mkdir()
+        self.lock().write_text(name)
+        return name
+
+    def run_to_the_end(self):
+        (self.home / "finish").touch()
+        self.assertEqual(self.start().wait(timeout=30), 0, (self.root / "stderr1").read_text())
+
+    def test_a_recorded_clone_that_is_gone_is_forgotten(self):
+        name = self.leave_clone()
+        (self.vms / name / "disk.img").unlink()
+        (self.vms / name).rmdir()
+        self.run_to_the_end()
+        self.assertEqual(self.commands(name), [], "there is nothing to ask Tart about")
+        self.assert_clean(name)
+
+    def test_a_clone_that_cannot_be_deleted_stays_recorded_for_the_next_run(self):
+        name = self.leave_clone()
+        (self.home / "broken").touch()
+        self.assertNotEqual(self.start().wait(timeout=30), 0, "no new clone replaces the record")
+        self.wait_for(self.free, "the guard gives up")
+        self.assertEqual(self.lock().read_text(), name)
+        self.assertTrue((self.vms / name).exists())
+        self.assertEqual(self.commands(name).count("delete"), 2, "the supervisor, then its guard")
+        stderr = (self.root / "stderr1").read_text()
+        self.assertIn(f"clone {name} is still on disk, so it stays recorded: "
+                      "tart delete exit 1: tart is broken", stderr)
+
+        (self.home / "broken").unlink()
+        (self.root / "work1").rename(self.root / "work-broken")
+        (self.root / "source1").rmdir()
+        self.run_to_the_end()
+        self.assert_clean(name)
+
+    def test_the_guard_keeps_the_record_of_a_clone_it_cannot_delete(self):
+        process = self.start()
+        name, guest = self.busy()
+        (self.home / "broken").touch()
+        process.kill()
+        self.wait_for(self.free, "the guard gives up")
+        self.assertFalse(self.alive(guest))
+        self.assertEqual(self.lock().read_text(), name)
+        self.assertTrue((self.vms / name).exists())
+        self.assertIn("tart delete exit 1: tart is broken", (self.root / "stderr1").read_text())
+
+        (self.home / "broken").unlink()
+        process.wait()
+        (self.root / "work1").rename(self.root / "work-killed")
+        (self.root / "source1").rmdir()
+        self.run_to_the_end()
+        self.assert_clean(name)
+
+    def test_what_tart_no_longer_takes_for_a_vm_does_not_hold_the_slot_for_ever(self):
+        name = self.leave_clone()
+        (self.vms / name / "no-config").touch()
+        self.run_to_the_end()
+        self.assertEqual(self.commands(name), ["delete"])
+        self.assert_clean(name)
 
 
 if __name__ == "__main__":
