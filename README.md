@@ -343,7 +343,11 @@ key. Repeat the command with `--idempotency-key KEY` to get the job back.
 A key that you chose may name a job from before. If the interrupted submission
 repeats that job, Ctrl-C cancels it, as it does once the number is known. If the
 key belongs to a different job, that job goes on, and the command reports the
-conflict and exits with 125. With `--detach`, Ctrl-C cancels nothing under a key
+conflict and exits with 125. If the key has no job yet, Ctrl-C uses it up: the
+same command with that key then fails with a 410 status and exit code 125, so
+choose a new key. Do not give one key to two different jobs at the same time: if
+another client's job takes the key just after the command found it without one,
+Ctrl-C cancels that job. With `--detach`, Ctrl-C cancels nothing under a key
 that you chose: the command names the key and exits with 130.
 
 ### Pull job outcome

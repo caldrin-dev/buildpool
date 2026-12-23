@@ -165,7 +165,11 @@ fn a_cancellation_is_reported_although_an_answer_was_lost() {
 #[test]
 fn an_accepted_cancellation_is_told_although_the_state_is_unknown() {
     let root = scene("cancelled-unknown");
-    let answers = vec![Answer::Json("7"), Answer::Json("true"), Answer::Unknown];
+    let answers = vec![
+        Answer::Json("7"),
+        Answer::Json("true"),
+        Answer::Refused("404 Not Found"),
+    ];
     let output = cancelled(&root, answers);
     assert_eq!(output.status.code(), Some(125), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
@@ -305,7 +309,7 @@ fn followed_output_is_printed_before_the_command_gives_up() {
         ("failed", &["--failed"], 110..150),
     ] {
         let root = scene(&format!("give-up-{name}"));
-        let server = controller(vec![Answer::Json("7"), Answer::Unknown]);
+        let server = controller(vec![Answer::Json("7"), Answer::Refused("404 Not Found")]);
         write_output(&detached(&root, &server), 0..150);
         let mut follow = buildpool(&root, &server);
         follow.args(["logs", "--pull", "--follow", "7"]);
@@ -328,7 +332,7 @@ fn a_partly_read_log_has_no_last_lines() {
     let server = controller(vec![
         Answer::Json("7"),
         Answer::Json("\"failed\""),
-        Answer::Unknown,
+        Answer::Refused("404 Not Found"),
     ]);
     write_output(&detached(&root, &server), 0..150);
     let mut logs = buildpool(&root, &server);
@@ -347,7 +351,7 @@ fn an_unreadable_output_does_not_hide_the_answer_of_the_controller() {
     for (name, answer, expected) in [
         (
             "refused",
-            Answer::Unknown,
+            Answer::Refused("404 Not Found"),
             "buildpool: the controller does not know this job",
         ),
         (

@@ -13,7 +13,8 @@ pub enum Answer {
     /// JSON for this request, such as `GET /v1/jobs/5`, which must be the next
     /// one. `{key}` is the key of the last submission.
     At(&'static str, &'static str),
-    Unknown,
+    /// A 4xx status.
+    Refused(&'static str),
     Broken,
     Lost,
     /// Loses every request until the test drops the sender. The request that
@@ -93,7 +94,7 @@ pub fn controller(answers: Vec<Answer>) -> String {
                     assert_eq!(request.line, expected.replace("{key}", &key));
                     ("200 OK", body)
                 }
-                Answer::Unknown => ("404 Not Found", ""),
+                Answer::Refused(status) => (status, ""),
                 Answer::Broken => ("500 Internal Server Error", ""),
                 Answer::Lost => continue,
                 Answer::Away(back) => {

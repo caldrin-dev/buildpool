@@ -83,7 +83,15 @@ impl Link<'_, Client> {
 
     pub async fn cancel(&self, id: i64) -> Result<JobView> {
         let cancelled = self.ask(|| self.client.cancel(id)).await;
-        cancelled.with_context(|| format!("job {id} was not cancelled and may still run"))
+        cancelled.map_err(|error| {
+            // There is no such job to run on.
+            let rest = if not_found(&error) {
+                ""
+            } else {
+                " and may still run"
+            };
+            error.context(format!("job {id} was not cancelled{rest}"))
+        })
     }
 
     /// Cancels the job of an interrupted [`submit_with_key`](Self::submit_with_key)
@@ -237,6 +245,14 @@ impl<'a, C> Link<'a, C> {
             self.answered();
         }
         answer
+    }
+
+    /// Lets the next request without an answer begin a new outage, for a caller
+    /// that asks nothing for a while. That time says nothing about the
+    /// controller.
+    pub(super) fn rest(&self) {
+        let mut silence = self.silence.lock().unwrap_or_else(PoisonError::into_inner);
+        silence.since = None;
     }
 
     fn opened(&self, now: Instant) {

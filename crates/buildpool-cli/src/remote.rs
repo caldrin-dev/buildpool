@@ -1,7 +1,7 @@
 //! Jobs that the controller runs itself: `run` and `jobs watch` with a server.
 use super::{output::print_result, pull::interruptions};
 use anyhow::{Context, Result, bail};
-use buildpool::controller::{Client, Submission, agent::Link};
+use buildpool::controller::{Client, Submission, agent::Link, pull::rejected};
 use std::{
     cell::RefCell,
     io::Read,
@@ -90,7 +90,20 @@ async fn submit(
             // Such a controller finds the job by its number only, so an
             // interruption has to wait for that.
             job.replace(Some("the job".into()));
-            return Ok(Some(client.submit(submission).await?.id));
+            let mut submitted = pin!(client.submit(submission));
+            tokio::select! {
+                biased;
+                () = stop => {}
+                submitted = submitted.as_mut() => return Ok(Some(submitted?.id)),
+            }
+            let id = match submitted.await {
+                Ok(submitted) => submitted.id,
+                Err(error) if rejected(&error) => return Err(error),
+                Err(error) => return Err(error.context("the job may still run")),
+            };
+            job.replace(Some(format!("job {id}")));
+            link.cancel(id).await?;
+            return Ok(None);
         }
         new_submission_key()?
     };

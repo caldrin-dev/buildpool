@@ -422,6 +422,8 @@ impl Request<'_> {
                 return Ok(job);
             }
             taken(sent);
+            // Staging the second entry may take longer than an outage may last.
+            link.rest();
         }
         bail!("the number of the job arrived too late, and the job will not run; submit it again")
     }

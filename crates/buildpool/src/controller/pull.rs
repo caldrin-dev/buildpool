@@ -235,6 +235,22 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// The status of a controller's non-success reply to any request.
+#[cfg(feature = "engine")]
+fn status(error: &anyhow::Error) -> Option<reqwest::StatusCode> {
+    match error.downcast_ref::<Refused>() {
+        Some(Refused(status)) => Some(*status),
+        None => error.downcast_ref::<HttpError>().map(|error| error.status),
+    }
+}
+
+/// Whether the controller refused a request with a 4xx status, so that it did
+/// not do what was asked. After any other failure it may have.
+#[cfg(feature = "engine")]
+pub fn rejected(error: &anyhow::Error) -> bool {
+    status(error).is_some_and(|status| status.is_client_error())
+}
+
 /// Whether a failed request says nothing about what it asked: the controller
 /// could not be reached, its reply was lost, or it (or the proxy in front of
 /// it) failed. A request that was cut short because the time for it was over
@@ -245,11 +261,7 @@ pub(crate) fn unanswered(error: &anyhow::Error) -> bool {
     if error.is::<tokio::time::error::Elapsed>() {
         return true;
     }
-    let status = match error.downcast_ref::<Refused>() {
-        Some(Refused(status)) => Some(*status),
-        None => error.downcast_ref::<HttpError>().map(|error| error.status),
-    };
-    match status {
+    match status(error) {
         Some(status) => status.is_server_error(),
         None => error
             .downcast_ref::<reqwest::Error>()
@@ -272,9 +284,7 @@ pub(crate) fn denied(error: &anyhow::Error) -> bool {
 /// Whether the controller does not know the job a request names.
 #[cfg(feature = "engine")]
 pub(crate) fn not_found(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<Refused>()
-        .is_some_and(|Refused(status)| *status == reqwest::StatusCode::NOT_FOUND)
+    status(error) == Some(reqwest::StatusCode::NOT_FOUND)
 }
 
 /// A controller that rejects a ticket asking for egress (400 from a release
