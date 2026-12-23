@@ -405,7 +405,7 @@ The exit code is unchanged: the command's own status when it ran, 130 when
 cancelled, 125 with the error on stderr otherwise. `logs --pull` ends with the
 same error if the job was `interrupted`, its run left one on this Mac, or the
 controller ended it without a command result, such as at its queue deadline. A
-`cancelled` job has no error line. The
+job that was cancelled before it ran has no error line. The
 controller's reason is left out if it does not answer at that moment or is too
 old to give one. `logs --pull` exits with 1 for a `failed` job, 130 for a
 `cancelled` one and 125 for an `interrupted` one. A job that cannot be found
