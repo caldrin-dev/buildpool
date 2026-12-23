@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use tokio::{runtime::Handle, sync::Notify};
 use tokio_util::task::TaskTracker;
 
-/// Every [`Database`] call waits for a mutex, and then for up to several seconds on another
+/// Every [`Database`] call waits for a mutex, and then for up to a second on another
 /// process's SQLite lock, so none may run on a runtime thread. This type owns the
 /// controller's handle and lends it out only on a blocking thread.
 ///

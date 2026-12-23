@@ -47,7 +47,9 @@ pub(super) async fn apply(
 ) -> Vec<String> {
     let queues = config.queues();
     let failed = poll(&queues, |queue| {
-        source.notices(queue, |id| slots.mark_draining(&format!("ec2-{id}")))
+        source.notices(queue, |id| {
+            slots.briefly(|| slots.mark_draining(&format!("ec2-{id}")))
+        })
     })
     .await;
     hold(config, view, failed)

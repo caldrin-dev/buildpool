@@ -490,7 +490,8 @@ pub(crate) async fn refresh(
             slots.reset_idle(&worker.name)?;
             let requested = now_ms();
             aws.start(&instance.instance_id).await?;
-            slots.save_state(&format!("capacity-{}", instance.name), &requested)?;
+            slots
+                .briefly(|| slots.save_state(&format!("capacity-{}", instance.name), &requested))?;
         } else if *state == InstanceState::Running {
             if retire_idle(
                 slots,
@@ -531,7 +532,7 @@ pub(crate) async fn refresh(
         if scaling_out {
             let requested = now_ms();
             aws.resize(&fleet.group, desired).await?;
-            slots.save_state(&format!("capacity-{}", fleet.name), &requested)?;
+            slots.briefly(|| slots.save_state(&format!("capacity-{}", fleet.name), &requested))?;
         }
         if !scaling_out && let Some(intent) = &replacement.retirement {
             dispatch_replacement(
@@ -597,7 +598,7 @@ pub(crate) async fn refresh(
         problems,
         present: present.chain(members).collect(),
     };
-    slots.save_state("aws-inventory.json", &inventory)?;
+    slots.briefly(|| slots.save_state("aws-inventory.json", &inventory))?;
     Ok(inventory)
 }
 
@@ -658,7 +659,7 @@ pub(crate) async fn dispatch_replacement(
         match retire.await? {
             RetirementRequestOutcome::Accepted => {}
             RetirementRequestOutcome::Rejected => {
-                slots.reject_replacement_request(group, intent, attempt)?;
+                slots.briefly(|| slots.reject_replacement_request(group, intent, attempt))?;
             }
         }
     }

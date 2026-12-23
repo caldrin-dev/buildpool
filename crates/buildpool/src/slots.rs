@@ -147,6 +147,15 @@ impl Slots {
         }
     }
 
+    /// Does `work`, again during the first seconds in which another process has the controller
+    /// database locked. Blocks the thread, so this is not for the scheduler's.
+    pub(crate) fn briefly<T>(&self, mut work: impl FnMut() -> Result<T>) -> Result<T> {
+        match self {
+            Self::Files(_) => work(),
+            Self::Sqlite(database) => database.briefly(work),
+        }
+    }
+
     /// Whether another process has the controller database locked.
     pub(crate) fn locked_out(&self) -> bool {
         match self {

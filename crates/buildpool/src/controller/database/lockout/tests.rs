@@ -88,6 +88,53 @@ async fn a_patient_write_is_done_once_after_the_lockout() {
     assert_eq!(done.get(), 1);
 }
 
+#[test]
+fn a_brief_write_waits_out_a_short_lock_and_reads_go_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, path) = open(&dir);
+    let other = lock(&path);
+    std::thread::scope(|scope| {
+        let write = scope.spawn(|| db.briefly(|| db.transaction(|_| Ok(()))));
+        let started = Instant::now();
+        while !db.locked_out() {
+            assert!(started.elapsed() < Duration::from_secs(10), "no lockout");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(db.config().unwrap().version, 1);
+        assert!(!write.is_finished());
+        drop(other);
+        write.join().unwrap().unwrap();
+    });
+    assert!(!db.locked_out());
+}
+
+#[test]
+fn a_brief_write_is_tried_once_in_a_long_lockout_or_while_the_controller_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, path) = open(&dir);
+    let _other = lock(&path);
+    let tries = || {
+        let tries = Cell::new(0);
+        let refused = db.briefly(|| {
+            tries.set(tries.get() + 1);
+            db.transaction(|_| Ok(()))
+        });
+        assert!(is_locked(&refused.unwrap_err()));
+        tries.get()
+    };
+    let begin = |since: Instant| {
+        db.0.lock.state().unwrap().current = Some((since, PATIENCE));
+    };
+    let started = Instant::now();
+    assert!(tries() > 1);
+    assert!(started.elapsed() >= BRIEF);
+    begin(Instant::now().checked_sub(BRIEF).unwrap());
+    assert_eq!(tries(), 1);
+    begin(Instant::now());
+    db.stop_waiting();
+    assert_eq!(tries(), 1);
+}
+
 #[tokio::test]
 async fn a_stopping_controller_gives_up_a_patient_write() {
     let dir = tempfile::tempdir().unwrap();

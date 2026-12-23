@@ -64,6 +64,7 @@ pub(crate) struct Retirement {
     pub definitively_rejected: bool,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct RetirementAttempt {
     at: i64,
     had_prior_request: bool,

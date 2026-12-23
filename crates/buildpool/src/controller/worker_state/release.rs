@@ -101,13 +101,17 @@ impl Database {
     }
 
     /// Repeats the releases that failed, all in one transaction. Returns `None` if there are
-    /// none or the pause after the last failure is not over at `now`.
-    pub(crate) fn repeat_releases(&self, now: Instant) -> Option<Result<()>> {
+    /// none or the pause after the last failure is not over at `now`. Without `now` the pause
+    /// does not count, for a controller that stops and does not come back to this.
+    pub(crate) fn repeat_releases(&self, now: Option<Instant>) -> Option<Result<()>> {
         let mut unreleased = match self.unreleased() {
             Ok(unreleased) => unreleased,
             Err(error) => return Some(Err(error)),
         };
-        if unreleased.holds.is_empty() || unreleased.retry.is_some_and(|(at, _)| now < at) {
+        let pausing = now
+            .zip(unreleased.retry)
+            .is_some_and(|(now, (at, _))| now < at);
+        if unreleased.holds.is_empty() || pausing {
             return None;
         }
         let started = Instant::now();
@@ -124,7 +128,7 @@ impl Database {
         } else {
             let took = started.elapsed();
             let pause = retry_pause(unreleased.retry.map(|(_, pause)| pause), took);
-            unreleased.retry = Some((now + took + pause, pause));
+            unreleased.retry = Some((now.unwrap_or(started) + took + pause, pause));
         }
         Some(released)
     }

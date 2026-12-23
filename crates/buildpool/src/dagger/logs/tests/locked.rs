@@ -10,6 +10,11 @@ impl Fixture {
     fn lock(&self) -> Connection {
         let set = |conn: &Connection| Ok(conn.busy_timeout(Duration::ZERO)?);
         self.db.read(set).unwrap();
+        self.lock_and_wait()
+    }
+
+    /// Like [`Self::lock`], but the first write waits for the lock as it does in production.
+    fn lock_and_wait(&self) -> Connection {
         let other = Connection::open(self._dir.path().join("db")).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
         other
@@ -94,6 +99,35 @@ async fn a_stopped_or_lost_attempt_keeps_its_last_output() {
     };
     fixture.attempt(1, lost, pending()).await;
     fixture.ends_after(lock, &stdout(["last\n"]));
+}
+
+/// On the real clock, because the first refused write blocks the thread that reads the output.
+/// It starts after [`BATCH_WINDOW`] and is over before the command prints again.
+#[tokio::test]
+async fn output_is_read_soon_after_the_start_of_a_lock() {
+    let fixture = Fixture::new();
+    let lock = fixture.lock_and_wait();
+    let (engine, response) = Engine::new();
+    engine.prints("before the wait\n");
+    // Like output from a socket, this arrives only while the thread is not blocked.
+    let command = tokio::spawn(async move {
+        sleep(Duration::from_secs(2)).await;
+        engine.prints("after it\n");
+        engine
+    });
+    let capture = fixture.capture();
+    {
+        let follow = capture.follow(Some(response), pending());
+        tokio::pin!(follow);
+        tokio::select! {
+            biased;
+            () = sleep(Duration::from_secs(3)) => {}
+            _ = &mut follow => {}
+        }
+        // Before the stop, so that a late command still prints and only the log lacks its line.
+        command.await.unwrap();
+    }
+    fixture.ends_after(lock, &stdout(["before the wait\n", "after it\n"]));
 }
 
 #[test]

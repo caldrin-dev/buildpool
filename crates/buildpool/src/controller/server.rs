@@ -261,6 +261,14 @@ async fn run(
     let ((http, background), worker_http, ()) = tokio::join!(own, agents, expiry);
     signal.abort();
     state.current_pool().await.finish_refreshes().await;
+    // The scheduler has ended, so it no longer repeats the releases that failed.
+    let released = state
+        .database
+        .run(|db| db.repeat_releases(None).transpose())
+        .await;
+    if let Err(error) = released {
+        crate::log_line!("buildpool: repeating failed slot releases failed: {error:#}");
+    }
     state.database.finish().await;
     background?;
     worker_http?;

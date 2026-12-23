@@ -96,7 +96,7 @@ async fn schedule(state: App, database: &Database) -> Result<()> {
                 jobs.push(execute(state.clone(), database, claim, token));
             }
             // The writes above went through, so the database is most likely not locked now.
-            if writable && let Some(released) = database.repeat_releases(Instant::now()) {
+            if writable && let Some(released) = database.repeat_releases(Some(Instant::now())) {
                 releases.report(&released);
             }
             // A claimed job starts before the next claim. One that no worker can run ends at
