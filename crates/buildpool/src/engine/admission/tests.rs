@@ -6,7 +6,7 @@ use crate::{
     engine::fake::{self, Run},
 };
 use futures::poll;
-use std::{os::unix::fs::PermissionsExt, pin::pin};
+use std::pin::pin;
 use tempfile::TempDir;
 
 const LIMIT: Duration = Duration::from_secs(30);
@@ -108,13 +108,8 @@ impl Scene {
         let dagger = self.dir.path().join("dagger");
         let works = self.dir.path().join("dagger-works");
         std::fs::rename(&dagger, &works).unwrap();
-        let script = format!(
-            "#!/bin/sh\nmv '{}' '{}'\nexit 1\n",
-            works.display(),
-            dagger.display()
-        );
-        std::fs::write(&dagger, script).unwrap();
-        std::fs::set_permissions(&dagger, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let restore = format!("mv '{}' '{}'", works.display(), dagger.display());
+        fake::script(&dagger, &format!("{restore}\nexit 1"));
     }
 
     fn refreshing(&self) -> bool {

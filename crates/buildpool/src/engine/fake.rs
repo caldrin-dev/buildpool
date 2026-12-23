@@ -3,7 +3,6 @@ use crate::engine_probe::answer;
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
 use std::{
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -146,15 +145,29 @@ pub(crate) async fn session_api(run: Run) -> u16 {
 pub(crate) fn dagger(dir: &Path, port: u16, closing: &str) -> PathBuf {
     let dagger = dir.join("dagger");
     let opened = dir.join("opened");
-    std::fs::write(
+    script(
         &dagger,
-        format!(
-            "#!/bin/sh\n: >'{}'\necho '{{\"port\":{port},\"session_token\":\"t\"}}'\n\
-             read -r _\n{closing}\n",
+        &format!(
+            ": >'{}'\necho '{{\"port\":{port},\"session_token\":\"t\"}}'\nread -r _\n{closing}",
             opened.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&dagger, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     dagger
+}
+
+/// Writes an executable shell script. Another process writes the file: a child
+/// that another test starts in the meantime could inherit an open file of this
+/// one, and running the script would then fail with "Text file busy".
+pub(crate) fn script(path: &Path, commands: &str) {
+    let written = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"printf '#!/bin/sh\n%s\n' "$2" >"$1" && chmod 700 "$1""#,
+        ])
+        .arg("sh")
+        .arg(path)
+        .arg(commands)
+        .status()
+        .unwrap();
+    assert!(written.success(), "writing {}", path.display());
 }
