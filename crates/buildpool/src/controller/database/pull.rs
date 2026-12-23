@@ -401,23 +401,25 @@ impl Database {
             // SQLite can otherwise evaluate JSON expressions on unrelated
             // push rows before checking the join, including invalid old rows.
             let mut stmt = tx.prepare(&format!(
-                "SELECT id FROM jobs JOIN pull_jobs p ON p.job_id=jobs.id
+                "SELECT id,p.market IS NOT NULL FROM jobs JOIN pull_jobs p ON p.job_id=jobs.id
                  WHERE status='queued' AND CASE WHEN json_valid(request) THEN
                     ?1-submitted_ms-({}) >= json_extract(request,'$.wait_ms') END",
                 maintenance::QUEUE_CREDIT
             ))?;
             let expired = stmt
-                .query_map([timestamp_ms(now)], |row| row.get::<_, i64>(0))?
+                .query_map([timestamp_ms(now)], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            for &id in &expired {
+            for &(id, leases_aws) in &expired {
+                let mut reason = "job exceeded its queue deadline".to_owned();
+                if leases_aws && let Some(paused) = engine_faults::paused(tx, now)? {
+                    reason = format!(
+                        "{reason}; meanwhile paused after an engine fault, for any job: {paused}"
+                    );
+                }
                 record(tx, id, now, Outcome::QueueDeadline, Timing::default())?;
-                finish_in(
-                    tx,
-                    id,
-                    Err(anyhow!("job exceeded its queue deadline")),
-                    false,
-                    now,
-                )?;
+                finish_in(tx, id, Err(anyhow!(reason)), false, now)?;
             }
             Ok(interrupted || !expired.is_empty())
         })?;

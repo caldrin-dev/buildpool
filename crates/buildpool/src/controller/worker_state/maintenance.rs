@@ -1,6 +1,6 @@
 use super::{Database, timestamp_ms};
 use crate::{
-    controller::{WorkerMaintenance, engine_faults},
+    controller::{EngineFault, WorkerMaintenance, engine_faults},
     queue::now_ms,
 };
 use anyhow::Result;
@@ -43,6 +43,9 @@ pub(super) fn status(conn: &Connection, worker: &str) -> Result<WorkerMaintenanc
             ))
         },
     )?;
+    let (session_cooldowns, engine_cooldowns) = engine_faults::active(conn, worker, now_ms())?
+        .into_iter()
+        .partition(|cooldown| cooldown.fault == EngineFault::Occupied);
     Ok(WorkerMaintenance {
         worker: worker.into(),
         generation,
@@ -57,7 +60,8 @@ pub(super) fn status(conn: &Connection, worker: &str) -> Result<WorkerMaintenanc
             && !provider_draining
             && !provider_retiring
             && !requires_verification,
-        engine_cooldowns: engine_faults::active(conn, worker, now_ms())?,
+        engine_cooldowns,
+        session_cooldowns,
     })
 }
 
