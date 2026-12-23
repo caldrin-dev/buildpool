@@ -9,7 +9,7 @@ platform = "linux/amd64"
 slots = 1"#;
 
 #[test]
-fn restart_keeps_queue_and_marks_claimed_commands_interrupted() {
+fn restart_keeps_queue_and_marks_started_commands_interrupted() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("controller.sqlite");
     let db = Database::open(&path, CONFIG).unwrap();
@@ -43,6 +43,8 @@ fn restart_keeps_queue_and_marks_claimed_commands_interrupted() {
     let two = db.enqueue(&spec, &req).unwrap();
     assert!(db.replace_config(1, CONFIG).unwrap().is_none());
     assert_eq!(db.claim().unwrap().unwrap().id, one.id);
+    assert_eq!(db.lease("engine", 1, &[]).unwrap(), Some(1));
+    db.running(one.id, "engine", 1).unwrap();
     drop(db);
     let db = Database::open(&path, CONFIG).unwrap();
     assert_eq!(db.job(one.id).unwrap().unwrap().status, "interrupted");

@@ -42,7 +42,7 @@ buildpool config max-in-flight 8
 buildpool config apply buildpool.toml --expect-version 1
 ```
 
-The server reads source and Docker contexts from its own filesystem and writes exports there. Those paths must be under `--workspace-root`. Use `buildpool jobs cancel ID` to cancel queued or active work. Queued jobs survive a restart. Jobs the controller runs itself are marked interrupted when it stops or, after a crash, when it starts again. A restart does not end pull jobs, but their agent or submitter may (see [Planned controller restarts](#planned-controller-restarts)). Pending cancellation is preserved. Config changes require an empty queue and no active jobs. The database keeps all config versions and each job's version.
+The server reads source and Docker contexts from its own filesystem and writes exports there. Those paths must be under `--workspace-root`. Use `buildpool jobs cancel ID` to cancel queued or active work. Jobs that have not started survive a restart: they keep their ID, their place in the queue and their slot-wait deadline, which counts from submission. That includes a `scheduling` job without a `started_ms`, which returns to `queued` with a `queued` event that gives the reason. Jobs the controller runs itself and that have started are marked interrupted when it stops or, after a crash, when it starts again. So is a job that waits for another attempt after its Spot worker was lost. A restart does not end pull jobs, but their agent or submitter may (see [Planned controller restarts](#planned-controller-restarts)). Pending cancellation is preserved. Config changes require an empty queue and no active jobs. The database keeps all config versions and each job's version.
 
 The HTTP API supports submission and listing at `/v1/jobs`, inspection and cancellation at `/v1/jobs/{id}`, and the job's `/result`, `/attempts`, `/timings`, `/logs`, and `/events` subroutes. The server-sent event stream can resume from `Last-Event-ID`. It carries job and attempt events.
 
@@ -441,7 +441,8 @@ paused is excluded from the slot wait budget for jobs that stay queued.
 Automatic rollback requires a previous version that understands the same
 maintenance state and database layout.
 
-A restart without a drain ends the jobs the controller runs itself. It does not
+A restart without a drain ends the jobs the controller runs itself, except those
+that have not started: they wait in the queue for the next controller. It does not
 end pull jobs: their leases stay in the database, and an agent that reaches the
 new process in time can renew its lease or report its result. The agent or a
 foreground `run --pull` can still give up while the controller is away, and
@@ -469,7 +470,8 @@ still runs its job. Pause and wait for `safe_to_stop` before rolling back to
 one. A database restored from a backup does not know the leases made after that
 backup. Before starting a controller on a restored database, or on another
 machine, keep the previous controller stopped for at least 30 seconds, so that
-no agent still runs a job under a lease the new one misjudges.
+no agent still runs a job under a lease the new one misjudges. A job that was
+waiting at the time of the backup and started after it runs again.
 
 Use `buildpool maintenance worker-pause WORKER GENERATION` before maintenance
 on one worker. Managed EC2 worker names use `ec2-` followed by the instance ID.
@@ -586,7 +588,7 @@ caller that needs to retry across CLI invocations.
 
 SQLite retains the timestamps and outcome for every submitted job, including a cancellation before any worker was leased. A job can hold a slot while it is still `scheduling`. The controller sets `started_ms` after admission and before source sync on the first attempt that reaches that stage. Each recorded attempt has its own row with the worker, provider, market, outcome, and observed timings for queue, connection, AWS startup, source sync, environment setup, execution, and export. Timings and transfer bytes that cannot be observed are SQL `NULL`. An attempt that fails to connect on a slot already held for it, on a local worker or a leased AWS one, still records the time it spent as `connection_ms`; one cancelled before it tried to connect leaves it `NULL`. An abrupt controller exit can leave the last attempt without its final timings.
 
-`buildpool jobs timings ID` separates time waiting for the controller to claim the job, time from claim to first start, and wall time after first start, including any retries. Active jobs show elapsed time in these broad phases. Individual phase durations become available when an attempt is recorded. The report shows the time before the selected connection and any attempt time left over after the recorded phases. Connection and network checks are part of admission. EC2 wake to ready can overlap them. Use `--json` for the full timing snapshot. Existing history supplies the job stages and combined connection time. New attempts also record Dagger session and network-check time separately.
+`buildpool jobs timings ID` separates time waiting for the controller to claim the job, time from claim to first start, and wall time after first start, including any retries. For a job that a restart returned to the queue, the claim is the one after that restart. Active jobs show elapsed time in these broad phases. Individual phase durations become available when an attempt is recorded. The report shows the time before the selected connection and any attempt time left over after the recorded phases. Connection and network checks are part of admission. EC2 wake to ready can overlap them. Use `--json` for the full timing snapshot. Existing history supplies the job stages and combined connection time. New attempts also record Dagger session and network-check time separately.
 
 ```sql
 SELECT j.job_id, j.status, j.elapsed_ms, a.number, a.outcome,
