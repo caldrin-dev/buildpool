@@ -1,14 +1,17 @@
 use std::{
-    fs::{self, Permissions},
-    io::{BufRead, BufReader, Lines, Read, Write},
-    net::TcpListener,
+    fs::{self, OpenOptions, Permissions},
+    io::{BufRead, BufReader, Write},
+    ops::Range,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Child, ChildStderr, Command, Output, Stdio},
-    thread,
+    process::{Command, Output, Stdio},
+    sync::mpsc,
 };
 
 mod common;
+#[path = "common/controller.rs"]
+mod controller;
+use controller::{Answer, controller, interrupt, read_until};
 
 /// The discard port, where nothing listens.
 const AWAY: &str = "http://127.0.0.1:9";
@@ -69,66 +72,6 @@ fn spooled(root: &Path) -> usize {
         .flatten()
         .filter(|entry| entry.as_ref().unwrap().file_name().len() == 64)
         .count()
-}
-
-fn read_until(lines: &mut Lines<BufReader<ChildStderr>>, expected: &str, seen: &mut Vec<String>) {
-    while !seen.last().is_some_and(|line| line.contains(expected)) {
-        let line = lines.next();
-        let line = line.unwrap_or_else(|| panic!("no {expected:?} in {seen:?}"));
-        seen.push(line.unwrap());
-    }
-}
-
-fn interrupt(child: &Child) {
-    let sent = Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(sent.success());
-}
-
-/// How a controller treats one request.
-enum Answer {
-    Json(&'static str),
-    Unknown,
-    Lost,
-}
-
-/// A controller that gives one answer per connection, and then is gone.
-fn controller(answers: Vec<Answer>) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    thread::spawn(move || {
-        for answer in answers {
-            let (stream, _) = listener.accept().unwrap();
-            let mut request = BufReader::new(&stream);
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                request.read_line(&mut line).unwrap();
-                let line = line.trim().to_ascii_lowercase();
-                if let Some(value) = line.strip_prefix("content-length:") {
-                    length = value.trim().parse().unwrap();
-                }
-                if line.is_empty() {
-                    break;
-                }
-            }
-            request.read_exact(&mut vec![0; length]).unwrap();
-            let (status, body) = match answer {
-                Answer::Json(body) => ("200 OK", body),
-                Answer::Unknown => ("404 Not Found", ""),
-                Answer::Lost => continue,
-            };
-            let size = body.len();
-            let reply = format!(
-                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\n\
-                 Content-Length: {size}\r\n\r\n{body}"
-            );
-            (&stream).write_all(reply.as_bytes()).unwrap();
-        }
-    });
-    url
 }
 
 /// A user who interrupts `run --pull` while no controller answers is told that
@@ -250,6 +193,163 @@ fn an_interrupted_job_reads_the_same_in_its_log_and_for_its_watchers() {
         assert_eq!(stderr.trim_end(), told, "{argv:?}");
     }
     fs::remove_dir_all(&root).unwrap();
+}
+
+/// Submits job 7, which nothing runs, and returns the file its output goes to.
+fn detached(root: &Path, server: &str) -> PathBuf {
+    let output = submitter(root, server, &["--detach"]).output().unwrap();
+    assert_eq!(output.stdout, b"7\n", "{output:?}");
+    let mut jobs = fs::read_dir(root.join("state/local-jobs/durable"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().unwrap().len() == 64);
+    let job = jobs.next().unwrap();
+    assert!(jobs.next().is_none());
+    job.join("logs")
+}
+
+/// Writes numbered lines the way the agent that runs the job does.
+fn write_output(logs: &Path, lines: Range<usize>) {
+    let rows: String = lines
+        .map(|n| format!("{{\"attempt\":1,\"stream\":\"stdout\",\"text\":\"line {n}\\n\"}}\n"))
+        .collect();
+    let mut file = OpenOptions::new().create(true).append(true).open(logs);
+    file.as_mut().unwrap().write_all(rows.as_bytes()).unwrap();
+}
+
+/// The text of each line that `logs` printed.
+fn texts(printed: &[String], json: bool) -> Vec<String> {
+    let text = |line: &String| {
+        if !json {
+            return line.clone();
+        }
+        let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+        entry["text"].as_str().unwrap().trim_end().to_owned()
+    };
+    printed.iter().map(text).collect()
+}
+
+fn numbered(lines: Range<usize>) -> Vec<String> {
+    lines.map(|n| format!("line {n}")).collect()
+}
+
+/// The output is on this machine, so a controller that is away holds back none
+/// of it, and none is printed again once the controller is back.
+#[test]
+fn followed_output_is_printed_during_an_outage_and_only_once() {
+    for json in [false, true] {
+        let root = scene(&format!("follow-{json}"));
+        let (back, away) = mpsc::channel();
+        let server = controller(vec![
+            Answer::At("POST /v1/local/submit", "7"),
+            Answer::At("POST /v1/local/status", "\"running\""),
+            Answer::Away(away),
+            Answer::At("POST /v1/local/status", "\"running\""),
+            Answer::Broken,
+            Answer::At("POST /v1/local/status", "\"succeeded\""),
+        ]);
+        let logs = detached(&root, &server);
+        write_output(&logs, 0..3);
+        let mut follow = buildpool(&root, &server);
+        follow.args(["logs", "--pull", "--follow", "7"]);
+        if json {
+            follow.arg("--json");
+        }
+        let mut follow = follow.spawn().unwrap();
+        let mut told = BufReader::new(follow.stderr.take().unwrap()).lines();
+        let mut printed = BufReader::new(follow.stdout.take().unwrap()).lines();
+        let (mut seen, mut lines) = (Vec::new(), Vec::new());
+        read_until(&mut told, "does not answer, retrying", &mut seen);
+        // More than one page, and then some more, while no request succeeds.
+        write_output(&logs, 3..150);
+        read_until(&mut printed, "line 149", &mut lines);
+        write_output(&logs, 150..152);
+        read_until(&mut printed, "line 151", &mut lines);
+        drop(back);
+        lines.extend(printed.map(Result::unwrap));
+        seen.extend(told.map(Result::unwrap));
+        assert_eq!(follow.wait().unwrap().code(), Some(0), "{seen:?}");
+        assert_eq!(texts(&lines, json), numbered(0..152));
+        // The request that failed is a second outage.
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(seen[1].ends_with("the controller answers again"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// `logs --follow` that ends without the end of the job leaves out nothing.
+#[test]
+fn followed_output_is_printed_before_the_command_gives_up() {
+    for (name, options, expected) in [
+        ("plain", &[][..], 0..150),
+        ("json", &["--json"], 0..150),
+        // Only the last lines, which the end of the job would have shown.
+        ("failed", &["--failed"], 110..150),
+    ] {
+        let root = scene(&format!("give-up-{name}"));
+        let server = controller(vec![Answer::Json("7"), Answer::Unknown]);
+        write_output(&detached(&root, &server), 0..150);
+        let mut follow = buildpool(&root, &server);
+        follow.args(["logs", "--pull", "--follow", "7"]);
+        let output = follow.args(options).output().unwrap();
+        assert_eq!(output.status.code(), Some(125), "{output:?}");
+        let printed: Vec<_> = output.stdout.lines().map(Result::unwrap).collect();
+        let lines = texts(&printed, name == "json");
+        assert_eq!(lines, numbered(expected), "{name}");
+        let told = String::from_utf8_lossy(&output.stderr);
+        assert!(told.contains("does not know this job"), "{told}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// `logs --failed` that does not follow reads page by page. If it fails between
+/// two of them, the last lines it read are not the last lines of the job.
+#[test]
+fn a_partly_read_log_has_no_last_lines() {
+    let root = scene("partly-read");
+    let server = controller(vec![
+        Answer::Json("7"),
+        Answer::Json("\"failed\""),
+        Answer::Unknown,
+    ]);
+    write_output(&detached(&root, &server), 0..150);
+    let mut logs = buildpool(&root, &server);
+    let output = logs.args(["logs", "--pull", "--failed", "7"]).output();
+    let output = output.unwrap();
+    assert_eq!(output.status.code(), Some(125), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// If the output cannot be read either, the error still begins with why the
+/// command gave up. A read error alone is told once.
+#[test]
+fn an_unreadable_output_does_not_hide_the_answer_of_the_controller() {
+    const UNREADABLE: &str = "Is a directory";
+    for (name, answer, expected) in [
+        (
+            "refused",
+            Answer::Unknown,
+            "buildpool: the controller does not know this job",
+        ),
+        (
+            "answered",
+            Answer::Json("\"running\""),
+            "buildpool: Is a directory",
+        ),
+    ] {
+        let root = scene(&format!("unreadable-{name}"));
+        let server = controller(vec![Answer::Json("7"), answer]);
+        fs::create_dir(detached(&root, &server)).unwrap();
+        let mut follow = buildpool(&root, &server);
+        follow.args(["logs", "--pull", "--follow", "7"]);
+        let output = follow.output().unwrap();
+        assert_eq!(output.status.code(), Some(125), "{output:?}");
+        let told = String::from_utf8_lossy(&output.stderr);
+        assert!(told.starts_with(expected), "{told}");
+        assert_eq!(told.matches(UNREADABLE).count(), 1, "{told}");
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
 
 /// A pull command that cannot reach its job fails with the CLI's own exit

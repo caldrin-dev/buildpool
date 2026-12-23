@@ -5,7 +5,7 @@ use super::{Link, LocalTicket, PullClient, Submission, logs, report::unfinished,
 use crate::{
     JobResult, Outcome, Pool,
     controller::{
-        LogPage,
+        LogEntry, LogPage,
         protocol::valid_submission_key,
         pull::{LocalStatus, PullTiming},
     },
@@ -250,6 +250,14 @@ impl PullJob {
     /// also through a short outage of the controller.
     pub async fn follow(&self, client: &PullClient, after: i64) -> Result<LogPage> {
         self.page(self.status(client).await?, after)
+    }
+
+    /// The next entries the job has written on this machine, at most a page of
+    /// them, without asking the controller. For a reader that waits for
+    /// [`follow`](Self::follow) and shows the output meanwhile.
+    pub fn written(&self, after: i64) -> Result<Vec<LogEntry>> {
+        let page = logs::page(&self.dir.join("logs"), after, String::new(), false)?;
+        Ok(page.entries)
     }
 
     fn page(&self, status: String, after: i64) -> Result<LogPage> {

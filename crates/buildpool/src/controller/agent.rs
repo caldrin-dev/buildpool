@@ -41,7 +41,7 @@ mod tests;
 pub use durable::{KeyConflict, PullJob, RETENTION, submit_durable, submit_keyed};
 #[cfg(test)]
 pub(super) use hold::Terms;
-use link::Link;
+pub use link::Link;
 pub(crate) use logs::append_log;
 pub use report::{PullOutcome, PullReport, PullStatus};
 
