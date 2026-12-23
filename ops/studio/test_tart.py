@@ -1,4 +1,5 @@
 """The Tart supervisor as a real process, against a stand-in for the tart binary."""
+import contextlib
 import fcntl
 import json
 import os
@@ -123,9 +124,13 @@ class Supervisor(unittest.TestCase):
     def kill_leftover_guests(self):
         """A failed test must not leave its stand-in guests running."""
         for path in self.vms.glob("*/pid"):
-            pid = int(path.read_text())
-            if self.alive(pid):
-                os.kill(pid, signal.SIGKILL)
+            self.kill(int(path.read_text()))
+
+    @staticmethod
+    def kill(pid):
+        """Ends a process, which may end by itself at any moment."""
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
 
     def wait_for(self, condition, what):
         deadline = time.monotonic() + 30
@@ -264,18 +269,13 @@ class Supervisor(unittest.TestCase):
         name, _ = self.busy()
         left = int((self.home / "linger-pid").read_text())
 
-        def end_it():
-            if self.alive(left):
-                os.kill(left, signal.SIGKILL)
-
-        self.addCleanup(end_it)
+        self.addCleanup(self.kill, left)
         (self.home / "finish").touch()
         self.assertEqual(process.wait(timeout=20), 0)
         self.assertTrue(self.alive(left), "the supervisor did not wait for it to end")
         self.assertEqual(json.loads((self.root / "work1/reply").read_text())["exit_code"], 7)
         self.assert_clean(name)
         self.assertEqual(self.guard_lines(), [])
-        end_it()
 
     def leave_clone(self):
         """A clone that an earlier holder of slot 1 recorded and never removed."""
