@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "buildpool"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "buildpool-cli"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "buildpool",
@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "buildpool-egress"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
