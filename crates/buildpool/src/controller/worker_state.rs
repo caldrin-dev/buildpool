@@ -8,7 +8,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
 
 mod maintenance;
+mod release;
 mod rollout;
+use release::Hold;
+pub(super) use release::Unreleased;
 
 pub(crate) fn activity(conn: &Connection, name: &str) -> Result<()> {
     conn.execute(
@@ -87,19 +90,17 @@ fn occupied(conn: &Connection, name: &str, count: u16, now: u64) -> Result<HashS
 
 impl Database {
     pub(crate) fn gate(&self, name: &str) -> Result<bool> {
-        self.transaction(|tx| Ok(tx.execute(
+        let mut unreleased = self.unreleased()?;
+        let taken = self.transaction(|tx| Ok(tx.execute(
             "INSERT OR IGNORE INTO gates(name) SELECT ?1
              WHERE NOT EXISTS(SELECT 1 FROM leases WHERE worker=?1)
              AND NOT EXISTS(SELECT 1 FROM worker_maintenance WHERE worker=?1 AND paused_ms IS NOT NULL)",
             [name],
-        )? == 1))
-    }
-
-    pub(crate) fn release_gate(&self, name: &str) -> Result<()> {
-        self.read(|conn| {
-            conn.execute("DELETE FROM gates WHERE name=?1", [name])?;
-            Ok(())
-        })
+        )? == 1))?;
+        if taken {
+            unreleased.taken(&Hold::Gate(name.into()));
+        }
+        Ok(taken)
     }
 
     pub(crate) fn lease(&self, name: &str, count: u16, excluded: &[u16]) -> Result<Option<u16>> {
@@ -113,27 +114,16 @@ impl Database {
         excluded: &[u16],
         fleet: Option<&FleetMembership>,
     ) -> Result<Option<u16>> {
-        self.transaction(|tx| take_slot(tx, name, count, excluded, fleet, (None, now_ms())))
-    }
-
-    pub(crate) fn release_slot(&self, name: &str, slot: u16) -> Result<()> {
-        self.transaction(|tx| {
-            tx.execute(
-                "INSERT INTO worker_runtime_normal_release(worker,slot) SELECT ?1,?2 WHERE EXISTS (
-                    SELECT 1 FROM worker_runtime_rollout WHERE worker=?1 AND observed_runtime_sha256 IS NULL
-                )",
-                params![name, slot],
-            )?;
-            tx.execute(
-                "DELETE FROM leases WHERE worker=?1 AND slot=?2",
-                params![name, slot],
-            )?;
-            tx.execute(
-                "DELETE FROM worker_runtime_normal_release WHERE worker=?1 AND slot=?2",
-                params![name, slot],
-            )?;
-            activity(tx, name)
-        })
+        let mut unreleased = self.unreleased()?;
+        let slot =
+            self.transaction(|tx| take_slot(tx, name, count, excluded, fleet, (None, now_ms())))?;
+        if let Some(number) = slot {
+            unreleased.taken(&Hold::Slot {
+                worker: name.into(),
+                number,
+            });
+        }
+        Ok(slot)
     }
 
     pub(crate) fn occupied(&self, name: &str, slots: u16) -> Result<u32> {

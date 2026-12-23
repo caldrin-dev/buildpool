@@ -24,7 +24,7 @@ use tokio::{
 };
 
 mod logs;
-pub(crate) use logs::LogTarget;
+pub(crate) use logs::{LogTarget, retry_pause};
 mod paths;
 mod storage;
 

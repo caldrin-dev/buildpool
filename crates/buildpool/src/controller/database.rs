@@ -1,6 +1,6 @@
 use super::{
     ControllerConfig, JobEvent, JobTimings, JobView, StartupPause, StorageResult, StoredSubmission,
-    engine_faults,
+    engine_faults, worker_state::Unreleased,
 };
 use crate::{
     Attempt, Config, Outcome, Timing,
@@ -17,7 +17,7 @@ use std::{
     num::NonZeroUsize,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 use tokio::sync::Notify;
@@ -63,6 +63,8 @@ impl std::error::Error for LocalConflict {}
 
 struct Inner {
     connection: Mutex<Connection>,
+    /// Always locked before `connection`.
+    unreleased: Mutex<Unreleased>,
     _owner: slots::FileLock,
     path: PathBuf,
     notify: Notify,
@@ -267,6 +269,7 @@ impl Database {
         tx.commit()?;
         Ok(Self(Arc::new(Inner {
             connection: Mutex::new(conn),
+            unreleased: Mutex::default(),
             _owner: owner,
             path,
             notify: Notify::new(),
@@ -306,6 +309,13 @@ impl Database {
         let value = f(&tx)?;
         tx.commit()?;
         Ok(value)
+    }
+
+    pub(super) fn unreleased(&self) -> Result<MutexGuard<'_, Unreleased>> {
+        self.0
+            .unreleased
+            .lock()
+            .map_err(|_| anyhow::anyhow!("unreleased slots lock poisoned"))
     }
 
     pub(crate) fn notify(&self) -> &Notify {

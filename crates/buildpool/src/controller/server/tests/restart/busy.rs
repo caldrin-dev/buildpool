@@ -146,6 +146,38 @@ async fn a_job_that_does_not_wait_for_a_slot_waits_for_room_under_the_limit() {
 }
 
 #[tokio::test]
+async fn a_slot_whose_release_failed_goes_to_a_waiting_job_without_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = fake::session_api(Run::Exits(0)).await;
+    let app = two_workers(dir.path(), api, 1);
+    let db = app.database.direct().clone();
+    assert_eq!(db.lease("engine", 1, &[]).unwrap(), Some(1));
+    db.transaction(|tx| {
+        Ok(tx.execute_batch(
+            "CREATE TRIGGER broken BEFORE DELETE ON leases
+             BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END",
+        )?)
+    })
+    .unwrap();
+    db.release_slot("engine", 1).unwrap_err();
+    db.transaction(|tx| Ok(tx.execute_batch("DROP TRIGGER broken")?))
+        .unwrap();
+
+    // The slot also uses up the limit, so not even the free worker could run a job.
+    let ids = [
+        submit_for(&app, "mac", 60).await,
+        submit_for(&app, "aws", 60).await,
+    ];
+    let controller = start(&app).await;
+    until("the end of both jobs", || {
+        ids.iter().all(|id| job(&app, *id).is_terminal())
+    })
+    .await;
+    assert_eq!(ids.map(|id| job(&app, id).status), ["succeeded"; 2]);
+    stop(app, controller).await;
+}
+
+#[tokio::test]
 async fn a_job_that_only_the_limit_kept_from_a_free_slot_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let api = fake::session_api(Run::Exits(0)).await;
