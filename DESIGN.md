@@ -94,6 +94,12 @@ job gives the slot up after at most 2 minutes, or 15 seconds if it has another
 slot to try. It then looks for a slot as before, also this one again after a
 pause, until its queue deadline.
 
+A job that gives a slot up before its command started, or is cancelled then,
+leaves at once and frees the slot. It still closes its own session in order, in
+the background and for at most 5 seconds: an engine lists the session of a
+killed client for about 10 seconds, and the next job on the slot would wait for
+that. If the process ends first, the session is cut off as before.
+
 The engine drops a session from the list when it cancels the session's commands,
 and does not confirm that their processes are gone; it kills them at once. A
 client that comes back after the check can open a session again, but its agent

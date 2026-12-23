@@ -204,16 +204,17 @@ slots=1"#,
             "extensions":{"_type":"EXEC_ERROR","exitCode":17,"stdout":stdout,"stderr":"error"}}]}))
     }));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let mut session = Session {
+    let mut process = Command::new("true").spawn().unwrap();
+    process.wait().await.unwrap();
+    let session = Session {
         client: SessionClient::new(&ConnectParams {
             port,
             session_token: "test".into(),
         })
         .unwrap(),
-        process: Command::new("true").spawn().unwrap(),
+        process: Process::new(process),
         authorization,
     };
-    session.process.wait().await.unwrap();
     let result = session
         .execute_logged(
             "{exec}",

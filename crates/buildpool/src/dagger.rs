@@ -1,3 +1,4 @@
+use crate::aws::Tunnel;
 use crate::egress::{Attestation, JobEgress, RUN_PROXY_ENV};
 use crate::source_files::SourceFiles;
 use crate::storage::TransferAccess;
@@ -20,16 +21,18 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    process::{Child, Command},
+    process::Command,
 };
 
 mod logs;
 pub(crate) use logs::{LogTarget, retry_pause};
 mod paths;
+mod process;
 mod storage;
 
 use paths::private_files;
 pub(crate) use paths::{validate_output_path, validate_paths};
+use process::Process;
 
 const BUILD_PROXY_SECRET: &str = "buildpool-egress-proxy";
 const PROXY_ENV: &[&str] = &[
@@ -45,7 +48,7 @@ const PROXY_ENV: &[&str] = &[
 
 pub(crate) struct Session {
     client: SessionClient,
-    process: Child,
+    process: Process,
     authorization: JobEgress,
 }
 
@@ -299,7 +302,7 @@ impl Session {
 
         let session = Self {
             client,
-            process,
+            process: Process::new(process),
             authorization,
         };
         let actual: String = session
@@ -734,12 +737,14 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) async fn shutdown(mut self) -> Result<()> {
-        // EOF asks Dagger to close its session before the caller frees the slot.
-        self.process.stdin.take();
-        let status = self.process.wait().await?;
-        ensure!(status.success(), "Dagger session ended with {status}");
-        Ok(())
+    /// Keeps the tunnel to the engine open until the session has ended.
+    pub(crate) fn keep(&mut self, tunnel: Option<Tunnel>) {
+        self.process.keep(tunnel);
+    }
+
+    /// Closes the session before the caller frees the slot.
+    pub(crate) async fn shutdown(self) -> Result<()> {
+        self.process.close().await
     }
 }
 

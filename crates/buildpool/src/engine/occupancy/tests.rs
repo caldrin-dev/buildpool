@@ -11,6 +11,8 @@ use crate::{
         start::Start,
     },
 };
+use std::path::Path;
+use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 mod scheduled;
@@ -19,7 +21,8 @@ const MINUTE: Duration = Duration::from_secs(60);
 
 /// Runs a job on slot 1, which has an engine of its own unless it is `shared`.
 /// That engine lists `sessions`, as [`fake::slot_api`] says. Returns what came
-/// of the job and every query the engine got.
+/// of the job and every query the engine got, once the job's own session has
+/// closed in order.
 async fn run(
     limit: Duration,
     shared: bool,
@@ -44,8 +47,23 @@ async fn run(
     )
     .await
     .expect("the job did not end");
+    until("the session to close", || closed(dir.path())).await;
     let queries = queries.lock().unwrap().clone();
     (result, queries)
+}
+
+/// Whether a session of the [`fake::dagger`] in `dir` closed in order.
+fn closed(dir: &Path) -> bool {
+    dir.join("closed").exists()
+}
+
+/// Waits for `what` in real time, as the clock of Tokio may be moved.
+async fn until(what: &str, reached: impl Fn() -> bool) {
+    let started = std::time::Instant::now();
+    while !reached() {
+        assert!(started.elapsed() < MINUTE, "waited in vain for {what}");
+        sleep(Duration::from_millis(5)).await;
+    }
 }
 
 fn asked(queries: &[String]) -> usize {

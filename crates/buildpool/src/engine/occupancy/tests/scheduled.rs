@@ -135,15 +135,6 @@ impl Scene {
     }
 }
 
-/// Waits in real time, as the clock of Tokio may be moved.
-async fn until(reached: impl Fn() -> bool) {
-    let started = std::time::Instant::now();
-    while !reached() {
-        assert!(started.elapsed() < MINUTE, "the job did not get this far");
-        sleep(Duration::from_millis(5)).await;
-    }
-}
-
 /// Moves the clock on without the wait.
 async fn skip(time: Duration) {
     tokio::time::pause();
@@ -160,7 +151,7 @@ async fn a_controller_job_leaves_an_occupied_slot_for_another_one() {
             panic!("the worker has two slots");
         };
         let give_up = async {
-            until(|| occupied.asked() > 0).await;
+            until("the job to ask", || occupied.asked() > 0).await;
             assert_eq!(free.asked(), 0);
             skip(Duration::from_secs(16)).await;
         };
@@ -168,6 +159,8 @@ async fn a_controller_job_leaves_an_occupied_slot_for_another_one() {
         assert_eq!((command.exit_code, command.slot), (17, 2));
         assert_eq!(started(&occupied.queries()), None);
         assert!(started(&free.queries()).is_some());
+        let own = scene.dir.path().join("slot-1");
+        until("the first session to close", || closed(&own)).await;
         // The time on the slot it left counts as queueing only.
         let timing = command.timing;
         assert!(timing.queue_ms >= 16_000, "{timing:?}");
@@ -183,18 +176,21 @@ async fn a_controller_job_that_does_not_wait_ends_when_every_slot_is_occupied() 
     let scene = Scene::new(&[2]).await;
     let engine = &scene.engines[0];
     let give_up = async {
-        until(|| engine.asked() > 0).await;
+        // It asks again only after an answer that listed two sessions.
+        until("the job to ask again", || engine.asked() > 1).await;
         skip(Duration::from_secs(43)).await;
     };
     let error = scene.run(Duration::ZERO, give_up).await.err().unwrap();
     assert_eq!(outcome_of(&error), Some(Outcome::QueueDeadline));
     assert_eq!(timing_of(&error).unwrap().connection_ms, None);
     let error = format!("{error:#}");
-    assert!(
-        error.contains("slot 1: worker readiness timed out"),
-        "{error}"
-    );
+    let reason = "slot 1 of ec2-i-0123456789abcdef0 still has an earlier session after ";
+    assert!(error.contains(reason), "{error}");
+    // It names the time that the job waited, not the limit of a longer wait.
+    assert!(!error.contains("after 120s"), "{error}");
     assert_eq!(started(&engine.queries()), None);
+    let own = scene.dir.path().join("slot-1");
+    until("the session to close", || closed(&own)).await;
 }
 
 #[tokio::test]
@@ -203,9 +199,9 @@ async fn a_controller_job_tries_the_slot_again_after_a_pause() {
     let engine = &scene.engines[0];
     let before = Cell::new(0);
     let free_later = async {
-        until(|| engine.asked() > 0).await;
+        until("the job to ask", || engine.asked() > 0).await;
         skip(LIMIT).await;
-        until(|| !scene.taken()).await;
+        until("the slot to be free", || !scene.taken()).await;
         assert_eq!(started(&engine.queries()), None);
         before.set(engine.asked());
         engine.sessions.store(1, Ordering::SeqCst);
