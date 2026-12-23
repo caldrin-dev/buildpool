@@ -3,7 +3,7 @@ use crate::{controller::Database, egress::JobEgress};
 use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
-use std::{io::Read, path::Path, time::Duration};
+use std::{future::pending, io::Read, path::Path, time::Duration};
 use tokio::time::{Instant, sleep, timeout};
 
 const LIMIT: usize = 2 * 1024 * 1024;
@@ -12,10 +12,20 @@ const LIMIT: usize = 2 * 1024 * 1024;
 const BATCH_WINDOW: Duration = Duration::from_millis(250);
 /// A batch this large is written without waiting.
 const BATCH_LIMIT: usize = 256 * 1024;
-/// The pause after a failed write doubles from [`BATCH_WINDOW`] up to this. A
-/// write to a locked database holds up all jobs for seconds before it fails.
+/// The longest pause after a failed write; see [`retry_pause`].
 const RETRY_LIMIT: Duration = Duration::from_secs(30);
 const STREAMS: [&str; 2] = ["stdout", "stderr"];
+
+/// The pause after a write that failed after `took`: [`BATCH_WINDOW`], doubled
+/// with each further failure. A write to a locked database holds up all jobs
+/// for seconds before it fails, so the pause is also at least eight times as
+/// long as the failed try.
+fn retry_pause(previous: Option<Duration>, took: Duration) -> Duration {
+    previous
+        .map_or(BATCH_WINDOW, |pause| pause * 2)
+        .max(took.saturating_mul(8))
+        .min(RETRY_LIMIT)
+}
 
 /// Where an attempt's live output is persisted.
 #[derive(Clone, Copy)]
@@ -196,29 +206,38 @@ impl<'a> Capture<'a> {
 
     /// Records live output until the stream ends or breaks, or the limit is
     /// reached, and all of it is written. The limit also bounds what failed
-    /// writes hold back.
-    async fn receive(&mut self, mut response: reqwest::Response) {
+    /// writes hold back. The response is dropped as soon as reception ends, so
+    /// the engine never waits for output that nothing reads.
+    async fn receive(&mut self, response: reqwest::Response) {
         let mut buffer = Vec::new();
-        let mut open = true;
+        let mut response = Some(response);
         // The pause that a failed write started.
         let mut retry = None;
         let window = sleep(BATCH_WINDOW);
         tokio::pin!(window);
-        while open || !self.batch.is_empty() {
+        while response.is_some() || !self.batch.is_empty() {
             let due = tokio::select! {
                 // The window comes first, so steady output cannot hold it off.
                 biased;
                 () = &mut window, if !self.batch.is_empty() => true,
-                chunk = response.chunk(), if open => {
+                chunk = async {
+                    match &mut response {
+                        Some(response) => response.chunk().await,
+                        None => pending().await,
+                    }
+                } => {
                     if self.batch.is_empty() {
                         window.as_mut().reset(Instant::now() + BATCH_WINDOW);
                     }
-                    open = match chunk {
+                    let open = match chunk {
                         Ok(Some(bytes)) => {
                             self.ingest_chunk(&mut buffer, &bytes).is_ok() && !self.truncated
                         }
                         _ => false,
                     };
+                    if !open {
+                        response = None;
+                    }
                     let full = self.batch_bytes >= self.target.batch_limit();
                     retry.is_none() && (full || !open)
                 }
@@ -226,9 +245,10 @@ impl<'a> Capture<'a> {
             if !due {
                 continue;
             }
+            let started = Instant::now();
             retry = match self.flush() {
                 Ok(()) => None,
-                Err(_) => Some(retry.map_or(BATCH_WINDOW, |pause| RETRY_LIMIT.min(pause * 2))),
+                Err(_) => Some(retry_pause(retry, started.elapsed())),
             };
             if let Some(pause) = retry {
                 window.as_mut().reset(Instant::now() + pause);

@@ -54,11 +54,12 @@ fragments (up to 1,024 characters each). A completed failure exits 1 and cancell
 The controller stores up to 2 MiB or 8,192 records per attempt. It saves live
 output in batches, up to 250 ms after it arrives. What is left is saved before the
 job ends, also on a cancellation, a timeout or a planned stop. If the controller
-is killed or loses power, at most the last batch is lost. When output cannot be
-saved, for example because the disk is full, it stays in memory within the same
-limits and is tried again after 250 ms, then after longer pauses of up to 30
-seconds, and once more when the attempt ends. The job is not affected. If live telemetry
-is unavailable, output can arrive at completion. Use the job result for full
+is killed or loses power, output not yet saved is lost, normally at most the last
+batch. When output cannot be saved, for example because the disk is full, it
+stays in memory within the same limits and is tried again after 250 ms, then
+after longer pauses of up to 30 seconds (longer at once if the failed try was
+slow), and once more when the attempt ends. The job is not affected. If live
+telemetry is unavailable, output can arrive at completion. Use the job result for full
 output. Pull workers and macOS VMs do not stream command output.
 
 ### CI commands

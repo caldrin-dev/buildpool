@@ -1,5 +1,6 @@
 use super::{
     BATCH_LIMIT, BATCH_WINDOW, Capture, LIMIT, LogTarget, RETRY_LIMIT, finished_rows as rows,
+    retry_pause,
 };
 use crate::{
     controller::{Database, pull::LocalTicket},
@@ -339,11 +340,13 @@ async fn output_held_back_by_failed_writes_stops_at_the_limit_and_says_so() {
     fixture.execute_batch(REFUSE);
     let quarter = "x".repeat(LIMIT / 4);
     let observe = async {
-        for _ in 0..6 {
+        for _ in 0..5 {
             engine.prints(&quarter);
             sleep(BATCH_WINDOW * 2).await;
         }
         assert_eq!(fixture.saved(), []);
+        // The engine is not left to fill a stream that nothing reads.
+        assert!(engine.0.is_closed(), "the response is still open");
         fixture.execute_batch("DROP TRIGGER refuse;");
         // Reception is over, but what it held back is still saved live.
         sleep(RETRY_LIMIT).await;
@@ -392,6 +395,23 @@ async fn new_output_does_not_hurry_a_failed_write() {
         _ = capture.follow(Some(response), pending()) => panic!("the command ended"),
         () = observe => {}
     }
+}
+
+#[test]
+fn the_pause_after_a_failed_write_grows_with_the_failures_and_the_try() {
+    let quick = Duration::from_millis(1);
+    let mut pause = None;
+    for millis in [250, 500, 1000, 2000, 4000, 8000, 16000, 30000, 30000] {
+        pause = Some(retry_pause(pause, quick));
+        assert_eq!(pause, Some(Duration::from_millis(millis)));
+    }
+    let second = Duration::from_secs(1);
+    assert_eq!(retry_pause(None, second), second * 8);
+    assert_eq!(retry_pause(Some(BATCH_WINDOW), second), second * 8);
+    assert_eq!(retry_pause(Some(second * 8), quick), second * 16);
+    // A try that waited its full time for a locked database.
+    assert_eq!(retry_pause(None, second * 4), RETRY_LIMIT);
+    assert_eq!(retry_pause(None, Duration::MAX), RETRY_LIMIT);
 }
 
 #[tokio::test(start_paused = true)]
