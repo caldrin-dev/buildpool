@@ -51,7 +51,10 @@ prints one JSON record per event with cursor, attempt, stream and text. Save the
 last cursor and resume with `--after 123`. Omit `--json` to route command output
 to stdout and stderr. Use `--failed` for a failed job's last 40 lines or line
 fragments (up to 1,024 characters each). A completed failure exits 1 and cancellation exits 130.
-The controller stores up to 2 MiB or 8,192 records per attempt. If live telemetry
+The controller stores up to 2 MiB or 8,192 records per attempt. It saves live
+output in batches, up to 250 ms after it arrives. What is left is saved before the
+job ends, also on a cancellation, a timeout or a planned stop. If the controller
+is killed or loses power, at most the last batch is lost. If live telemetry
 is unavailable, output can arrive at completion. Use the job result for full
 output. Pull workers and macOS VMs do not stream command output.
 
