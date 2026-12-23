@@ -686,7 +686,7 @@ Set `source_file_cache = true` in a controller's pool configuration to reuse sou
 Use `--image IMAGE` for an OCI image or `--docker-context DIR` for a directory containing a `Dockerfile`. Dagger builds the latter on the selected worker. Dockerfile builds report context transfer and image preparation together as `environment_ms`, separately from source sync and the command request.
 
 ```sh
-buildpool run --source . --platform linux/amd64 --image rust:1.99.1-bookworm \
+buildpool run --source . --platform linux/amd64 --image rust:1.100.1-bookworm \
   --cache cargo-home=/usr/local/cargo/registry --cache target=/workspace/target \
   -- cargo build --locked
 ```

@@ -44,6 +44,7 @@ jobs:
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo clippy --locked -p buildpool --all-targets --no-default-features -- -D warnings
 
   test:
     runs-on: ubuntu-latest
