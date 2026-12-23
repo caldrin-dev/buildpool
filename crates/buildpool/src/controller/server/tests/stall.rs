@@ -6,9 +6,10 @@ use std::sync::{TryLockError, mpsc};
 /// seconds to schedule a few requests.
 pub(in crate::controller::server) const LIMIT: Duration = Duration::from_secs(30);
 
-/// How long a test may hold the database. It is longer than [`LIMIT`], so a step that waits for
-/// the database fails as such, and not because the database was let go.
-const HOLD: Duration = Duration::from_secs(60);
+/// How long a test may hold the database. It is longer than three waits of [`LIMIT`] one after
+/// the other, so a step that waits for the database fails as such, and not because the database
+/// was let go.
+const HOLD: Duration = Duration::from_secs(120);
 
 /// Hold the connection as a slow statement would. Sending on the returned channel lets go, and
 /// fails if the lock was already given up because nothing got through in time.

@@ -1,8 +1,7 @@
 //! A scripted controller, and what a user of a command sees and does meanwhile.
-use socket2::{Domain, Socket, Type};
 use std::{
     io::{BufRead, BufReader, Lines, Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, TcpListener, TcpStream},
     process::{Child, Command},
     sync::mpsc::{Receiver, Sender, TryRecvError},
     thread,
@@ -75,29 +74,12 @@ fn accept(listener: &TcpListener, last: &mut Request) -> TcpStream {
     stream
 }
 
-/// A listener on a port that stays its own. The second socket never listens, so
-/// connections are refused once the listener is dropped, but as long as it is
-/// open the system gives the port to nobody else.
-fn listen() -> (TcpListener, Socket) {
-    let bind = |address: SocketAddr| {
-        let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
-        // Two sockets share a port only if both ask for that.
-        socket.set_reuse_port(true).unwrap();
-        socket.bind(&address.into()).unwrap();
-        socket
-    };
-    let port = bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-    let listener = bind(port.local_addr().unwrap().as_socket().unwrap());
-    listener.listen(128).unwrap();
-    (listener.into(), port)
-}
-
-/// A controller that gives one answer per connection, and then is gone. Its
-/// port is not used again before the test process ends: a client that still
-/// asks for this controller would reach the one of another test.
+/// A controller that gives one answer per connection, and then is gone: it
+/// closes each further connection without reading it. It keeps its port until
+/// the test process ends, because a client that still asks for this controller
+/// would otherwise reach the one of another test.
 pub fn controller(answers: Vec<Answer>) -> String {
-    let (listener, port) = listen();
-    std::mem::forget(port);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     thread::spawn(move || {
         let mut kept = None;
@@ -132,6 +114,9 @@ pub fn controller(answers: Vec<Answer>) -> String {
                 }
             };
             reply(stream, status, body);
+        }
+        for stream in listener.incoming() {
+            drop(stream);
         }
     });
     url
