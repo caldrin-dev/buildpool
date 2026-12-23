@@ -39,6 +39,23 @@ namespaces and their address leases live in tmpfs, because on disk they would
 outlive a kill and use up the job network. A host crash still costs the build
 cache.
 
+**[call]** A Tailscale worker drops a client 30 seconds after its last answer.
+Serve runs in userspace, so the engine's TCP peer is the local `tailscaled`,
+which always answers. Only `tailscaled` can notice that the client is gone, and
+by default that takes 2 hours and 11 minutes. The bootstrap sets
+`TS_NETSTACK_KEEPALIVE_IDLE=3s` and `TS_NETSTACK_KEEPALIVE_INTERVAL=3s`.
+Tailscale fixes the count at 9 probes, so an idle connection closes after
+3 + 9 × 3 = 30 seconds, and the engine then kills the job's command. The short
+idle time leaves the most room for a network change: an outage of less than
+about 24 seconds never drops a client. The settings do not cover a connection
+with unacknowledged data to the client. TCP suspends keepalive then and
+retransmits 15 times, with waits that double from at least 0.2 to 120 seconds,
+which takes about 15 minutes. Tailscale has no setting for that limit. It should
+be rare, because the connection that carries a job's request is normally idle
+while the command runs. Tailscale before 1.98 ignores both settings. The
+bootstrap installs the current stable release. If an older one remains, it warns
+instead of failing, because the worker still runs jobs.
+
 **[call]** The Studio's Colima engine takes these options and limits from the
 worker bootstrap. `ops/studio/linux.sh` replaces an engine whose definition
 changed and keeps its cache volume. `colima stop` stops Docker before the VM.
