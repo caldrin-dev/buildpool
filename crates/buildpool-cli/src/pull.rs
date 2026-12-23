@@ -144,14 +144,14 @@ async fn keyed(
     stop: impl Future<Output = ()>,
 ) -> Result<u8> {
     let mut stop = pin!(stop);
+    // One link, so that all requests about the job share an outage.
+    let link = Link::new(client);
     let submitted =
-        agent::submit_keyed(client, pool, how.state, submission, key, stop.as_mut()).await?;
+        agent::submit_keyed(&link, pool, how.state, submission, key, stop.as_mut()).await?;
     let Some(job) = submitted else {
         return Ok(130);
     };
     number.get_or_init(|| job.id());
-    // One link, so that the wait and the cancellation share an outage.
-    let link = Link::new(client);
     tokio::select! {
         biased;
         () = stop => {

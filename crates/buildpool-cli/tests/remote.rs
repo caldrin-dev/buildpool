@@ -8,7 +8,7 @@ use std::{
 mod common;
 #[path = "common/controller.rs"]
 mod controller;
-use controller::{Answer, controller, interrupt, read_until};
+use controller::{Answer, controller, interrupt, read_until, reply};
 
 const AWAY: &str = "does not answer, retrying";
 const BACK: &str = "buildpool: the controller answers again";
@@ -89,7 +89,7 @@ fn followed_logs_go_on_after_each_outage_and_repeat_nothing() {
 #[test]
 fn an_answer_ends_followed_logs_at_once() {
     for (answer, expected) in [
-        (Answer::Unknown, "404 Not Found"),
+        (Answer::Refused("404 Not Found"), "404 Not Found"),
         (Answer::Json("{}"), "reading the reply"),
     ] {
         let server = controller(vec![answer]);
@@ -121,7 +121,7 @@ fn logs_of_a_failed_job_that_break_off_show_no_last_lines() {
     ] {
         let server = controller(vec![
             Answer::At("GET /v1/jobs/5/logs?after=0", page),
-            Answer::Unknown,
+            Answer::Refused("404 Not Found"),
         ]);
         let output = buildpool(&server, options).output().unwrap();
         assert_eq!(output.status.code(), Some(125), "{output:?}");
@@ -193,7 +193,7 @@ fn a_second_interruption_leaves_a_controller_that_is_away() {
 fn an_interruption_during_an_outage_cancels_the_job_after_it() {
     for (answer, code) in [
         (Answer::At("DELETE /v1/jobs/5", CANCELLED), 130),
-        (Answer::Unknown, 125),
+        (Answer::Refused("403 Forbidden"), 125),
     ] {
         let (back, away) = mpsc::channel();
         let mut run = run(vec![Answer::Away(away), Answer::Broken, answer]);
@@ -211,5 +211,233 @@ fn an_interruption_during_an_outage_cancels_the_job_after_it() {
         let named = "job 5 was not cancelled and may still run";
         let warned = seen.last().unwrap().contains(named);
         assert_eq!(warned, code == 125, "{seen:?}");
+    }
+}
+
+const REPLAYS: Answer = Answer::At("GET /v1/submissions", "true");
+const WITHDRAWN: Answer = Answer::At("DELETE /v1/submissions/job/{key}", "null");
+const CHOSEN: &[&str] = &["--idempotency-key", "build-1"];
+const LOOKUP: &str = "GET /v1/submissions/job/build-1";
+
+/// Submits a job with these options.
+fn submit(server: &str, options: &[&str]) -> Command {
+    let mut run = buildpool(server, &["run"]);
+    run.args(options);
+    run.args(["--image", "alpine:3.22", "--", "true"]);
+    run
+}
+
+/// The controller may have the job although its answer has not arrived. The job
+/// is then cancelled by its key. A key that the user chose may name another
+/// job, so that is found out first. Nothing is told: there was no outage.
+#[test]
+fn an_interruption_before_the_job_number_arrives_cancels_the_job() {
+    let replay = || Answer::At("POST /v1/submissions/workspace", RUNNING);
+    let cancelled = || Answer::At("DELETE /v1/jobs/5", CANCELLED);
+    for (options, rest) in [
+        (&[][..], vec![WITHDRAWN]),
+        (&["--detach"], vec![WITHDRAWN]),
+        (CHOSEN, vec![Answer::At(LOOKUP, "null"), WITHDRAWN]),
+        (
+            CHOSEN,
+            vec![Answer::At(LOOKUP, RUNNING), replay(), cancelled()],
+        ),
+    ] {
+        let (open, arrived) = mpsc::channel();
+        let mut answers = Vec::new();
+        if options != CHOSEN {
+            answers.push(REPLAYS);
+        }
+        answers.push(Answer::Open(open));
+        answers.extend(rest);
+        answers.push(Answer::At("GET /v1/jobs/5", CANCELLED));
+        let server = controller(answers);
+        let run = submit(&server, options).spawn().unwrap();
+        let _open = arrived.recv().unwrap();
+        interrupt(&run);
+        let output = run.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(130), "{options:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        // The controller answers this only after each request before it.
+        let shown = buildpool(&server, &["jobs", "show", "5"]).output();
+        assert!(shown.unwrap().status.success(), "{options:?}");
+    }
+}
+
+/// A key that the user chose may name a job that was handed over long ago. An
+/// interrupted `--detach` leaves it alone and says so.
+#[test]
+fn an_interrupted_detached_submission_names_the_key_its_user_chose() {
+    let (open, arrived) = mpsc::channel();
+    let options = ["--detach", "--idempotency-key", "build-1"];
+    let run = submit(&controller(vec![Answer::Open(open)]), &options)
+        .spawn()
+        .unwrap();
+    let _open = arrived.recv().unwrap();
+    interrupt(&run);
+    let output = run.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(130), "{output:?}");
+    let told = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        told.trim_end(),
+        "buildpool: the job with key build-1 may still run"
+    );
+}
+
+/// The outage began with the submission. The cancellation is repeated until the
+/// controller is back, and the job is named if it could not be cancelled.
+#[test]
+fn an_interrupted_submission_is_cancelled_after_an_outage() {
+    for (answer, code) in [(WITHDRAWN, 130), (Answer::Refused("404 Not Found"), 125)] {
+        let (back, away) = mpsc::channel();
+        let answers = vec![REPLAYS, Answer::Away(away), Answer::Broken, answer];
+        let mut run = submit(&controller(answers), &[]).spawn().unwrap();
+        let mut lines = BufReader::new(run.stderr.take().unwrap()).lines();
+        let mut seen = Vec::new();
+        read_until(&mut lines, AWAY, &mut seen);
+        interrupt(&run);
+        read_until(&mut lines, WAITING, &mut seen);
+        drop(back);
+        seen.extend(lines.map(Result::unwrap));
+        assert_eq!(run.wait().unwrap().code(), Some(code), "{seen:?}");
+        assert_eq!(seen[2], BACK, "{seen:?}");
+        let named = seen.last().unwrap();
+        let warned = named.contains("the job with key ")
+            && named.contains(" was not cancelled and may still run");
+        assert_eq!(warned, code == 125, "{seen:?}");
+    }
+}
+
+#[test]
+fn a_second_interruption_of_a_submission_names_the_key() {
+    let mut run = submit(&controller(Vec::new()), CHOSEN).spawn().unwrap();
+    let mut lines = BufReader::new(run.stderr.take().unwrap()).lines();
+    let mut seen = Vec::new();
+    for expected in [AWAY, WAITING] {
+        read_until(&mut lines, expected, &mut seen);
+        interrupt(&run);
+    }
+    seen.extend(lines.map(Result::unwrap));
+    assert_eq!(run.wait().unwrap().code(), Some(130), "{seen:?}");
+    let last = "the end of the job was confirmed; the job with key build-1 may still run";
+    assert!(seen.last().unwrap().ends_with(last), "{seen:?}");
+}
+
+/// A controller too old for keys knows the job by its number only, so the
+/// interruption waits for that. Nobody else learns the number of a detached job.
+#[test]
+fn an_interrupted_submission_without_a_key_is_cancelled_by_its_number() {
+    for options in [&[][..], &["--detach"]] {
+        let (open, arrived) = mpsc::channel();
+        let server = controller(vec![
+            Answer::Refused("404 Not Found"),
+            Answer::Open(open),
+            Answer::At("DELETE /v1/jobs/5", CANCELLED),
+            Answer::At("GET /v1/jobs/5", CANCELLED),
+        ]);
+        let mut run = submit(&server, options).spawn().unwrap();
+        let submission = arrived.recv().unwrap();
+        interrupt(&run);
+        let mut lines = BufReader::new(run.stderr.take().unwrap()).lines();
+        let mut seen = Vec::new();
+        read_until(&mut lines, WAITING, &mut seen);
+        reply(submission, "202 Accepted", RUNNING);
+        seen.extend(lines.map(Result::unwrap));
+        let output = run.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(130), "{options:?}: {seen:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        // The controller answers this only after the cancellation.
+        let shown = buildpool(&server, &["jobs", "show", "5"]).output();
+        assert!(shown.unwrap().status.success(), "{options:?}");
+    }
+}
+
+/// Without a number the interrupted job cannot be cancelled. Only a refusal
+/// shows that there is none.
+#[test]
+fn an_interrupted_submission_without_a_key_that_fails_says_what_became_of_the_job() {
+    const MAY_RUN: &str = "buildpool: the job may still run: ";
+    for (answer, may_run) in [
+        (None, true),
+        (Some(("500 Internal Server Error", "")), true),
+        // Accepted, but without a number.
+        (Some(("202 Accepted", "{}")), true),
+        (Some(("422 Unprocessable Entity", "")), false),
+    ] {
+        let (open, arrived) = mpsc::channel();
+        let answers = vec![Answer::Refused("404 Not Found"), Answer::Open(open)];
+        let mut run = submit(&controller(answers), &["--detach"]).spawn().unwrap();
+        let submission = arrived.recv().unwrap();
+        interrupt(&run);
+        let mut lines = BufReader::new(run.stderr.take().unwrap()).lines();
+        let mut seen = Vec::new();
+        read_until(&mut lines, WAITING, &mut seen);
+        match answer {
+            Some((status, body)) => reply(submission, status, body),
+            None => drop(submission),
+        }
+        seen.extend(lines.map(Result::unwrap));
+        assert_eq!(run.wait().unwrap().code(), Some(125), "{seen:?}");
+        assert_eq!(seen[1].starts_with(MAY_RUN), may_run, "{seen:?}");
+    }
+}
+
+/// The key belongs to a job with other content, which the interruption must
+/// not cancel.
+#[test]
+fn an_interrupted_submission_leaves_another_job_with_its_key_alone() {
+    let (open, arrived) = mpsc::channel();
+    let server = controller(vec![
+        Answer::Open(open),
+        Answer::At(LOOKUP, RUNNING),
+        Answer::Refused("409 Conflict"),
+        Answer::At("GET /v1/jobs/5", RUNNING),
+    ]);
+    let run = submit(&server, CHOSEN).spawn().unwrap();
+    let _open = arrived.recv().unwrap();
+    interrupt(&run);
+    let output = run.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(125), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let told = String::from_utf8_lossy(&output.stderr);
+    assert!(told.starts_with("buildpool: 409 Conflict"), "{told}");
+    // The controller answers this only if it is the next request.
+    let shown = buildpool(&server, &["jobs", "show", "5"]).output();
+    assert!(shown.unwrap().status.success());
+}
+
+/// A refused cancellation leaves the job running, unless there is no such job.
+#[test]
+fn a_cancellation_is_repeated_through_an_outage() {
+    for (answer, code, refused) in [
+        (Answer::At("DELETE /v1/jobs/5", CANCELLED), 0, ""),
+        (
+            Answer::Refused("403 Forbidden"),
+            125,
+            "buildpool: job 5 was not cancelled and may still run: 403 Forbidden",
+        ),
+        (
+            Answer::Refused("404 Not Found"),
+            125,
+            "buildpool: job 5 was not cancelled: 404 Not Found",
+        ),
+    ] {
+        let server = controller(vec![Answer::Lost, Answer::Broken, answer]);
+        let output = buildpool(&server, &["jobs", "cancel", "5"]).output();
+        let output = output.unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let told: Vec<_> = output.stderr.lines().map(Result::unwrap).collect();
+        assert!(told[0].contains(AWAY), "{told:?}");
+        assert_eq!(told[1], BACK);
+        if code == 0 {
+            let job: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(job["status"], "cancelled");
+            assert_eq!(told.len(), 2, "{told:?}");
+        } else {
+            assert!(output.stdout.is_empty(), "{output:?}");
+            assert!(told[2].starts_with(refused), "{told:?}");
+        }
     }
 }

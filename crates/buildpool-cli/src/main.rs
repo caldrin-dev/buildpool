@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use buildpool::{
     Config, ContainerSource, Job, Network, Networks, Output, Pool, Provider, RunOptions,
-    controller::{self, Client, ControllerCapacity, ControllerConfig, ServeOptions, Submission},
+    controller::{
+        self, Client, ControllerCapacity, ControllerConfig, ServeOptions, Submission, agent::Link,
+    },
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::{
@@ -462,7 +464,7 @@ async fn run(cli: Cli) -> Result<u8> {
             match action {
                 Jobs::List { before, limit } => print_json(&client.list(before, limit).await?)?,
                 Jobs::Show { id } => print_json(&client.job(id).await?)?,
-                Jobs::Cancel { id, .. } => print_json(&client.cancel(id).await?)?,
+                Jobs::Cancel { id, .. } => print_json(&Link::new(&client).cancel(id).await?)?,
                 Jobs::Attempts { id } => print_json(&client.attempts(id).await?)?,
                 Jobs::Timings { id, json } => {
                     let report = client.timings(id).await?;
