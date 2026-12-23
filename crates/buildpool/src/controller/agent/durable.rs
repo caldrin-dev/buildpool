@@ -354,9 +354,10 @@ pub async fn submit_durable(
 /// Submit a keyed job for a caller that stays to wait for it. `None` once
 /// `shutdown` ended the submission: the job is then cancelled, unless it was
 /// first submitted detached. This fails if the job could not be cancelled and
-/// may still run.
+/// may still run. Pass the `link` on to [`PullJob::wait`] and
+/// [`PullJob::cancel`], so that an outage counts as one for all of them.
 pub async fn submit_keyed(
-    client: &PullClient,
+    link: &Link<'_>,
     pool: &Pool,
     state: &Path,
     submission: Submission,
@@ -364,19 +365,18 @@ pub async fn submit_keyed(
     shutdown: impl Future<Output = ()>,
 ) -> Result<Option<PullJob>> {
     let request = Request {
-        client,
+        client: link.client(),
         pool,
         state,
         submission,
         key: Some(key),
         detached: false,
     };
-    let link = Link::new(client);
     let sent = Mutex::new(None);
     tokio::select! {
         biased;
         () = shutdown => {}
-        job = request.submit(&link, &sent) => return job.map(Some),
+        job = request.submit(link, &sent) => return job.map(Some),
     }
     let Some(dir) = taken(&sent) else {
         // The controller was not asked for anything yet.
@@ -441,9 +441,8 @@ impl Request<'_> {
         // its number. Ask only once: an agent may be waiting for the number.
         let ended = key.is_some()
             && !last
-            && self
-                .client
-                .status(&ticket)
+            && link
+                .status_now(&ticket)
                 .await
                 .is_ok_and(|status| matches!(status.as_str(), "failed" | "interrupted"));
         let keys = KeysLock::wait(&spool::durable_root(self.state)?).await?;

@@ -290,7 +290,8 @@ job. A 4xx reply still ends the command at once.
 They give up after 60 seconds without an answer, twice the lease period. By then
 no job that ran when the controller went away can still end with a result. The 60
 seconds count from the start of the first request that got no answer, so they are
-the same whether the controller refuses connections or never replies.
+the same whether the controller refuses connections or never replies, and whether
+that request failed or an interruption ended it.
 
 - A foreground job without a key ends with its submitter, with exit code 125: no
   agent starts it, or keeps it running, once the submitter is gone. Before the
@@ -326,12 +327,24 @@ cancellation but the state of the job could not be read after that. The error
 says which of the two failed.
 
 For jobs that the controller runs itself, `run --server`, `jobs watch`,
-`logs --follow` and `ci logs --follow` ask again in the same way, for the same
-60 seconds and with the same lines on stderr. `logs --follow` continues after the
-last line it printed. Such a job does not depend on its submitter. If Ctrl-C
-could not cancel it, the command names the job, which may still run, and exits
-with 125, or with 130 if a further Ctrl-C ended the wait. A `run --server`
-interrupted before it has a job number ends at once and cancels nothing.
+`jobs cancel`, `logs --follow` and `ci logs --follow` ask again in the same way,
+for the same 60 seconds and with the same lines on stderr. `logs --follow`
+continues after the last line it printed. Such a job does not depend on its
+submitter. If Ctrl-C or `jobs cancel` could not cancel it, the command names the
+job, which may still run, and exits with 125, or with 130 if a further Ctrl-C
+ended the wait of `run --server`.
+
+Ctrl-C also cancels the job of a `run --server`, with or without `--detach`, that
+has no job number yet, because the controller may have accepted the job already.
+The command does this with the submission key, which the controller then accepts
+for no other job. If the cancellation was not delivered, the command names the
+key. Repeat the command with `--idempotency-key KEY` to get the job back.
+
+A key that you chose may name a job from before. If the interrupted submission
+repeats that job, Ctrl-C cancels it, as it does once the number is known. If the
+key belongs to a different job, that job goes on, and the command reports the
+conflict and exits with 125. With `--detach`, Ctrl-C cancels nothing under a key
+that you chose: the command names the key and exits with 130.
 
 ### Pull job outcome
 

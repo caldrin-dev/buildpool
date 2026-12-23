@@ -11,7 +11,7 @@ use std::{
 mod common;
 #[path = "common/controller.rs"]
 mod controller;
-use controller::{Answer, controller, interrupt, read_until};
+use controller::{Answer, controller, interrupt, read_until, reply};
 
 /// The discard port, where nothing listens.
 const AWAY: &str = "http://127.0.0.1:9";
@@ -113,6 +113,25 @@ fn a_second_interruption_leaves_without_the_controller() {
         assert_eq!(spooled(&root), kept, "{name}");
         fs::remove_dir_all(&root).unwrap();
     }
+}
+
+/// The submission is still open and nothing has failed, so nothing is told
+/// about an outage.
+#[test]
+fn an_interruption_before_the_job_number_arrives_cancels_a_keyed_job() {
+    let root = scene("open");
+    let (submitted, submission) = mpsc::channel();
+    let (withdrawn, cancellation) = mpsc::channel();
+    let server = controller(vec![Answer::Open(submitted), Answer::Open(withdrawn)]);
+    let options = ["--idempotency-key", "build-1"];
+    let run = submitter(&root, &server, &options).spawn().unwrap();
+    let _open = submission.recv().unwrap();
+    interrupt(&run);
+    reply(cancellation.recv().unwrap(), "200 OK", "true");
+    let output = run.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(130), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    fs::remove_dir_all(&root).unwrap();
 }
 
 /// Submits job 7 to a controller with these `answers`, and cancels it.

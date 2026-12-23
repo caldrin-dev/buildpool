@@ -25,6 +25,14 @@ impl fmt::Display for HttpError {
 
 impl std::error::Error for HttpError {}
 
+/// Whether the key of a submission belongs to a different one.
+#[cfg(feature = "engine")]
+pub(super) fn conflict(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<HttpError>()
+        .is_some_and(|failure| failure.status == StatusCode::CONFLICT)
+}
+
 pub struct Client {
     url: Url,
     token: String,
@@ -171,6 +179,19 @@ impl Client {
             Some(key),
         )
         .await
+    }
+
+    /// The job that an earlier submission with this key created, if any.
+    pub async fn submission(&self, key: &str) -> Result<Option<JobView>> {
+        self.request(Method::GET, &submission_endpoint(key)?, None::<&()>)
+            .await
+    }
+
+    /// Cancel the job that a submission with this key created, and return it.
+    /// If there is none, the controller refuses every later one with this key.
+    pub async fn cancel_submission(&self, key: &str) -> Result<Option<JobView>> {
+        self.request(Method::DELETE, &submission_endpoint(key)?, None::<&()>)
+            .await
     }
 
     pub async fn list(&self, before: Option<i64>, limit: u32) -> Result<Vec<JobView>> {
@@ -362,6 +383,11 @@ impl Client {
         };
         self.request(method, &endpoint, None::<&()>).await
     }
+}
+
+fn submission_endpoint(key: &str) -> Result<String> {
+    ensure!(valid_submission_key(key), "invalid idempotency key");
+    Ok(format!("/v1/submissions/job/{key}"))
 }
 
 fn worker_runtime_endpoint(worker: &str, generation: NonZeroU32) -> Result<String> {

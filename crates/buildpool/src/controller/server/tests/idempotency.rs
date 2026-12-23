@@ -1,5 +1,5 @@
 use super::{TOKEN, send_request, stall::wait_for_idle, submission, test_state};
-use crate::controller::JobView;
+use crate::controller::{Client, JobView, Submission, agent::Link};
 use axum::{
     body::Bytes,
     extract::State,
@@ -234,4 +234,46 @@ async fn a_submission_key_recovers_the_same_job_after_concurrency_and_restart() 
         );
     }
     assert_eq!(restarted.database.direct().list(None, 10).unwrap().len(), 1);
+}
+
+/// The submitter was interrupted before the answer to its submission arrived.
+#[tokio::test]
+async fn an_interrupted_submission_is_withdrawn_by_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("source")).unwrap();
+    let state = test_state(dir.path());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let served = axum::serve(listener, super::router(state.clone()));
+    let server = tokio::spawn(served.into_future());
+    let client = Client::new(&url, TOKEN.into()).unwrap();
+    let link = Link::new(&client);
+    let status = async |id: i64| client.job(id).await.unwrap().status;
+    let mut job: Submission = serde_json::from_str(JOB).unwrap();
+    job.job.source = dir.path().join("source");
+
+    // The controller had accepted these.
+    let first = link.submit_with_key(&job, "generated").await.unwrap().id;
+    link.withdraw("generated").await.unwrap();
+    assert_eq!(status(first).await, "cancelled");
+    let older = link.submit_with_key(&job, "build-1").await.unwrap().id;
+    // The key names another job than the one that was interrupted.
+    let mut other = job.clone();
+    other.job.argv = vec!["false".into()];
+    let error = link.withdraw_replay(&other, "build-1").await.unwrap_err();
+    let told = "409 Conflict: idempotency key already belongs to a different submission";
+    assert_eq!(format!("{error:#}"), told);
+    assert_eq!(status(older).await, "queued");
+    link.withdraw_replay(&job, "build-1").await.unwrap();
+    assert_eq!(status(older).await, "cancelled");
+
+    // And these had not arrived yet. They start no job when they do.
+    link.withdraw("late").await.unwrap();
+    link.withdraw_replay(&job, "build-2").await.unwrap();
+    for key in ["late", "build-2"] {
+        let error = link.submit_with_key(&job, key).await.unwrap_err();
+        assert!(error.to_string().contains("410"), "{error:#}");
+    }
+    assert_eq!(client.list(None, 10).await.unwrap().len(), 2);
+    server.abort();
 }

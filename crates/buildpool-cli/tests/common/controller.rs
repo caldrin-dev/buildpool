@@ -3,7 +3,7 @@ use std::{
     io::{BufRead, BufReader, Lines, Read, Write},
     net::{TcpListener, TcpStream},
     process::{Child, Command},
-    sync::mpsc::{Receiver, TryRecvError},
+    sync::mpsc::{Receiver, Sender, TryRecvError},
     thread,
 };
 
@@ -11,7 +11,7 @@ use std::{
 pub enum Answer {
     Json(&'static str),
     /// JSON for this request, such as `GET /v1/jobs/5`, which must be the next
-    /// one.
+    /// one. `{key}` is the key of the last submission.
     At(&'static str, &'static str),
     Unknown,
     Broken,
@@ -19,6 +19,9 @@ pub enum Answer {
     /// Loses every request until the test drops the sender. The request that
     /// arrives next gets the next answer.
     Away(Receiver<()>),
+    /// Hands the request, once it has arrived, to the test, which answers it
+    /// with [`reply`] or leaves it open.
+    Open(Sender<TcpStream>),
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -77,13 +80,17 @@ pub fn controller(answers: Vec<Answer>) -> String {
     thread::spawn(move || {
         let mut kept = None;
         let mut request = Request::default();
+        let mut key = String::new();
         for answer in answers {
             let kept_stream = kept.take();
             let mut stream = kept_stream.unwrap_or_else(|| accept(&listener, &mut request));
+            if let Some(sent) = &request.idempotency_key {
+                key.clone_from(sent);
+            }
             let (status, body) = match answer {
                 Answer::Json(body) => ("200 OK", body),
                 Answer::At(expected, body) => {
-                    assert_eq!(request.line, expected);
+                    assert_eq!(request.line, expected.replace("{key}", &key));
                     ("200 OK", body)
                 }
                 Answer::Unknown => ("404 Not Found", ""),
@@ -97,16 +104,24 @@ pub fn controller(answers: Vec<Answer>) -> String {
                     kept = Some(stream);
                     continue;
                 }
+                Answer::Open(arrived) => {
+                    arrived.send(stream).unwrap();
+                    continue;
+                }
             };
-            let size = body.len();
-            let reply = format!(
-                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\n\
-                 Content-Length: {size}\r\n\r\n{body}"
-            );
-            stream.write_all(reply.as_bytes()).unwrap();
+            reply(stream, status, body);
         }
     });
     url
+}
+
+pub fn reply(mut stream: TcpStream, status: &str, body: &str) {
+    let size = body.len();
+    let reply = format!(
+        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\n\
+         Content-Length: {size}\r\n\r\n{body}"
+    );
+    stream.write_all(reply.as_bytes()).unwrap();
 }
 
 /// Reads lines into `seen` until one contains `expected`.

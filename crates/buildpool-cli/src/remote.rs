@@ -2,7 +2,12 @@
 use super::{output::print_result, pull::interruptions};
 use anyhow::{Context, Result, bail};
 use buildpool::controller::{Client, Submission, agent::Link};
-use std::{io::Read, time::Duration};
+use std::{
+    cell::RefCell,
+    io::Read,
+    pin::{Pin, pin},
+    time::Duration,
+};
 use tokio::signal::unix::SignalKind;
 
 fn new_submission_key() -> Result<String> {
@@ -12,7 +17,7 @@ fn new_submission_key() -> Result<String> {
 }
 
 /// Submit a job and, unless it is detached, wait for it. An interruption then
-/// cancels it.
+/// cancels it, also one before its number has arrived.
 pub(super) async fn run(
     client: &Client,
     submission: &Submission,
@@ -20,30 +25,28 @@ pub(super) async fn run(
     detach: bool,
     timings: bool,
 ) -> Result<u8> {
-    let link = Link::new(client);
-    let submitted = if let Some(key) = key {
-        link.submit_with_key(submission, &key).await?
-    } else if link.supports_submission_replay().await? {
-        let key = new_submission_key()?;
-        link.submit_with_key(submission, &key).await?
-    } else {
-        client.submit(submission).await?
-    };
-    let id = submitted.id;
-    if detach {
-        println!("{id}");
-        return Ok(0);
-    }
     // Only Ctrl-C cancels the job. It outlives a submitter that is terminated.
+    // Listen before submitting: the controller may start the job before its
+    // answer arrives.
     let (stop, leave) = interruptions(&[SignalKind::interrupt()])?;
+    // What to call the job, once the controller may have it.
+    let job = RefCell::new(None);
     let ended = async {
+        let link = Link::new(client);
+        let mut stop = pin!(stop);
+        let submitted = submit(&link, client, submission, key, detach, &job, stop.as_mut());
+        let Some(id) = submitted.await? else {
+            return Ok(130);
+        };
+        if detach {
+            println!("{id}");
+            return Ok(0);
+        }
+        job.replace(Some(format!("job {id}")));
         tokio::select! {
             biased;
             () = stop => {
-                let cancelled = link.cancel(id).await;
-                cancelled.with_context(|| {
-                    format!("job {id} was not cancelled and may still run")
-                })?;
+                link.cancel(id).await?;
                 Ok(130)
             }
             code = finish(&link, id, timings) => code,
@@ -52,12 +55,61 @@ pub(super) async fn run(
     tokio::select! {
         biased;
         () = leave => {
+            let job = job.take().map(|job| format!("; {job} may still run"));
             eprintln!(
-                "buildpool: left before the end of the job was confirmed; job {id} may still run"
+                "buildpool: left before the end of the job was confirmed{}",
+                job.unwrap_or_default()
             );
             Ok(130)
         }
         code = ended => code,
+    }
+}
+
+/// Submit the job and return its number, or `None` once `stop` ended the
+/// submission and the job is cancelled.
+async fn submit(
+    link: &Link<'_, Client>,
+    client: &Client,
+    submission: &Submission,
+    chosen: Option<String>,
+    detach: bool,
+    job: &RefCell<Option<String>>,
+    mut stop: Pin<&mut impl Future<Output = ()>>,
+) -> Result<Option<i64>> {
+    let named = chosen.is_some();
+    let key = if let Some(key) = chosen {
+        key
+    } else {
+        let replays = tokio::select! {
+            biased;
+            () = stop.as_mut() => return Ok(None),
+            replays = link.supports_submission_replay() => replays?,
+        };
+        if !replays {
+            // Such a controller finds the job by its number only, so an
+            // interruption has to wait for that.
+            job.replace(Some("the job".into()));
+            return Ok(Some(client.submit(submission).await?.id));
+        }
+        new_submission_key()?
+    };
+    job.replace(Some(format!("the job with key {key}")));
+    tokio::select! {
+        biased;
+        () = stop => {
+            if !named {
+                link.withdraw(&key).await?;
+            } else if detach {
+                // The key may name a job that was handed over before, and its
+                // user can find the job with it.
+                eprintln!("buildpool: the job with key {key} may still run");
+            } else {
+                link.withdraw_replay(submission, &key).await?;
+            }
+            Ok(None)
+        }
+        submitted = link.submit_with_key(submission, &key) => Ok(Some(submitted?.id)),
     }
 }
 

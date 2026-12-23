@@ -68,7 +68,8 @@ async fn an_undelivered_cancellation_names_a_keyed_job_that_may_run() -> Result<
         spool::bind(&dir, wait, 7).expect("the entry had no number");
     };
     let key = "damwick:check-1";
-    let submitted = submit_keyed(&away, &c.pool, &c.root, c.submission(), key, interrupted);
+    let link = Link::new(&away);
+    let submitted = submit_keyed(&link, &c.pool, &c.root, c.submission(), key, interrupted);
     let told = "job 7 was not cancelled and may still run: \
                 the controller did not answer for 60 seconds";
     let error = submitted.await.err().context("cancelled")?;
@@ -147,7 +148,8 @@ async fn an_interruption_ends_the_wait_for_another_process_with_the_lock() -> Re
     let root = spool::durable_root(&c.root)?;
     let _other = KeysLock::acquire(&root)?.context("locked")?;
     let shutdown = tokio::task::yield_now();
-    let submitted = submit_keyed(&client, &c.pool, &c.root, c.submission(), "key-1", shutdown);
+    let link = Link::new(&client);
+    let submitted = submit_keyed(&link, &c.pool, &c.root, c.submission(), "key-1", shutdown);
     assert!(submitted.await?.is_none());
     assert_eq!(c.submits.load(Ordering::SeqCst), 0);
     Ok(())
@@ -168,7 +170,8 @@ fn an_interruption_while_the_source_is_copied_ends_the_submission() -> Result<()
         let holder = spawn_blocking(move || held.recv());
         let submission = c.submission();
         let shutdown = tokio::task::yield_now();
-        let submitted = submit_keyed(&client, &c.pool, &c.root, submission, "key-1", shutdown);
+        let link = Link::new(&client);
+        let submitted = submit_keyed(&link, &c.pool, &c.root, submission, "key-1", shutdown);
         // The bound only turns a hang into a failure.
         let submitted = tokio::time::timeout(Duration::from_secs(120), submitted).await;
         assert!(submitted.context("waited for the copy")??.is_none());
@@ -472,3 +475,28 @@ async fn logs_complete_only_after_the_executor_releases_the_entry() -> Result<()
 }
 
 use std::io::Write as _;
+
+/// The controller gave the job its number and then went away. The caller waits
+/// for the job on the same link, so the outage counts from the request for its
+/// status.
+#[tokio::test]
+async fn an_outage_right_after_the_job_number_counts_for_the_wait() -> Result<()> {
+    use std::io::{Read, Write};
+    let c = controller("running").await?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let numbered = std::thread::spawn(move || -> std::io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        let _ = stream.read(&mut [0; 4096])?;
+        stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\n7")
+    });
+    let client = PullClient::new(&url, &"f".repeat(64))?;
+    let link = Link::new(&client);
+    let never = std::future::pending();
+    let submitted = submit_keyed(&link, &c.pool, &c.root, c.submission(), "key-1", never);
+    let job = submitted.await?.context("interrupted")?;
+    assert_eq!(job.id(), 7);
+    assert!(link.left() < Duration::from_secs(60));
+    numbered.join().expect("the stand-in answered")?;
+    Ok(())
+}

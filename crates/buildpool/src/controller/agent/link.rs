@@ -6,6 +6,7 @@
 //! itself wait as long, so an outage looks the same to every caller.
 use super::super::{
     Client, JobView, LogPage, Submission,
+    client::conflict,
     pull::{LEASE_MS, LocalStatus, LocalTicket, PullClient, REQUEST_LIMIT, not_found, unanswered},
 };
 use super::engine_gate::Sink;
@@ -38,8 +39,11 @@ const FIRST_PAUSE: Duration = Duration::from_millis(250);
 pub(super) const LONGEST_PAUSE: Duration = Duration::from_secs(1);
 
 struct Silence {
-    /// When the first request that failed in the current outage began.
+    /// When the first request without an answer so far began. It may still be
+    /// open, or have been given up for another one.
     since: Option<Instant>,
+    /// Whether the user knows that the controller does not answer.
+    told: bool,
     log: Sink,
 }
 
@@ -78,8 +82,39 @@ impl Link<'_, Client> {
     }
 
     pub async fn cancel(&self, id: i64) -> Result<JobView> {
-        self.ask(|| self.client.cancel(id)).await
+        let cancelled = self.ask(|| self.client.cancel(id)).await;
+        cancelled.with_context(|| format!("job {id} was not cancelled and may still run"))
     }
+
+    /// Cancels the job of an interrupted [`submit_with_key`](Self::submit_with_key)
+    /// whose key nobody else has. The controller never accepts a submission
+    /// with that key after this, so one that is still on its way starts no job.
+    pub async fn withdraw(&self, key: &str) -> Result<()> {
+        let cancelled = self.ask(|| self.client.cancel_submission(key)).await;
+        cancelled.map(drop).with_context(|| uncancelled(key))
+    }
+
+    /// Like [`withdraw`](Self::withdraw), for a key that its user chose. It may
+    /// name a job from before. That one is cancelled if `job` is a replay of
+    /// it. If it is another job, this fails like the submission, and that job
+    /// goes on.
+    pub async fn withdraw_replay(&self, job: &Submission, key: &str) -> Result<()> {
+        let named = self.ask(|| self.client.submission(key)).await;
+        if named.with_context(|| uncancelled(key))?.is_none() {
+            return self.withdraw(key).await;
+        }
+        // The key has its job, so this only asks whether it is the same one.
+        let id = match self.submit_with_key(job, key).await {
+            Ok(replayed) => replayed.id,
+            Err(error) if conflict(&error) => return Err(error),
+            Err(error) => return Err(error.context(uncancelled(key))),
+        };
+        self.cancel(id).await.map(drop)
+    }
+}
+
+fn uncancelled(key: &str) -> String {
+    format!("the job with key {key} was not cancelled and may still run")
 }
 
 impl Link<'_> {
@@ -99,6 +134,12 @@ impl Link<'_> {
 
     pub(super) async fn cancel(&self, ticket: &LocalTicket) -> Result<bool> {
         self.ask(|| self.client.cancel(ticket)).await
+    }
+
+    /// Asks for the status only once, for a caller that can go on without it.
+    /// No answer counts as the start of an outage for the requests after it.
+    pub(super) async fn status_now(&self, ticket: &LocalTicket) -> Result<String> {
+        self.once(self.client.status(ticket)).await
     }
 
     /// Cancels the job of an interrupted submitter. If the controller stays
@@ -139,8 +180,16 @@ impl<'a, C> Link<'a, C> {
     }
 
     fn with_sink(client: &'a C, log: Sink) -> Self {
-        let silence = Mutex::new(Silence { since: None, log });
+        let silence = Mutex::new(Silence {
+            since: None,
+            told: false,
+            log,
+        });
         Self { client, silence }
+    }
+
+    pub(super) fn client(&self) -> &'a C {
+        self.client
     }
 
     /// Repeats `request` until the controller answers it, if only to refuse
@@ -148,7 +197,7 @@ impl<'a, C> Link<'a, C> {
     /// except that the first one gets at least [`REQUEST_LIMIT`]: a cancel sent
     /// late in an outage still reaches a controller that is just back. An outage
     /// counts across requests, so once it is over the limit each one is tried
-    /// only once.
+    /// only once. A request that the caller drops before its answer counts too.
     async fn ask<T, F>(&self, request: impl Fn() -> F) -> Result<T>
     where
         F: Future<Output = Result<T>>,
@@ -157,15 +206,13 @@ impl<'a, C> Link<'a, C> {
         let mut least = REQUEST_LIMIT;
         loop {
             let started = Instant::now();
+            self.opened(started);
             let limit = self.left().max(least);
             least = Duration::ZERO;
-            let answer = timeout(limit, request()).await;
+            let answer = timeout(limit, self.once(request())).await;
             let error = match answer.context("waiting for its reply") {
                 Ok(Err(error)) if unanswered(&error) => error,
-                Ok(answer) => {
-                    self.answered();
-                    return answer;
-                }
+                Ok(answer) => return answer,
                 Err(cut_short) => cut_short,
             };
             self.failed(started, &error);
@@ -182,8 +229,23 @@ impl<'a, C> Link<'a, C> {
         }
     }
 
+    /// Makes a request and notes when it began, or that it was answered.
+    async fn once<T>(&self, request: impl Future<Output = Result<T>>) -> Result<T> {
+        self.opened(Instant::now());
+        let answer = request.await;
+        if !answer.as_ref().is_err_and(unanswered) {
+            self.answered();
+        }
+        answer
+    }
+
+    fn opened(&self, now: Instant) {
+        let mut silence = self.silence.lock().unwrap_or_else(PoisonError::into_inner);
+        silence.since.get_or_insert(now);
+    }
+
     /// How long the current outage, or one that begins now, may still last.
-    fn left(&self) -> Duration {
+    pub(super) fn left(&self) -> Duration {
         let silence = self.silence.lock().unwrap_or_else(PoisonError::into_inner);
         let lasted = silence.since.map(|since| since.elapsed());
         OUTAGE_LIMIT.saturating_sub(lasted.unwrap_or_default())
@@ -192,10 +254,10 @@ impl<'a, C> Link<'a, C> {
     /// Notes that a request which `started` then got no answer.
     fn failed(&self, started: Instant, error: &anyhow::Error) {
         let mut silence = self.silence.lock().unwrap_or_else(PoisonError::into_inner);
-        if silence.since.is_some() {
+        silence.since.get_or_insert(started);
+        if std::mem::replace(&mut silence.told, true) {
             return;
         }
-        silence.since = Some(started);
         (silence.log)(&format!(
             "buildpool: the controller does not answer, retrying: {error:#}"
         ));
@@ -203,7 +265,8 @@ impl<'a, C> Link<'a, C> {
 
     fn answered(&self) {
         let mut silence = self.silence.lock().unwrap_or_else(PoisonError::into_inner);
-        if silence.since.take().is_some() {
+        silence.since = None;
+        if std::mem::take(&mut silence.told) {
             (silence.log)("buildpool: the controller answers again");
         }
     }
