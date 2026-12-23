@@ -30,6 +30,7 @@ impl Pool {
             refreshes: inventory::Refreshes::default(),
             tart: tart::Host::default(),
             start: start::Start::default(),
+            occupancy: super::occupancy::Occupancy::default(),
             closing: close::Closing::default(),
         })
     }
@@ -125,6 +126,7 @@ impl Pool {
             refreshes: inventory::Refreshes::default(),
             tart: tart::Host::default(),
             start: start::Start::default(),
+            occupancy: super::occupancy::Occupancy::default(),
             closing: close::Closing::default(),
         })
     }

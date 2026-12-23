@@ -9,7 +9,7 @@ use super::super::pull::{
     Completion, LEASE_MS, Lease, Poll, PullClient, REQUEST_LIMIT, denied, unanswered,
 };
 use super::{link::LONGEST_PAUSE, outage::Outage, pause};
-use crate::{engine::SESSION_STOP, queue::now_ms};
+use crate::{boot_clock::since_boot_ms, engine::SESSION_STOP, queue::now_ms};
 use anyhow::Result;
 use std::{
     path::Path,
@@ -17,7 +17,7 @@ use std::{
     sync::{Mutex, PoisonError},
     time::Duration,
 };
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
@@ -62,20 +62,30 @@ impl Terms {
     }
 }
 
-/// A moment on both clocks. macOS monotonic time may pause during sleep, and
-/// wall-clock time may be set, so a lease is held only while both agree.
+/// A moment on two clocks. The time since boot counts the sleep of a Mac, which
+/// Tokio's clock may leave out, and nobody can set it. Linux leaves out time
+/// spent suspended, so the wall clock must agree.
 #[derive(Clone, Copy)]
 pub(super) struct Moment {
-    monotonic: Instant,
+    /// None if the clock could not be read. No lease is held then.
+    boot_ms: Option<u64>,
     wall_ms: u64,
 }
 
 impl Moment {
     fn now() -> Self {
         Self {
-            monotonic: Instant::now(),
+            boot_ms: since_boot_ms().ok(),
             wall_ms: now_ms(),
         }
+    }
+
+    /// A moment that a lease can count from. Fails if the clock cannot be read.
+    pub(super) fn read() -> Result<Self> {
+        Ok(Self {
+            boot_ms: Some(since_boot_ms()?),
+            wall_ms: now_ms(),
+        })
     }
 
     /// The time left at `now` of a `limit` that started at this moment. None
@@ -90,19 +100,30 @@ impl Moment {
     /// The longer of the times that passed on the two clocks until `now`.
     fn elapsed(self, now: Self) -> Duration {
         let wall = Duration::from_millis(now.wall_ms.saturating_sub(self.wall_ms));
-        wall.max(now.monotonic.duration_since(self.monotonic))
+        let boot = self
+            .boot_ms
+            .zip(now.boot_ms)
+            .map_or(Duration::MAX, |(then, now)| {
+                Duration::from_millis(now.saturating_sub(then))
+            });
+        wall.max(boot)
     }
 }
 
 /// Polls for work, twice if the first try fails. A lease comes with a moment
-/// before the request that got it, from which its time counts.
-pub(super) async fn claim(client: &PullClient, poll: &Poll) -> Result<Option<(Lease, Moment)>> {
-    let mut sent = Moment::now();
+/// before the request that got it, from which its time counts. `now` reads that
+/// moment. Without one no job could run, so it fails before it asks for one.
+pub(super) async fn claim(
+    client: &PullClient,
+    poll: &Poll,
+    now: impl Fn() -> Result<Moment>,
+) -> Result<Option<(Lease, Moment)>> {
+    let mut sent = now()?;
     let lease = match client.poll(poll).await {
         Ok(lease) => lease,
         Err(_) => {
             // A repeated poll also renews the lease it returns.
-            sent = Moment::now();
+            sent = now()?;
             client.poll(poll).await?
         }
     };
@@ -198,7 +219,7 @@ impl<'a, H: Holder> Hold<'a, H> {
                 // An answer that took until after the deadline is too late.
                 Ok(Ok(true)) if self.valid() => {
                     let mut renewed = self.renewed.lock().unwrap_or_else(PoisonError::into_inner);
-                    if sent.monotonic > renewed.monotonic {
+                    if sent.boot_ms > renewed.boot_ms {
                         *renewed = sent;
                     }
                     return true;

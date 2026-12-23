@@ -5,13 +5,14 @@ use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) mod leased;
 mod spot;
 pub(crate) use spot::{
     SPOT_CONFIG, aws_worker, current_inventory, ec2, reclaimed_spot_worker, silent_ec2, spot_worker,
@@ -94,14 +95,61 @@ fn answered(query: &str, exit: u8) -> Value {
 /// A Dagger session API whose isolation probe finds every route rejected, whose
 /// egress proxy trusts the test signing key, and on which a job goes as `run` says.
 pub(crate) async fn session_api(run: Run) -> u16 {
+    slot_api(1, run, |_| Sessions::Listed(1)).await.0
+}
+
+/// The query that asks an engine for its sessions.
+pub(crate) const CLIENTS: &str = "{ engine { clients } }";
+
+/// What a [`slot_api`] does when it is asked for its sessions.
+#[derive(Clone, Copy)]
+pub(crate) enum Sessions {
+    /// Lists this many.
+    Listed(usize),
+    /// Fails the query.
+    Fails,
+    /// Never answers.
+    Silent,
+}
+
+/// A [`session_api`] on the own engine of slot `number`, which has 2 CPUs and
+/// 4096 MiB. `sessions` gets how often the engine was asked for its sessions
+/// before, and returns what it does this time. Also returns every query so far.
+pub(crate) async fn slot_api(
+    number: u16,
+    run: Run,
+    sessions: impl Fn(usize) -> Sessions + Clone + Send + Sync + 'static,
+) -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let seen = queries.clone();
     let reply = move |Json(body): Json<Value>| {
         let run = run.clone();
+        let sessions = sessions.clone();
+        let seen = seen.clone();
         async move {
             let query = body["query"].as_str().unwrap();
+            let asked = {
+                let mut seen = seen.lock().unwrap();
+                let asked = seen.iter().filter(|query| *query == CLIENTS).count();
+                seen.push(query.to_owned());
+                asked
+            };
+            if query == CLIENTS {
+                return Json(match sessions(asked) {
+                    Sessions::Listed(count) => {
+                        let clients: Vec<_> = (0..count).map(|n| format!("client-{n}")).collect();
+                        json!({"data": {"engine": {"clients": clients}}})
+                    }
+                    Sessions::Fails => json!({"errors": [{"message": "engine error"}]}),
+                    Sessions::Silent => std::future::pending().await,
+                });
+            }
             let data = if query == "{ defaultPlatform }" {
                 json!({"defaultPlatform": "linux/amd64"})
+            } else if query == "{ engine { name } }" {
+                json!({"engine": {"name": format!("buildpool-slot-{number}-c2-m4096")}})
             } else if query.contains("BUILDPOOL_ISOLATION_PROBE") {
                 let stdout = if query.contains("/attest") {
                     crate::egress::tests::fingerprint()
@@ -136,7 +184,7 @@ pub(crate) async fn session_api(run: Run) -> u16 {
     };
     let app = Router::new().route("/query", post(reply));
     tokio::spawn(async move { axum::serve(listener, app).await });
-    port
+    (port, queries)
 }
 
 /// A `dagger` in `dir` that connects its sessions to the API at `port` and

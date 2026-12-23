@@ -5,6 +5,60 @@ use reqwest::{
     header::{HeaderMap, LOCATION},
 };
 
+const OUTER_SESSION: [&str; 3] = [
+    "DAGGER_SESSION_PORT",
+    "DAGGER_SESSION_TOKEN",
+    "DAGGER_SESSION_CLIENT_ID",
+];
+
+/// Run by the next test in a process of its own, with a session's variables.
+#[tokio::test]
+async fn child_opens_a_session_inside_another_one() {
+    use crate::engine::fake::{self, Run};
+    if std::env::var_os("TEST_OUTER_SESSION").is_none() {
+        return;
+    }
+    for name in OUTER_SESSION {
+        assert!(std::env::var_os(name).is_some(), "{name}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let seen = dir.path().join("environment");
+    let api = fake::session_api(Run::Exits(0)).await;
+    let dagger = fake::dagger(dir.path(), api, &format!("env >'{}'", seen.display()));
+    let worker = Worker {
+        name: "engine".into(),
+        provider: crate::Provider::Mac,
+        platform: "linux/amd64".into(),
+        slots: 1.try_into().unwrap(),
+        engine: None,
+    };
+    let egress = JobEgress::default();
+    let session = Session::open(&dagger, &worker, dir.path(), "7", 1, egress, None)
+        .await
+        .unwrap();
+    session.shutdown().await.unwrap();
+    let environment = std::fs::read_to_string(seen).unwrap();
+    assert!(environment.contains("DAGGER_NO_NAG=1"), "{environment}");
+    assert!(!environment.contains("DAGGER_SESSION_"), "{environment}");
+}
+
+#[test]
+fn a_session_is_not_part_of_the_one_that_buildpool_runs_in() {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child.args([
+        "--exact",
+        "dagger::tests::child_opens_a_session_inside_another_one",
+    ]);
+    child.env("TEST_OUTER_SESSION", "1");
+    child.envs(OUTER_SESSION.map(|name| (name, "1")));
+    let output = child.output().unwrap();
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && report.contains("1 passed"),
+        "{report}"
+    );
+}
+
 #[tokio::test]
 async fn session_http_matches_dagger_wire_format_and_keeps_errors() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
