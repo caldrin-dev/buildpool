@@ -155,8 +155,8 @@ fn only_jobs_with_a_slot_use_up_the_room_and_pull_jobs_leave_some_to_waiting_one
     let ids = claim_all(&db, 4);
     assert_eq!(ids.len(), 3);
     assert_eq!(db.room(4).unwrap(), 4);
-    // Two jobs of one kind wait.
-    assert!(!pull_has_room(&db, 2) && pull_has_room(&db, 3));
+    // Three jobs wait, and one place is kept for all of them.
+    assert!(!pull_has_room(&db, 1) && pull_has_room(&db, 2));
 
     assert_eq!(db.lease("engine", 1, &[]).unwrap(), Some(1));
     assert_eq!(db.room(4).unwrap(), 3);
@@ -164,11 +164,36 @@ fn only_jobs_with_a_slot_use_up_the_room_and_pull_jobs_leave_some_to_waiting_one
     assert_eq!(db.room(4).unwrap(), 3);
     assert!(!pull_has_room(&db, 2) && pull_has_room(&db, 3));
 
-    // More jobs connect than wait in any one kind.
+    // The other two may both be connecting. One place more is kept all the same.
     for worker in ["one", "two"] {
         assert_eq!(db.lease(worker, 1, &[]).unwrap(), Some(1));
     }
     assert_eq!(db.room(4).unwrap(), 1);
-    assert!(!pull_has_room(&db, 3) && pull_has_room(&db, 4));
+    assert!(!pull_has_room(&db, 4) && pull_has_room(&db, 5));
     assert_eq!(db.room(1).unwrap(), 0, "a lowered limit leaves no room");
+
+    for (id, worker) in ids[1..].iter().zip(["one", "two"]) {
+        db.running(*id, worker, 1).unwrap();
+    }
+    assert!(!pull_has_room(&db, 3) && pull_has_room(&db, 4));
+}
+
+#[test]
+fn a_waiting_job_keeps_its_place_next_to_a_slot_that_no_waiting_job_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let cancelled = enqueue(&db, AMD);
+    let waiting = enqueue(&db, AMD);
+    assert_eq!(claim_all(&db, 4), [cancelled, waiting]);
+    // The job is cancelled while it connects, and ends before its slot is released.
+    assert_eq!(db.lease("engine", 1, &[]).unwrap(), Some(1));
+    db.cancel(cancelled).unwrap();
+    let result = Err(anyhow::anyhow!("cancelled"));
+    db.finish(cancelled, &result, false).unwrap();
+    assert_eq!(db.job(cancelled).unwrap().unwrap().status, "cancelled");
+    assert_eq!(db.room(2).unwrap(), 1);
+    assert!(!pull_has_room(&db, 2) && pull_has_room(&db, 3));
+
+    db.release_slot("engine", 1).unwrap();
+    assert!(!pull_has_room(&db, 1) && pull_has_room(&db, 2));
 }
