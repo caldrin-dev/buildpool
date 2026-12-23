@@ -4,6 +4,8 @@
 //! directory. Workers advertise a Linux platform and a fixed number of slots.
 #[cfg(feature = "engine")]
 mod aws;
+#[cfg(feature = "engine")]
+mod boot_clock;
 mod config;
 pub mod controller;
 #[cfg(feature = "engine")]

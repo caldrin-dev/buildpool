@@ -29,7 +29,7 @@ pub(crate) use clock::SystemClock;
 use clock::{Clock, Now};
 pub(crate) use remote::Offer;
 pub(super) use remote::{migrate, pending_remote};
-pub(super) use restart::{LEASED, restart, since_boot_ms};
+pub(super) use restart::{LEASED, restart};
 
 /// What a poll must still satisfy once it holds the database.
 pub(crate) struct Admission {

@@ -1,8 +1,8 @@
 //! The clock that pull leases are judged by. Their deadlines are stored as
 //! wall-clock times, but a running controller counts time since boot, which
 //! nobody can set.
-use super::{restart::since_boot_ms, timestamp_ms};
-use crate::queue::now_ms;
+use super::timestamp_ms;
+use crate::{boot_clock::since_boot_ms, queue::now_ms};
 use anyhow::Result;
 use rusqlite::{Transaction, params};
 

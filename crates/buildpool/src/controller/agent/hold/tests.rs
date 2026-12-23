@@ -5,6 +5,7 @@ use std::{collections::VecDeque, future::pending, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    time::Instant,
 };
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -36,6 +37,9 @@ struct Script {
     sent: Mutex<Vec<Duration>>,
     /// Added to the wall clock from this request on, once it is in flight.
     jump: Option<(usize, i64)>,
+    /// How long the machine slept when the wall clock jumped. The jump is the
+    /// net change of the wall clock, and Tokio's clock misses the sleep.
+    slept: Duration,
     /// How long the submitter waits for its job.
     patience: Duration,
     outage: Outage,
@@ -80,12 +84,14 @@ impl Holder for &Script {
 impl Script {
     fn now(&self) -> Moment {
         let elapsed = i64::try_from(self.started.elapsed().as_millis()).unwrap();
-        let jump = match self.jump {
-            Some((renewal, by)) if self.sent.lock().unwrap().len() >= renewal => by,
-            _ => 0,
+        let (jump, slept) = match self.jump {
+            Some((renewal, by)) if self.sent.lock().unwrap().len() >= renewal => {
+                (by, i64::try_from(self.slept.as_millis()).unwrap())
+            }
+            _ => (0, 0),
         };
         Moment {
-            monotonic: Instant::now(),
+            boot_ms: Some(u64::try_from(500_000 + elapsed + slept).unwrap()),
             wall_ms: u64::try_from(1_000_000 + elapsed + jump).unwrap(),
         }
     }
@@ -103,6 +109,7 @@ fn script(replies: &[Reply], last: Reply) -> Script {
         started: Instant::now(),
         sent: Mutex::default(),
         jump: None,
+        slept: Duration::ZERO,
         patience: Duration::MAX,
     }
 }
@@ -184,6 +191,35 @@ async fn a_wall_clock_jump_stops_the_job() {
     }
 }
 
+/// The machine sleeps for a minute and its wall clock is then set back, so that
+/// clock moved by ten seconds only, less than the job may run without a renewal.
+#[tokio::test(start_paused = true)]
+async fn a_wall_clock_set_back_does_not_hide_that_the_machine_slept() {
+    let mut script = script(&[], HELD);
+    let claimed = script.now();
+    script.slept = 60 * SECOND;
+    script.jump = Some((0, 10_000));
+    let stop = CancellationToken::new();
+    let hold = Hold::new(&script, TERMS, claimed, &script.outage);
+    assert!(hold.guard(&stop, async { stop.is_cancelled() }).await);
+}
+
+#[test]
+fn no_lease_is_held_by_a_clock_that_cannot_be_read() {
+    let read = Moment {
+        boot_ms: Some(1),
+        wall_ms: 1,
+    };
+    let unread = Moment {
+        boot_ms: None,
+        ..read
+    };
+    assert_eq!(read.left(LIMIT, read), Some(LIMIT));
+    for (then, now) in [(read, unread), (unread, read), (unread, unread)] {
+        assert_eq!(then.left(LIMIT, now), None);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_outage_does_not_hide_that_the_submitter_left() {
     let mut abandoned = script(&[], DOWN);
@@ -232,9 +268,10 @@ async fn reported(
     let claimed = script.now();
     sleep(age).await;
     script.started = Instant::now();
+    let age = u64::try_from(age.as_millis()).unwrap();
     let claimed = Moment {
-        wall_ms: claimed.wall_ms - u64::try_from(age.as_millis()).unwrap(),
-        ..claimed
+        boot_ms: claimed.boot_ms.map(|boot| boot - age),
+        wall_ms: claimed.wall_ms - age,
     };
     let completion = Completion {
         lease: lease(),
@@ -351,7 +388,7 @@ async fn a_lease_counts_from_before_the_poll_that_got_it() {
             post(async move || {
                 let polls = {
                     let mut seen = seen.lock().unwrap();
-                    seen.push(Instant::now());
+                    seen.push(since_boot_ms().unwrap());
                     seen.len()
                 };
                 if polls > failures {
@@ -380,12 +417,9 @@ async fn a_lease_counts_from_before_the_poll_that_got_it() {
         let arrived = arrived.lock().unwrap();
         assert_eq!(arrived.len(), failures + 1);
         // It counts from the poll that got it, not from one that failed.
-        assert!(claimed.monotonic <= arrived[failures]);
-        assert!(
-            arrived[..failures]
-                .iter()
-                .all(|at| claimed.monotonic >= *at)
-        );
+        let claimed = claimed.boot_ms.unwrap();
+        assert!(claimed <= arrived[failures]);
+        assert!(arrived[..failures].iter().all(|at| claimed >= *at));
     }
 }
 
