@@ -51,12 +51,22 @@ prints one JSON record per event with cursor, attempt, stream and text. Save the
 last cursor and resume with `--after 123`. Omit `--json` to route command output
 to stdout and stderr. Use `--failed` for a failed job's last 40 lines or line
 fragments (up to 1,024 characters each). A completed failure exits 1 and cancellation exits 130.
-The controller stores up to 2 MiB or 8,192 records per attempt. It saves live
-output in batches, up to 250 ms after it arrives. What is left is saved before the
-job ends, also on a cancellation, a timeout or a planned stop. If the controller
-is killed or loses power, output not yet saved is lost, normally at most the last
-batch. When output cannot be saved, for example because the disk is full, it
-stays in memory within the same limits and is tried again after 250 ms, then
+The controller stores up to 2 MiB or 8,192 records of output per attempt. Live
+output stops 64 KiB or four records before that, and a notice says so. When the
+command finishes, with success or not, the end of its output takes the rest, so
+the last lines of a failed job are there. A notice before it says how many bytes
+of stdout or stderr are missing, if any. A cut falls between two lines if it can.
+It can fall inside a line that is longer than 4 KiB or that arrived in pieces.
+Sometimes the live output differs from the job result, for example because Dagger
+lost a piece of it. A notice then says so, and the result is added from the first
+line that differs, but at most its last 64 KiB. Lines that were already shown can
+appear again there. Nothing is added if the live output already ends the same way.
+
+The controller saves live output in batches, up to 250 ms after it arrives. What
+is left is saved before the job ends, also on a cancellation, a timeout or a
+planned stop. If the controller is killed or loses power, output not yet saved is
+lost, normally at most the last batch. When output cannot be saved, for example
+because the disk is full, it stays in memory within the same limits and is tried again after 250 ms, then
 after longer pauses of up to 30 seconds (longer at once if the failed try was
 slow), and once more when the attempt ends. The job is not affected. If live
 telemetry is unavailable, output can arrive at completion. Use the job result for full
@@ -320,10 +330,11 @@ buildpool jobs cancel --pull "$id"     # request cancellation
 
 `logs --pull`, `jobs watch --pull` and `jobs cancel --pull` only work on the
 Mac that submitted the job, with the same `--state-dir` and `BUILDPOOL_SUBMIT_TOKEN`.
-Output is redacted and capped at 2 MiB, as on the controller, and never leaves
-that Mac. Detached and keyed jobs, with their key and local result, are kept for their
-time budget plus 24 hours from submission, after which the key is forgotten. Logs stay in the submitter's state
-directory.
+Output is redacted and limited to the same size and records as on the controller,
+where the end of longer output is kept too, and never leaves that Mac. Detached
+and keyed jobs, with their key and local result, are kept for their time budget
+plus 24 hours from submission, after which the key is forgotten. Logs stay in the
+submitter's state directory.
 
 #### Controller outages
 
