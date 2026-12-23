@@ -66,9 +66,13 @@ elif command == "stop":
     if refused.exists():
         refused.unlink()
         sys.exit(1)
-    if guest() is None:
+    running = guest()
+    if running is None:
         sys.exit(2)
-    os.kill(guest(), signal.SIGINT)
+    try:
+        os.kill(running, signal.SIGINT)
+    except ProcessLookupError:
+        pass  # It ended by itself in the meantime.
     while guest():
         time.sleep(0.02)
 elif command == "delete":

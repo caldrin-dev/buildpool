@@ -306,11 +306,9 @@ engine = "tart://buildpool-golden-gate""#;
 /// A Tart home and a stand-in `tart` binary that accepts every command.
 #[cfg(target_os = "macos")]
 fn tart_host(dir: &Path) -> (PathBuf, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
     let (home, bin) = (dir.join("tart-home"), dir.join("tart"));
     std::fs::create_dir_all(home.join("buildpool-slots")).unwrap();
-    std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fake::script(&bin, "exit 0");
     (home, bin)
 }
 
