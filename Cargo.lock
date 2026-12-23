@@ -695,6 +695,7 @@ dependencies = [
  "ed25519-dalek",
  "futures",
  "http",
+ "http-body",
  "libc",
  "reqwest",
  "rusqlite",
