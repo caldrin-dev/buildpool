@@ -11,6 +11,7 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     thread,
+    time::{Duration, Instant},
 };
 
 /// The SHA-256 hashes of 64 times `a` and 64 times `b`.
@@ -56,6 +57,49 @@ fn engine(socket: &Path) {
     });
 }
 
+/// Starts the controller of the scene in `root` and returns it with the address
+/// of its pull listener. The controller does not tell which port that listener
+/// got, so this chooses one. Another process may take the port first. The
+/// controller then ends, and this chooses again.
+fn serve(root: &Path) -> (Running, SocketAddr) {
+    let log = root.join("controller.log");
+    for _ in 0..5 {
+        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = free.local_addr().unwrap();
+        drop(free);
+        let policy = json!({"listen": address, "workers": [{
+            "name": "studio", "platform": "linux/arm64", "slots": 1,
+            "worker_sha256": WORKER, "submit_sha256": SUBMITTER,
+        }]});
+        fs::write(root.join("policy.json"), policy.to_string()).unwrap();
+        let mut serve = buildpool(root, "controller");
+        serve
+            .env("BUILDPOOL_API_TOKEN", "c".repeat(64))
+            .args(["serve", "--listen", "127.0.0.1:0", "--workspace-root"])
+            .arg(root.join("source"))
+            .arg("--pull-policy")
+            .arg(root.join("policy.json"));
+        let mut controller = Running::start(&mut serve, &log);
+        let started = Instant::now();
+        loop {
+            // Ask first: a controller that has ended has written all it will.
+            let ended = controller.0.try_wait().unwrap().is_some();
+            let told = fs::read_to_string(&log).unwrap();
+            // It says this once both of its listeners are bound.
+            if told.contains("controller listening on") {
+                return (controller, address);
+            }
+            if ended {
+                assert!(told.contains("Address already in use"), "{told}");
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "{told}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    panic!("each port chosen for the pull listener was taken");
+}
+
 /// `buildpool` as one of the three, with its own state directory.
 fn buildpool(root: &Path, state: &str) -> Command {
     let mut command = common::buildpool();
@@ -88,23 +132,7 @@ fn a_submitter_is_told_that_an_agent_with_another_state_directory_took_its_job()
     );
     fs::write(root.join("buildpool.toml"), config).unwrap();
 
-    // The controller does not tell which port it got, so this chooses one.
-    let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let address: SocketAddr = free.local_addr().unwrap();
-    drop(free);
-    let policy = json!({"listen": address, "workers": [{
-        "name": "studio", "platform": "linux/arm64", "slots": 1,
-        "worker_sha256": WORKER, "submit_sha256": SUBMITTER,
-    }]});
-    fs::write(root.join("policy.json"), policy.to_string()).unwrap();
-    let mut serve = buildpool(root, "controller");
-    serve
-        .env("BUILDPOOL_API_TOKEN", "c".repeat(64))
-        .args(["serve", "--listen", "127.0.0.1:0", "--workspace-root"])
-        .arg(root.join("source"))
-        .arg("--pull-policy")
-        .arg(root.join("policy.json"));
-    let _controller = Running::start(&mut serve, &root.join("controller.log"));
+    let (_controller, address) = serve(root);
     let server = format!("http://{address}");
     let mut worker = buildpool(root, "agent");
     worker

@@ -3,10 +3,12 @@ use crate::{controller::Database, egress::JobEgress};
 use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
-use std::{future::pending, io::Read, path::Path, time::Duration};
+use std::{borrow::Cow, future::pending, io::Read, path::Path, time::Duration};
 use tokio::time::{Instant, sleep, timeout};
 
-const LIMIT: usize = 2 * 1024 * 1024;
+mod limit;
+use limit::{END, END_RECORDS, LIMIT, RECORDS, Rest, finished_rows, start};
+
 /// Live output waits this long for more to share its write. Each write to the
 /// controller database is a durable commit on the thread that runs all jobs.
 const BATCH_WINDOW: Duration = Duration::from_millis(250);
@@ -41,6 +43,7 @@ impl LogTarget<'_> {
     /// macOS guest's, within the size limit of captured logs. A macOS guest
     /// is offline, so its output holds no egress credential to redact.
     pub(crate) fn record_finished(self, stdout: &str, stderr: &str) -> Result<()> {
+        let [stdout, stderr] = [stdout, stderr].map(Rest::Next);
         self.append(&finished_rows(stdout, stderr, LIMIT))
     }
 
@@ -61,26 +64,6 @@ impl LogTarget<'_> {
     }
 }
 
-/// Keeps the start of each stream within `limit` bytes in all. Stderr keeps
-/// up to half of the limit however long stdout is, and either stream may use
-/// what the other leaves.
-fn finished_rows(stdout: &str, stderr: &str, limit: usize) -> Vec<(&'static str, String)> {
-    let out = stdout.floor_char_boundary(limit - stderr.len().min(limit / 2));
-    let err = stderr.floor_char_boundary(limit - out);
-    let mut rows: Vec<_> = [(STREAMS[0], &stdout[..out]), (STREAMS[1], &stderr[..err])]
-        .into_iter()
-        .filter(|(_, text)| !text.is_empty())
-        .map(|(stream, text)| (stream, text.to_owned()))
-        .collect();
-    if out < stdout.len() || err < stderr.len() {
-        rows.push((
-            "notice",
-            "Log limit reached. Use the finished job result for full output.\n".into(),
-        ));
-    }
-    rows
-}
-
 struct Capture<'a> {
     target: LogTarget<'a>,
     auth: &'a JobEgress,
@@ -91,9 +74,11 @@ struct Capture<'a> {
     /// Rows for the next write, in the order they arrived.
     batch: Vec<(&'static str, String)>,
     batch_bytes: usize,
+    /// How many more bytes of output the log may hold.
     remaining: usize,
     records: usize,
-    truncated: bool,
+    /// Live output has reached its limit. Only the end is still recorded.
+    full: bool,
 }
 
 impl<'a> Capture<'a> {
@@ -108,7 +93,7 @@ impl<'a> Capture<'a> {
             batch_bytes: 0,
             remaining: LIMIT,
             records: 0,
-            truncated: false,
+            full: false,
         }
     }
 
@@ -117,22 +102,31 @@ impl<'a> Capture<'a> {
         self.batch.push((stream, text));
     }
 
+    /// Records live output, as much of it as the limit allows.
     fn append(&mut self, index: usize, text: &str) {
-        if self.truncated || text.is_empty() {
+        if self.full || text.is_empty() {
             return;
         }
-        if text.len() > self.remaining || self.records >= 8192 {
-            self.truncated = true;
+        let kept = if self.records < RECORDS - END_RECORDS {
+            start(text, self.remaining - END)
+        } else {
+            ""
+        };
+        if !kept.is_empty() {
+            self.remaining -= kept.len();
+            self.records += 1;
+            self.recorded[index].push_str(kept);
+            self.push(STREAMS[index], kept.to_owned());
+        }
+        if kept.len() < text.len() {
+            self.full = true;
             self.push(
                 "notice",
-                "Live log limit reached. Use the finished job result for full output.\n".into(),
+                "Live log limit reached. If the command finishes, the end of its output follows. \
+                 Use the finished job result for full output.\n"
+                    .into(),
             );
-            return;
         }
-        self.remaining -= text.len();
-        self.records += 1;
-        self.recorded[index].push_str(text);
-        self.push(STREAMS[index], text.to_owned());
     }
 
     fn ingest(&mut self, data: &[u8]) -> Result<()> {
@@ -231,7 +225,7 @@ impl<'a> Capture<'a> {
                     }
                     let open = match chunk {
                         Ok(Some(bytes)) => {
-                            self.ingest_chunk(&mut buffer, &bytes).is_ok() && !self.truncated
+                            self.ingest_chunk(&mut buffer, &bytes).is_ok() && !self.full
                         }
                         _ => false,
                     };
@@ -256,24 +250,20 @@ impl<'a> Capture<'a> {
         }
     }
 
-    /// Records what the live stream did not deliver of a finished command.
+    /// Records what the log does not have yet of a finished command. If that
+    /// is more than the limit allows, the end is kept.
     fn finish(&mut self, result: &ExecResult) {
-        for (index, full) in [&result.stdout, &result.stderr].into_iter().enumerate() {
-            if self.truncated {
-                break;
-            }
-            let safe = self.auth.redact(full.clone());
-            if let Some(tail) = safe.strip_prefix(&self.recorded[index]) {
-                self.append(index, tail);
+        let [stdout, stderr] = [&result.stdout, &result.stderr].map(|full| {
+            if self.auth.needs_proxy() {
+                Cow::Owned(self.auth.redact(full.clone()))
             } else {
-                self.push(
-                    "notice",
-                    format!(
-                        "{} stream incomplete. Check the job result.\n",
-                        STREAMS[index]
-                    ),
-                );
+                Cow::Borrowed(full.as_str())
             }
+        });
+        let stdout = Rest::after(&self.recorded[0], &stdout);
+        let stderr = Rest::after(&self.recorded[1], &stderr);
+        for (stream, text) in finished_rows(stdout, stderr, self.remaining) {
+            self.push(stream, text);
         }
     }
 
