@@ -4,9 +4,14 @@ use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use std::{io::Read, path::Path, time::Duration};
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, timeout};
 
 const LIMIT: usize = 2 * 1024 * 1024;
+/// Live output waits this long for more to share its write. Each write to the
+/// controller database is a durable commit on the thread that runs all jobs.
+const BATCH_WINDOW: Duration = Duration::from_millis(250);
+/// A batch this large is written without waiting.
+const BATCH_LIMIT: usize = 256 * 1024;
 const STREAMS: [&str; 2] = ["stdout", "stderr"];
 
 /// Where an attempt's live output is persisted.
@@ -24,6 +29,15 @@ impl LogTarget<'_> {
     /// is offline, so its output holds no egress credential to redact.
     pub(crate) fn record_finished(self, stdout: &str, stderr: &str) -> Result<()> {
         self.append(&finished_rows(stdout, stderr, LIMIT))
+    }
+
+    /// How many bytes of live output to gather before a write. The spool is
+    /// written without a disk flush, so waiting would save nothing.
+    fn batch_limit(self) -> usize {
+        match self {
+            Self::Database(..) => BATCH_LIMIT,
+            Self::Spool(..) => 0,
+        }
     }
 
     fn append(self, rows: &[(&str, String)]) -> Result<()> {
@@ -59,44 +73,58 @@ struct Capture<'a> {
     auth: &'a JobEgress,
     trace: String,
     pending: [String; 2],
-    written: [String; 2],
+    /// The output of each stream that is written or in the batch.
+    recorded: [String; 2],
+    /// Rows for the next write, in the order they arrived.
+    batch: Vec<(&'static str, String)>,
+    batch_bytes: usize,
     remaining: usize,
     records: usize,
     truncated: bool,
 }
 
-impl Capture<'_> {
-    fn append(&mut self, index: usize, text: &str, rows: &mut Vec<(&'static str, String)>) {
+impl<'a> Capture<'a> {
+    fn new(target: LogTarget<'a>, auth: &'a JobEgress, trace: String) -> Self {
+        Self {
+            target,
+            auth,
+            trace,
+            pending: Default::default(),
+            recorded: Default::default(),
+            batch: Vec::new(),
+            batch_bytes: 0,
+            remaining: LIMIT,
+            records: 0,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, stream: &'static str, text: String) {
+        self.batch_bytes += text.len();
+        self.batch.push((stream, text));
+    }
+
+    fn append(&mut self, index: usize, text: &str) {
         if self.truncated || text.is_empty() {
             return;
         }
         if text.len() > self.remaining || self.records >= 8192 {
             self.truncated = true;
-            rows.push((
+            self.push(
                 "notice",
                 "Live log limit reached. Use the finished job result for full output.\n".into(),
-            ));
+            );
             return;
         }
         self.remaining -= text.len();
         self.records += 1;
-        rows.push((STREAMS[index], text.to_owned()));
+        self.recorded[index].push_str(text);
+        self.push(STREAMS[index], text.to_owned());
     }
 
     fn ingest(&mut self, data: &[u8]) -> Result<()> {
-        let budget = (self.remaining, self.records, self.truncated);
-        let result = self.ingest_batch(data);
-        if result.is_err() {
-            // Reception stops on error. Reconcile with the last committed prefix.
-            (self.remaining, self.records, self.truncated) = budget;
-        }
-        result
-    }
-
-    fn ingest_batch(&mut self, data: &[u8]) -> Result<()> {
-        let batch: Value = serde_json::from_slice(data)?;
-        let mut rows = Vec::new();
-        for resource in batch["resourceLogs"].as_array().into_iter().flatten() {
+        let event: Value = serde_json::from_slice(data)?;
+        for resource in event["resourceLogs"].as_array().into_iter().flatten() {
             for scope in resource["scopeLogs"].as_array().into_iter().flatten() {
                 // Dagger also echoes query results in its core scope.
                 if scope["scope"]["name"] != "dagger.io/engine.buildkit" {
@@ -128,63 +156,125 @@ impl Capture<'_> {
                         pending.push_str(text);
                         if let Some(end) = pending.rfind('\n') {
                             let line = self.auth.redact(pending.drain(..=end).collect());
-                            self.append(index, &line, &mut rows);
+                            self.append(index, &line);
                         }
                     } else {
-                        self.append(index, text, &mut rows);
+                        self.append(index, text);
                     }
                 }
-            }
-        }
-        self.target.append(&rows)?;
-        for (stream, text) in rows {
-            if let Some(index) = STREAMS.iter().position(|s| *s == stream) {
-                self.written[index].push_str(&text);
             }
         }
         Ok(())
     }
 
+    /// Takes the events that `bytes` completes. `buffer` keeps the start of
+    /// an unfinished one.
+    fn ingest_chunk(&mut self, buffer: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            ensure!(buffer.len() + part.len() <= LIMIT, "oversized log event");
+            buffer.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                if let Some(data) = buffer.strip_prefix(b"data: ") {
+                    self.ingest(data)?;
+                }
+                buffer.clear();
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the batch. If that fails, the batch stays for the last write.
+    fn flush(&mut self) -> Result<()> {
+        self.target.append(&self.batch)?;
+        self.batch.clear();
+        self.batch_bytes = 0;
+        Ok(())
+    }
+
+    /// Records live output until the stream ends or breaks, the limit is
+    /// reached, or a write fails.
     async fn receive(&mut self, mut response: reqwest::Response) -> Result<()> {
         let mut buffer = Vec::new();
-        while let Some(bytes) = response.chunk().await? {
-            for part in bytes.split_inclusive(|b| *b == b'\n') {
-                ensure!(buffer.len() + part.len() <= LIMIT, "oversized log event");
-                buffer.extend_from_slice(part);
-                if part.ends_with(b"\n") {
-                    if let Some(data) = buffer.strip_prefix(b"data: ") {
-                        self.ingest(data)?;
-                        if self.truncated {
-                            return Ok(());
-                        }
-                    }
-                    buffer.clear();
+        let window = sleep(BATCH_WINDOW);
+        tokio::pin!(window);
+        loop {
+            let chunk = tokio::select! {
+                // The window comes first, so steady output cannot hold it off.
+                biased;
+                () = &mut window, if !self.batch.is_empty() => {
+                    self.flush()?;
+                    continue;
                 }
+                chunk = response.chunk() => chunk,
+            };
+            let Ok(Some(bytes)) = chunk else {
+                return self.flush();
+            };
+            if self.batch.is_empty() {
+                window.as_mut().reset(Instant::now() + BATCH_WINDOW);
+            }
+            if self.ingest_chunk(&mut buffer, &bytes).is_err() || self.truncated {
+                return self.flush();
+            }
+            if self.batch_bytes >= self.target.batch_limit() {
+                self.flush()?;
             }
         }
-        Ok(())
     }
 
-    fn finish(&mut self, result: &ExecResult) -> Result<()> {
-        let mut rows = Vec::new();
+    /// Records what the live stream did not deliver of a finished command.
+    fn finish(&mut self, result: &ExecResult) {
         for (index, full) in [&result.stdout, &result.stderr].into_iter().enumerate() {
             if self.truncated {
                 break;
             }
             let safe = self.auth.redact(full.clone());
-            if let Some(tail) = safe.strip_prefix(&self.written[index]) {
-                self.append(index, tail, &mut rows);
-            } else if !self.truncated {
-                rows.push((
+            if let Some(tail) = safe.strip_prefix(&self.recorded[index]) {
+                self.append(index, tail);
+            } else {
+                self.push(
                     "notice",
                     format!(
                         "{} stream incomplete. Check the job result.\n",
                         STREAMS[index]
                     ),
-                ));
+                );
             }
         }
-        self.target.append(&rows)
+    }
+
+    /// Runs `execution` and records its output, live if there is a `response`.
+    /// Everything recorded is written before this returns or is dropped.
+    async fn follow(
+        mut self,
+        response: Option<reqwest::Response>,
+        execution: impl Future<Output = Result<ExecResult>>,
+    ) -> Result<ExecResult> {
+        let result = if let Some(response) = response {
+            let receive = self.receive(response);
+            tokio::pin!(execution, receive);
+            tokio::select! {
+                result = &mut execution => result,
+                _ = &mut receive => execution.await,
+            }
+        } else {
+            execution.await
+        };
+        if let Ok(output) = &result {
+            self.finish(output);
+        }
+        result
+    }
+}
+
+/// The last write of an attempt, however it ends: a cancellation, a timeout
+/// and a stopping controller drop the capture with the attempt. The job
+/// becomes terminal only after that, and then takes no more output.
+impl Drop for Capture<'_> {
+    fn drop(&mut self) {
+        if self.flush().is_err() {
+            crate::log_line!("buildpool: could not persist live job logs");
+        }
     }
 }
 
@@ -212,16 +302,7 @@ impl Session {
         std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
         let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let trace = format!("00-{}-{}-01", &hex[..32], &hex[32..]);
-        let mut capture = Capture {
-            target,
-            auth: &self.authorization,
-            trace: STANDARD.encode(&bytes[..16]),
-            written: Default::default(),
-            pending: Default::default(),
-            remaining: LIMIT,
-            records: 0,
-            truncated: false,
-        };
+        let capture = Capture::new(target, &self.authorization, STANDARD.encode(&bytes[..16]));
         // Subscribe before executing. A telemetry outage must never cause command replay.
         let stream = timeout(
             Duration::from_secs(2),
@@ -237,81 +318,20 @@ impl Session {
                 .send(),
         )
         .await;
-        let execution = self
-            .client
-            .query_with_trace(query, key, &Value::Null, Some(&trace));
-        let result = match stream {
-            Ok(Ok(response)) if response.status().is_success() => {
-                let receive = capture.receive(response);
-                tokio::pin!(execution, receive);
-                tokio::select! {
-                    value=&mut execution=>value,
-                    _=&mut receive=>execution.await,
-                }
-            }
-            _ => execution.await,
+        let response = match stream {
+            Ok(Ok(response)) if response.status().is_success() => Some(response),
+            _ => None,
         };
-        let result = self.normalize_execution(result, key);
-        if let Ok(output) = &result
-            && capture.finish(output).is_err()
-        {
-            crate::log_line!("buildpool: could not persist live job logs");
-        }
-        result
+        let execution = async {
+            let result = self
+                .client
+                .query_with_trace(query, key, &Value::Null, Some(&trace))
+                .await;
+            self.normalize_execution(result, key)
+        };
+        capture.follow(response, execution).await
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::finished_rows as rows;
-
-    const NOTICE: (&str, &str) = (
-        "notice",
-        "Log limit reached. Use the finished job result for full output.\n",
-    );
-
-    #[test]
-    fn finished_output_is_cut_at_the_limit_and_stderr_keeps_its_share() {
-        assert_eq!(
-            rows("out\n", "", 10),
-            [("stdout", "out\n".to_owned())],
-            "short output is kept whole"
-        );
-        let long = "o".repeat(30);
-        assert_eq!(
-            rows(&long, "err\n", 10),
-            [
-                ("stdout", "o".repeat(6)),
-                ("stderr", "err\n".into()),
-                (NOTICE.0, NOTICE.1.into())
-            ],
-            "oversized stdout is cut, not dropped, and leaves room for stderr"
-        );
-        assert_eq!(
-            rows(&long, &"e".repeat(30), 10),
-            [
-                ("stdout", "o".repeat(5)),
-                ("stderr", "e".repeat(5)),
-                (NOTICE.0, NOTICE.1.into())
-            ]
-        );
-        assert_eq!(
-            rows("o\n", &"e".repeat(30), 10),
-            [
-                ("stdout", "o\n".into()),
-                ("stderr", "e".repeat(8)),
-                (NOTICE.0, NOTICE.1.into())
-            ],
-            "stderr uses what stdout leaves"
-        );
-        // A three-byte character never splits.
-        assert_eq!(
-            rows("aaéé", "", 4),
-            [("stdout", "aaé".into()), (NOTICE.0, NOTICE.1.into())]
-        );
-        assert_eq!(
-            rows("ab€", "", 4),
-            [("stdout", "ab".into()), (NOTICE.0, NOTICE.1.into())]
-        );
-    }
-}
+mod tests;

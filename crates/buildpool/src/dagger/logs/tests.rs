@@ -1,0 +1,374 @@
+use super::{BATCH_LIMIT, BATCH_WINDOW, Capture, LogTarget, finished_rows as rows};
+use crate::{
+    controller::{Database, pull::LocalTicket},
+    dagger::ExecResult,
+    egress::JobEgress,
+};
+use anyhow::{Result, anyhow};
+use axum::body::Bytes;
+use http_body::Frame;
+use serde_json::json;
+use std::{
+    convert::Infallible,
+    future::pending,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::{
+    sync::mpsc,
+    time::{sleep, timeout},
+};
+
+const NOTICE: (&str, &str) = (
+    "notice",
+    "Log limit reached. Use the finished job result for full output.\n",
+);
+const TRACE: &str = "trace";
+const OPEN: JobEgress = JobEgress {
+    run: None,
+    build: None,
+};
+/// Long enough on the paused clock for all other tasks to run.
+const MOMENT: Duration = Duration::from_millis(10);
+
+/// A database with one job, whose log a [`Capture`] writes.
+struct Fixture {
+    db: Database,
+    id: i64,
+    _dir: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(
+            &dir.path().join("db"),
+            r#"default_platform="linux/amd64"
+[[workers]]
+name="engine"
+platform="linux/amd64"
+provider="mac"
+slots=1"#,
+        )
+        .unwrap();
+        let ticket = LocalTicket {
+            handle: "test".into(),
+            digest: "digest".into(),
+            platform: "linux/amd64".into(),
+            wait_ms: 60000,
+            egress: None,
+        };
+        let id = db.submit_local("pull:test", &ticket, None).unwrap();
+        Self { db, id, _dir: dir }
+    }
+
+    fn capture(&self) -> Capture<'_> {
+        let target = LogTarget::Database(&self.db, self.id, 1);
+        Capture::new(target, &OPEN, TRACE.into())
+    }
+
+    /// Every saved row in cursor order.
+    fn saved(&self) -> Vec<(String, String)> {
+        let job = self.db.job(self.id).unwrap().unwrap();
+        let (mut saved, mut cursor) = (Vec::new(), 0);
+        loop {
+            let page = self.db.logs(&job, cursor).unwrap();
+            let Some(last) = page.entries.last() else {
+                assert_eq!(page.complete, job.is_terminal());
+                return saved;
+            };
+            assert!(last.cursor > cursor);
+            cursor = last.cursor;
+            saved.extend(page.entries.into_iter().map(|row| (row.stream, row.text)));
+        }
+    }
+
+    fn execute_batch(&self, sql: &str) {
+        let run = |conn: &rusqlite::Connection| Ok(conn.execute_batch(sql)?);
+        self.db.read(run).unwrap();
+    }
+}
+
+fn stdout(texts: impl IntoIterator<Item = impl Into<String>>) -> Vec<(String, String)> {
+    let texts = texts.into_iter();
+    texts.map(|text| ("stdout".into(), text.into())).collect()
+}
+
+/// The engine's side of a live log stream, without a socket, so that a paused
+/// clock moves only once everything sent is read.
+struct Engine(mpsc::UnboundedSender<Bytes>);
+
+struct Chunks(mpsc::UnboundedReceiver<Bytes>);
+
+impl http_body::Body for Chunks {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let chunk = self.0.poll_recv(cx);
+        chunk.map(|chunk| chunk.map(|bytes| Ok(Frame::data(bytes))))
+    }
+}
+
+impl Engine {
+    fn new() -> (Self, reqwest::Response) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let body = reqwest::Body::wrap(Chunks(receiver));
+        (Self(sender), http::Response::new(body).into())
+    }
+
+    fn prints(&self, text: &str) {
+        let event = json!({"resourceLogs": [{"scopeLogs": [{
+            "scope": {"name": "dagger.io/engine.buildkit"},
+            "logRecords": [{
+                "traceId": TRACE,
+                "attributes": [{"key": "stdio.stream", "value": {"intValue": "1"}}],
+                "body": {"stringValue": text},
+            }],
+        }]}]});
+        self.0.send(format!("data: {event}\n\n").into()).unwrap();
+    }
+}
+
+fn exited(stdout: &str) -> ExecResult {
+    ExecResult {
+        id: String::new(),
+        exit_code: 0,
+        stdout: stdout.into(),
+        stderr: String::new(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_quick_events_share_few_commits_and_keep_their_order() {
+    let fixture = Fixture::new();
+    let (engine, response) = Engine::new();
+    let lines: Vec<_> = (0..100).map(|n| format!("line {n}\n")).collect();
+    // The command prints a line every 10 ms, and each commit shows as a new
+    // number of saved rows before the next line.
+    let mut commits = Vec::new();
+    let execution = async {
+        for line in &lines {
+            engine.prints(line);
+            sleep(MOMENT).await;
+            commits.push(fixture.saved().len());
+        }
+        Ok(exited(&lines.concat()))
+    };
+    let result = fixture.capture().follow(Some(response), execution).await;
+    assert!(result.is_ok());
+    commits.push(fixture.saved().len());
+    commits.dedup();
+    commits.retain(|rows| *rows > 0);
+    assert!(
+        (4..=5).contains(&commits.len()),
+        "one second of output took these commits: {commits:?}"
+    );
+    assert_eq!(fixture.saved(), stdout(&lines));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_single_line_is_saved_within_the_window_while_the_command_runs() {
+    let fixture = Fixture::new();
+    let (engine, response) = Engine::new();
+    let observe = async {
+        for (line, saved) in [("one\n", 1), ("two\n", 2)] {
+            // A quiet spell does not make the next line wait less or longer.
+            sleep(BATCH_WINDOW * 3).await;
+            engine.prints(line);
+            sleep(BATCH_WINDOW - MOMENT).await;
+            assert_eq!(fixture.saved().len(), saved - 1);
+            sleep(MOMENT * 2).await;
+            assert_eq!(fixture.saved().len(), saved);
+        }
+    };
+    tokio::select! {
+        _ = fixture.capture().follow(Some(response), pending()) => panic!("the command ended"),
+        () = observe => {}
+    }
+    assert_eq!(fixture.saved(), stdout(["one\n", "two\n"]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_large_batch_does_not_wait() {
+    let fixture = Fixture::new();
+    let (engine, response) = Engine::new();
+    let half = "x".repeat(BATCH_LIMIT / 2);
+    let observe = async {
+        engine.prints(&half);
+        sleep(MOMENT).await;
+        assert_eq!(fixture.saved(), []);
+        engine.prints(&half);
+        sleep(MOMENT).await;
+        assert_eq!(fixture.saved(), stdout([&half, &half]));
+    };
+    tokio::select! {
+        _ = fixture.capture().follow(Some(response), pending()) => panic!("the command ended"),
+        () = observe => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_spool_of_a_pull_job_is_written_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("logs");
+    let (engine, response) = Engine::new();
+    let capture = Capture::new(LogTarget::Spool(&spool, 1), &OPEN, TRACE.into());
+    let observe = async {
+        engine.prints("one\n");
+        sleep(MOMENT).await;
+        let written = std::fs::read_to_string(&spool).unwrap();
+        assert!(written.contains("one"), "{written}");
+    };
+    tokio::select! {
+        _ = capture.follow(Some(response), pending()) => panic!("the command ended"),
+        () = observe => {}
+    }
+}
+
+/// Runs a command that prints a line and ends as `execution` and `stopped`
+/// say, before the line's window is over. Then the job becomes terminal.
+async fn end(
+    execution: impl Future<Output = Result<ExecResult>>,
+    stopped: impl Future<Output = ()>,
+    shutdown: bool,
+) -> (String, Vec<(String, String)>) {
+    let fixture = Fixture::new();
+    let (engine, response) = Engine::new();
+    engine.prints("last\n");
+    // As the engine does: a stop drops the attempt, and only then the job ends.
+    tokio::select! {
+        biased;
+        () = stopped => {}
+        _ = fixture.capture().follow(Some(response), execution) => {}
+    }
+    let error = Err(anyhow!("no result"));
+    fixture.db.finish(fixture.id, error, shutdown).unwrap();
+    let job = fixture.db.job(fixture.id).unwrap().unwrap();
+    assert!(job.is_terminal());
+    (job.status, fixture.saved())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stopped_attempt_saves_its_last_batch_before_the_job_ends() {
+    // Cancellation, a graceful stop and the execution timeout all drop it.
+    for (shutdown, status) in [(false, "failed"), (true, "interrupted")] {
+        let ended = end(pending(), sleep(MOMENT), shutdown).await;
+        assert_eq!(ended, (status.into(), stdout(["last\n"])));
+    }
+    let fixture = Fixture::new();
+    let (engine, response) = Engine::new();
+    engine.prints("last\n");
+    let attempt = fixture.capture().follow(Some(response), pending());
+    assert!(timeout(MOMENT, attempt).await.is_err());
+    assert_eq!(fixture.saved(), stdout(["last\n"]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_session_saves_its_last_batch_before_the_job_ends() {
+    let lost = async {
+        sleep(MOMENT).await;
+        Err(anyhow!("connection reset"))
+    };
+    let ended = end(lost, pending(), false).await;
+    assert_eq!(ended, ("failed".into(), stdout(["last\n"])));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_command_saves_its_batch_and_the_missing_rest_once() {
+    let finished = async {
+        sleep(MOMENT).await;
+        Ok(exited("last\nunseen\n"))
+    };
+    let (_, saved) = end(finished, pending(), false).await;
+    assert_eq!(saved, stdout(["last\n", "unseen\n"]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_write_is_repeated_with_the_last_one() {
+    let fixture = Fixture::new();
+    let (engine, response) = Engine::new();
+    fixture.execute_batch(
+        "CREATE TRIGGER refuse BEFORE INSERT ON job_logs
+         BEGIN SELECT RAISE(ABORT,'no space left'); END;",
+    );
+    let execution = async {
+        engine.prints("one\n");
+        sleep(BATCH_WINDOW * 2).await;
+        assert_eq!(fixture.saved(), []);
+        fixture.execute_batch("DROP TRIGGER refuse;");
+        Ok(exited("one\ntwo\n"))
+    };
+    let result = fixture.capture().follow(Some(response), execution).await;
+    assert!(result.is_ok());
+    assert_eq!(fixture.saved(), stdout(["one\n", "two\n"]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_record_limit_counts_batched_rows() {
+    let fixture = Fixture::new();
+    let (engine, response) = Engine::new();
+    for _ in 0..8200 {
+        engine.prints("x");
+    }
+    let execution = async {
+        sleep(BATCH_WINDOW * 2).await;
+        Ok(exited(&"x".repeat(8200)))
+    };
+    let result = fixture.capture().follow(Some(response), execution).await;
+    assert!(result.is_ok());
+    let mut saved = fixture.saved();
+    let (stream, text) = saved.pop().unwrap();
+    assert_eq!(stream, "notice");
+    assert!(text.starts_with("Live log limit reached."), "{text}");
+    assert_eq!(saved.len(), 8192);
+}
+
+#[test]
+fn finished_output_is_cut_at_the_limit_and_stderr_keeps_its_share() {
+    assert_eq!(
+        rows("out\n", "", 10),
+        [("stdout", "out\n".to_owned())],
+        "short output is kept whole"
+    );
+    let long = "o".repeat(30);
+    assert_eq!(
+        rows(&long, "err\n", 10),
+        [
+            ("stdout", "o".repeat(6)),
+            ("stderr", "err\n".into()),
+            (NOTICE.0, NOTICE.1.into())
+        ],
+        "oversized stdout is cut, not dropped, and leaves room for stderr"
+    );
+    assert_eq!(
+        rows(&long, &"e".repeat(30), 10),
+        [
+            ("stdout", "o".repeat(5)),
+            ("stderr", "e".repeat(5)),
+            (NOTICE.0, NOTICE.1.into())
+        ]
+    );
+    assert_eq!(
+        rows("o\n", &"e".repeat(30), 10),
+        [
+            ("stdout", "o\n".into()),
+            ("stderr", "e".repeat(8)),
+            (NOTICE.0, NOTICE.1.into())
+        ],
+        "stderr uses what stdout leaves"
+    );
+    // A three-byte character never splits.
+    assert_eq!(
+        rows("aaéé", "", 4),
+        [("stdout", "aaé".into()), (NOTICE.0, NOTICE.1.into())]
+    );
+    assert_eq!(
+        rows("ab€", "", 4),
+        [("stdout", "ab".into()), (NOTICE.0, NOTICE.1.into())]
+    );
+}
