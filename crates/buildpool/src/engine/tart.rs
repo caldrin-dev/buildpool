@@ -409,15 +409,10 @@ mod tests {
     }
 
     /// A stand-in for the `tart` binary that only logs its arguments.
-    fn fake_tart(dir: &Path) -> Result<(PathBuf, PathBuf)> {
-        use std::os::unix::fs::PermissionsExt;
+    fn fake_tart(dir: &Path) -> (PathBuf, PathBuf) {
         let (bin, log) = (dir.join("tart"), dir.join("tart.log"));
-        std::fs::write(
-            &bin,
-            format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display()),
-        )?;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
-        Ok((bin, log))
+        crate::engine::fake::script(&bin, &format!("echo \"$*\" >> '{}'", log.display()));
+        (bin, log)
     }
 
     fn worker() -> Worker {
@@ -508,7 +503,7 @@ mod tests {
     #[test]
     fn a_held_slot_blocks_a_second_run() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let (bin, log) = fake_tart(tmp.path())?;
+        let (bin, log) = fake_tart(tmp.path());
         let worker = worker();
         let host = Host::new(tmp.path().into(), bin.clone());
         assert_eq!(host.slot_hold(&worker, 1)?, Hold::Free, "no lock file yet");
@@ -592,7 +587,7 @@ mod tests {
     #[test]
     fn a_slot_holder_deletes_only_the_clone_recorded_by_its_last_holder() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let (bin, log) = fake_tart(tmp.path())?;
+        let (bin, log) = fake_tart(tmp.path());
         let clone = format!("bp-job-{}", "a".repeat(32));
         let sweep = |recorded: &str| {
             supervisor(
