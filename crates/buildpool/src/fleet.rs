@@ -598,7 +598,7 @@ pub(crate) async fn refresh(
         problems,
         present: present.chain(members).collect(),
     };
-    slots.save_state("aws-inventory.json", &inventory)?;
+    slots.briefly(|| slots.save_state("aws-inventory.json", &inventory))?;
     Ok(inventory)
 }
 

@@ -116,12 +116,17 @@ async fn output_is_read_soon_after_the_start_of_a_lock() {
         engine
     });
     let capture = fixture.capture();
-    tokio::select! {
-        biased;
-        () = sleep(Duration::from_secs(3)) => {}
-        _ = capture.follow(Some(response), pending()) => {}
+    {
+        let follow = capture.follow(Some(response), pending());
+        tokio::pin!(follow);
+        tokio::select! {
+            biased;
+            () = sleep(Duration::from_secs(3)) => {}
+            _ = &mut follow => {}
+        }
+        // Before the stop, so that a late command still prints and only the log lacks its line.
+        command.await.unwrap();
     }
-    command.await.unwrap();
     fixture.ends_after(lock, &stdout(["before the wait\n", "after it\n"]));
 }
 
