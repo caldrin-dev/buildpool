@@ -17,13 +17,8 @@ pub(super) async fn background(state: App) -> Result<()> {
     database
         .drive(move |db| async move {
             let _stop = state.shutdown.clone().drop_guard();
-            let scheduler = async {
-                let result = schedule(state.clone(), &db).await;
-                state.shutdown.cancel();
-                result
-            };
             let (scheduler, (), ()) = tokio::join!(
-                scheduler,
+                schedule(state.clone(), &db),
                 reconcile(state.clone(), &db),
                 observer::collect(state.clone(), &db),
             );
@@ -67,34 +62,46 @@ pub(super) async fn expire_while_stopping(state: &App, stop: &CancellationToken)
     }
 }
 
+/// Runs jobs until the controller stops or an error stops it. After an error the other jobs
+/// still get the same orderly stop. Returns the first error.
 async fn schedule(state: App, database: &Database) -> Result<()> {
     let mut jobs = FuturesUnordered::new();
     let mut tick = tokio::time::interval(TICK);
-    loop {
-        database.expire_pull(SystemClock)?;
-        while !state.shutdown.is_cancelled() {
-            let Some(claim) = claim_with_capacity(&state, database, jobs.len())? else {
-                break;
-            };
-            let token = CancellationToken::new();
-            state
-                .active
-                .lock()
-                .map_err(|_| anyhow::anyhow!("active job map poisoned"))?
-                .insert(claim.id, token.clone());
-            jobs.push(execute(state.clone(), database, claim, token));
-        }
-        tokio::select! {
-            _ = state.shutdown.cancelled() => break,
-            _ = database.notify().notified() => {},
-            _ = tick.tick() => {},
-            Some(result) = jobs.next(), if !jobs.is_empty() => { result?; }
+    let mut outcome = async {
+        loop {
+            database.expire_pull(SystemClock)?;
+            while !state.shutdown.is_cancelled() {
+                let Some(claim) = claim_with_capacity(&state, database, jobs.len())? else {
+                    break;
+                };
+                let token = CancellationToken::new();
+                state
+                    .active
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("active job map poisoned"))?
+                    .insert(claim.id, token.clone());
+                jobs.push(execute(state.clone(), database, claim, token));
+            }
+            tokio::select! {
+                _ = state.shutdown.cancelled() => return Ok(()),
+                _ = database.notify().notified() => {},
+                _ = tick.tick() => {},
+                Some(result) = jobs.next(), if !jobs.is_empty() => { result?; }
+            }
         }
     }
+    .await;
+    if let Err(error) = &outcome {
+        crate::log_line!("buildpool: stopping the controller: {error:#}");
+    }
+    state.shutdown.cancel();
     while let Some(result) = jobs.next().await {
-        result?;
+        if let Err(error) = &result {
+            crate::log_line!("buildpool: ending a job while the controller stops: {error:#}");
+        }
+        outcome = outcome.and(result);
     }
-    Ok(())
+    outcome
 }
 
 /// Runs a claimed job until it ends. When the controller stops, a job that has started nothing
@@ -130,24 +137,29 @@ async fn execute(
         pool.run_ticket(claim.job.job, claim.job.options, &ticket, &cancel, transfer)
             .await
     };
-    let outcome = {
+    let (outcome, requeued) = {
         tokio::pin!(work);
         // The stop comes first: cancelled work records an attempt, and then the job has ended.
         tokio::select! {
             biased;
             _ = state.shutdown.cancelled() => {
-                if database.requeue(id)? {
-                    None
+                let requeued = database
+                    .requeue(id)
+                    .with_context(|| format!("returning job {id} to the queue"));
+                if matches!(requeued, Ok(true)) {
+                    (None, requeued)
                 } else {
                     cancel.cancel();
-                    Some(work.await)
+                    (Some(work.await), requeued)
                 }
             }
-            outcome = &mut work => Some(outcome),
+            outcome = &mut work => (Some(outcome), Ok(false)),
         }
     };
     let finished = match outcome {
-        Some(outcome) => database.finish(id, outcome, state.shutdown.is_cancelled()),
+        Some(outcome) => database
+            .finish(id, outcome, state.shutdown.is_cancelled())
+            .with_context(|| format!("saving how job {id} ended")),
         None => Ok(()),
     };
     state
@@ -155,7 +167,7 @@ async fn execute(
         .lock()
         .map_err(|_| anyhow::anyhow!("active job map poisoned"))?
         .remove(&id);
-    finished
+    requeued.and(finished)
 }
 
 async fn reconcile(state: App, database: &Database) {
