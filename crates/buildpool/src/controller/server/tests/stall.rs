@@ -1,14 +1,15 @@
 //! A stalled database must not stall the async runtime.
 use super::*;
-use std::sync::mpsc;
+use std::sync::{TryLockError, mpsc};
 
 /// Turns a hang into a failure. No test here is about speed, and a busy machine may take many
 /// seconds to schedule a few requests.
 pub(in crate::controller::server) const LIMIT: Duration = Duration::from_secs(30);
 
-/// How long a test may hold the database. It is longer than [`LIMIT`], so a step that waits for
-/// the database fails as such, and not because the database was let go.
-const HOLD: Duration = Duration::from_secs(60);
+/// How long a test may hold the database. It is longer than three waits of [`LIMIT`] one after
+/// the other, so a step that waits for the database fails as such, and not because the database
+/// was let go.
+const HOLD: Duration = Duration::from_secs(120);
 
 /// Hold the connection as a slow statement would. Sending on the returned channel lets go, and
 /// fails if the lock was already given up because nothing got through in time.
@@ -34,6 +35,21 @@ pub(in crate::controller::server) async fn wait_for_work(state: &App, count: usi
     })
     .await
     .expect("database work did not reach the blocking threads");
+}
+
+/// Waits until a change of the capacity holds the limit. While the database is held, the
+/// background work does not get as far as the limit, so nothing else keeps it.
+async fn wait_for_capacity_change(state: &App) {
+    tokio::time::timeout(LIMIT, async {
+        while !matches!(
+            state.max_in_flight.try_lock(),
+            Err(TryLockError::WouldBlock)
+        ) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the capacity change did not reach the blocking threads");
 }
 
 pub(in crate::controller::server) async fn wait_for_idle(state: &App) {
@@ -68,17 +84,21 @@ async fn a_held_database_lock_does_not_stall_a_route_that_needs_no_database() {
     let release = hold_database(&state);
 
     let background = tokio::spawn(background(state.clone()));
-    let requests = [
-        (reqwest::Method::PUT, "/v1/capacity", TOKEN),
-        (reqwest::Method::GET, "/v1/capacity", TOKEN),
-        (reqwest::Method::GET, "/v1/config", TOKEN),
-        (reqwest::Method::GET, "/v1/jobs", TOKEN),
-        (reqwest::Method::GET, "/v1/jobs/1", TOKEN),
-        (reqwest::Method::GET, "/v1/stats", TOKEN),
-        (reqwest::Method::GET, "/v1/maintenance", MAINTENANCE_TOKEN),
+    let change = tokio::spawn(send(reqwest::Method::PUT, "/v1/capacity", TOKEN));
+    // Reading the capacity waits only for a change of it that waits for the database. Sent
+    // together with the change, the read may come first and end at once.
+    wait_for_capacity_change(&state).await;
+    let reads = [
+        ("/v1/capacity", TOKEN),
+        ("/v1/config", TOKEN),
+        ("/v1/jobs", TOKEN),
+        ("/v1/jobs/1", TOKEN),
+        ("/v1/stats", TOKEN),
+        ("/v1/maintenance", MAINTENANCE_TOKEN),
     ]
-    .map(|(method, path, token)| tokio::spawn(send(method, path, token)));
-    wait_for_work(&state, 1 + requests.len()).await;
+    .map(|(path, token)| tokio::spawn(send(reqwest::Method::GET, path, token)));
+    // The background work and the change are the other two.
+    wait_for_work(&state, 2 + reads.len()).await;
 
     let answer = send(reqwest::Method::GET, "/v1/submissions", TOKEN);
     let status = tokio::time::timeout(LIMIT, answer)
@@ -89,7 +109,7 @@ async fn a_held_database_lock_does_not_stall_a_route_that_needs_no_database() {
         .send(())
         .expect("the database lock was released before the route answered");
 
-    for request in requests {
+    for request in [change].into_iter().chain(reads) {
         let status = request.await.unwrap();
         assert!(status.is_success() || status == StatusCode::NOT_FOUND);
     }
