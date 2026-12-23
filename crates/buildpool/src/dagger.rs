@@ -372,6 +372,12 @@ impl Session {
         expected.verify(&reply)
     }
 
+    /// The main client of every session on the engine, with this one.
+    pub(crate) async fn clients(&self) -> Result<Vec<String>> {
+        self.query("{ engine { clients } }", "/engine/clients")
+            .await
+    }
+
     async fn probe(&self, worker: &Worker, command: &[&str]) -> Result<String> {
         let run = tempfile::Builder::new().prefix("isolation-").tempdir()?;
         let nonce = run

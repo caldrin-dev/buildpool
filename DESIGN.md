@@ -58,6 +58,17 @@ admission. The engine and its child processes share one CPU and RAM allocation.
 The initial policy uses fixed CPU sets and a hard memory ceiling. CPU borrowing
 can be added at the worker by adjusting CPU bandwidth as leases change.
 
+A lease can end while the engine still runs the job's command, because an engine
+does not notice at once that a client vanished. An engine that serves one slot
+lists its sessions, so each job asks it (`engine { clients }`) after connecting
+and starts no container until its own session is the only one. That needs no
+guess about how long a lost client lingers. After 2 minutes the job fails as an
+infrastructure error instead of sharing the slot. The engine drops a session
+from the list when it cancels the session's commands, and does not confirm that
+their processes are gone; it kills them at once. A client that comes back after
+the check can open a session again, but its agent stops the job first, as the
+lease is over. Engines that several slots share cannot be checked this way.
+
 The scheduler still accounts for the physical host as one worker, so an idle
 stop or fleet scale-in waits for all slots. Each slot has its own Dagger volume
 and stable source mirror identity. Private writable caches keep their existing

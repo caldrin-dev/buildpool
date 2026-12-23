@@ -247,6 +247,18 @@ time, the job's work may still run there. The agent then reports nothing, and
 the controller interrupts the job and frees the slot when the lease expires,
 within 30 seconds.
 
+If the client of a job vanished, for example because its Mac lost the network,
+the engine may keep running that job's command after the lease has ended. On a
+worker with an engine per slot (`slot_resources`), the next job therefore starts
+nothing until its own session is the only one on the slot's engine. This holds
+for leased and controller-run jobs. The wait takes up to 2 minutes, counts as
+`connection_ms` and `queue_ms` and not against `--timeout`, and ends at once on
+a cancellation. A leased job that still finds an earlier session after that ends
+with outcome `infrastructure-error` and an error naming the slot. A
+controller-run job may give up earlier, when its time to connect is over, and
+tries another slot. A session that you open on such an engine by hand blocks the
+slot in the same way. Slots that share an engine are not checked.
+
 Pull jobs require supported snapshot filters. A foreground job needs its live
 submitter; a detached or keyed job does not.
 Queue and execution budgets are each limited to one day. The serialized
