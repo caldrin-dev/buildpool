@@ -16,7 +16,7 @@ import threading
 import time
 import traceback
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 TART = os.environ.get("BUILDPOOL_TART", "/opt/homebrew/bin/tart")
@@ -179,9 +179,9 @@ def guarded(lock):
     finally:
         os.close(using)
         os.close(alive)
-        # After a full cleanup the guard has nothing to do. Wait for it, so
-        # that the slot is free when this process exits. After a failed one,
-        # leave it to finish the work.
+        # After a full cleanup the guard ends at once. Wait for it, so that it
+        # no longer holds the slot lock when this process exits. After a failed
+        # one, leave it to finish the work.
         if not recorded(lock):
             os.waitpid(guard, 0)
 
@@ -193,19 +193,32 @@ def recover(lock, users):
     process still holds, so it can only be this slot's own guest.
     """
     name = recorded(lock)
-    wait = 0
+    # A name is recorded before any process gets the clone and cleared only once
+    # it is deleted: without one there is nothing to do, and nothing to wait for.
+    if not name:
+        return
+    report(f"the supervisor left clone {name}; stopping and deleting it")
+    wait, failed = 0, False
     # A guest that is still starting cannot be stopped yet, so try again until
     # no process uses the clone.
     while not select.select([users], [], [], wait)[0]:
-        if name:
-            try:
-                sp.run([TART, "stop", name, "--timeout", "10"], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
-                       stderr=sp.DEVNULL, timeout=30, check=False)
-            except (OSError, sp.TimeoutExpired):
-                pass
+        try:
+            code = sp.run([TART, "stop", name, "--timeout", "10"], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
+                          stderr=sp.DEVNULL, timeout=30, check=False).returncode
+            failure = f"exit {code}" if code else None
+        except (OSError, sp.TimeoutExpired) as error:
+            failure = str(error)
+        if failure and not failed:
+            report(f"tart stop {name} failed ({failure}); retrying")
+            failed = True
         wait = 1
-    if name:
-        sweep(lock)
+    sweep(lock)
+
+
+def report(message):
+    # The cleanup must go on even if nobody reads the log any more.
+    with suppress(OSError):
+        print(f"buildpool tart guard: {message}", file=sys.stderr, flush=True)
 
 
 def regular(path):

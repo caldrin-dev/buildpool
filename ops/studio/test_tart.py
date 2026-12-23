@@ -16,7 +16,7 @@ BASE = "buildpool-golden-gate"
 # A clone is a directory under vms, and its running guest a process recorded in
 # it. Files in the Tart home change what the commands do.
 TART = r"""
-import os, signal, sys, time
+import os, signal, subprocess, sys, time
 from pathlib import Path
 home = Path(os.environ["TART_HOME"])
 command, args = sys.argv[1], sys.argv[2:]
@@ -41,6 +41,11 @@ elif command == "run":
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
     shares = [a for a in args if a.startswith("--dir=result:")]
     (vm / "result").write_text(shares[0].split(":", 1)[1])
+    if (home / "linger").exists():
+        # A child that keeps every descriptor the guest was given.
+        child = subprocess.Popen(["/bin/sleep", "60"], close_fds=False, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        (home / "linger-pid").write_text(str(child.pid))
     (vm / "pid.new").write_text(str(os.getpid()))
     (vm / "pid.new").rename(vm / "pid")
     while True:
@@ -94,10 +99,11 @@ class Supervisor(unittest.TestCase):
         (work / "request").write_text(json.dumps(
             {"job": job, "slot": slot, "worktree": "/repo", "scoped": [], "rules": []}))
         # Its own process group, as an agent under launchd has.
-        process = subprocess.Popen(
-            ["/usr/bin/python3", "-I", "-c", SUPERVISOR, BASE, str(work)], stdin=subprocess.PIPE,
-            env={"PATH": "/usr/bin:/bin", "TART_HOME": str(self.home), "BUILDPOOL_TART": str(self.tart)},
-            start_new_session=True)
+        with (self.root / f"stderr{slot}").open("w") as stderr:
+            process = subprocess.Popen(
+                ["/usr/bin/python3", "-I", "-c", SUPERVISOR, BASE, str(work)], stdin=subprocess.PIPE,
+                env={"PATH": "/usr/bin:/bin", "TART_HOME": str(self.home), "BUILDPOOL_TART": str(self.tart)},
+                stderr=stderr, start_new_session=True)
         self.addCleanup(self.end, process)
         return process
 
@@ -156,6 +162,17 @@ class Supervisor(unittest.TestCase):
         lines = (self.home / "log").read_text().splitlines()
         return [line.split()[0] for line in lines if name in line.split()]
 
+    def guard_lines(self, slot=1):
+        lines = (self.root / f"stderr{slot}").read_text().splitlines()
+        return [line for line in lines if line.startswith("buildpool tart guard:")]
+
+    def assert_taken_over(self, name, failure=None):
+        """One line for the takeover, and one for the first stop that failed."""
+        expected = [f"buildpool tart guard: the supervisor left clone {name}; stopping and deleting it"]
+        if failure:
+            expected.append(f"buildpool tart guard: tart stop {name} failed ({failure}); retrying")
+        self.assertEqual(self.guard_lines(), expected)
+
     def assert_clean(self, name):
         self.assertFalse((self.vms / name).exists(), "the clone is deleted")
         self.assertEqual(self.lock().read_text(), "", "no clone is left recorded")
@@ -170,6 +187,8 @@ class Supervisor(unittest.TestCase):
         self.assertFalse(self.alive(guest), "the slot is held until the guest has ended")
         self.assert_clean(name)
         self.assertEqual(self.commands(name)[-3:], ["stop", "get", "delete"])
+        self.assert_taken_over(name)
+        self.assertEqual(self.guard_lines(2), [])
         self.assertTrue(self.alive(neighbour_guest))
         self.assertIsNone(other.poll())
         self.assertNotIn("stop", self.commands(neighbour))
@@ -183,6 +202,7 @@ class Supervisor(unittest.TestCase):
         self.assertFalse(self.alive(guest))
         self.assert_clean(name)
         self.assertEqual(self.commands(name).count("stop"), 2)
+        self.assert_taken_over(name, "exit 1")
 
     def test_the_guard_outlives_the_process_group_of_its_supervisor(self):
         process = self.start()
@@ -199,12 +219,13 @@ class Supervisor(unittest.TestCase):
         name = self.lock().read_text()
         process.kill()
         process.wait()
-        self.wait_for(lambda: "stop" in self.commands(name), "the guard has taken over")
+        self.wait_for(lambda: self.commands(name).count("stop") >= 2, "the guard keeps trying")
         self.assertFalse(self.free(), "the slot is held while the clone is made")
         (self.home / "slow-clone").unlink()
         self.wait_for(self.free, "the slot is free again")
         self.assert_clean(name)
         self.assertNotIn("run", self.commands(name))
+        self.assert_taken_over(name, "exit 2")
 
     def test_an_orderly_end_frees_the_slot_at_exit_without_the_guard(self):
         for ending in ("finished", "cancelled", "terminated"):
@@ -223,6 +244,7 @@ class Supervisor(unittest.TestCase):
                 self.assertFalse(self.alive(guest))
                 self.assert_clean(name)
                 self.assertNotIn("stop", self.commands(name))
+                self.assertEqual(self.guard_lines(), [])
                 self.assertEqual(self.commands(name)[-1], "delete")
                 self.assertEqual(code, 0 if ending == "finished" else 125)
                 if ending == "finished":
@@ -230,6 +252,25 @@ class Supervisor(unittest.TestCase):
                 (self.home / "finish").unlink(missing_ok=True)
                 slot_work.rename(self.root / f"work-{ending}")
                 (self.root / "source1").rmdir()
+
+    def test_a_finished_job_does_not_wait_for_what_the_guest_process_left_behind(self):
+        (self.home / "linger").touch()
+        process = self.start()
+        name, _ = self.busy()
+        left = int((self.home / "linger-pid").read_text())
+
+        def end_it():
+            if self.alive(left):
+                os.kill(left, signal.SIGKILL)
+
+        self.addCleanup(end_it)
+        (self.home / "finish").touch()
+        self.assertEqual(process.wait(timeout=20), 0)
+        self.assertTrue(self.alive(left), "the supervisor did not wait for it to end")
+        self.assertEqual(json.loads((self.root / "work1/reply").read_text())["exit_code"], 7)
+        self.assert_clean(name)
+        self.assertEqual(self.guard_lines(), [])
+        end_it()
 
 
 if __name__ == "__main__":
