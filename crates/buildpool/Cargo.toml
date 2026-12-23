@@ -69,4 +69,5 @@ tokio-util = { version = "0.7", features = ["rt"], optional = true }
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 
 [dev-dependencies]
+http-body = "1"
 tokio = { workspace = true, features = ["test-util"] }
