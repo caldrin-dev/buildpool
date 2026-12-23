@@ -2,6 +2,14 @@
 use super::*;
 use std::sync::mpsc;
 
+/// Turns a hang into a failure. No test here is about speed, and a busy machine may take many
+/// seconds to schedule a few requests.
+pub(in crate::controller::server) const LIMIT: Duration = Duration::from_secs(30);
+
+/// How long a test may hold the database. It is longer than [`LIMIT`], so a step that waits for
+/// the database fails as such, and not because the database was let go.
+const HOLD: Duration = Duration::from_secs(60);
+
 /// Hold the connection as a slow statement would. Sending on the returned channel lets go, and
 /// fails if the lock was already given up because nothing got through in time.
 pub(in crate::controller::server) fn hold_database(state: &App) -> mpsc::Sender<()> {
@@ -11,7 +19,7 @@ pub(in crate::controller::server) fn hold_database(state: &App) -> mpsc::Sender<
     std::thread::spawn(move || {
         database.read(|_| {
             held.send(())?;
-            Ok(released.recv_timeout(Duration::from_secs(10))?)
+            Ok(released.recv_timeout(HOLD)?)
         })
     });
     holding.recv().unwrap();
@@ -19,7 +27,7 @@ pub(in crate::controller::server) fn hold_database(state: &App) -> mpsc::Sender<
 }
 
 pub(in crate::controller::server) async fn wait_for_work(state: &App, count: usize) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(LIMIT, async {
         while state.database.in_flight() < count {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -29,7 +37,7 @@ pub(in crate::controller::server) async fn wait_for_work(state: &App, count: usi
 }
 
 pub(in crate::controller::server) async fn wait_for_idle(state: &App) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(LIMIT, async {
         while state.database.in_flight() > 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -73,7 +81,7 @@ async fn a_held_database_lock_does_not_stall_a_route_that_needs_no_database() {
     wait_for_work(&state, 1 + requests.len()).await;
 
     let answer = send(reqwest::Method::GET, "/v1/submissions", TOKEN);
-    let status = tokio::time::timeout(Duration::from_secs(5), answer)
+    let status = tokio::time::timeout(LIMIT, answer)
         .await
         .expect("a stalled database stalled the runtime");
     assert_eq!(status, StatusCode::OK);

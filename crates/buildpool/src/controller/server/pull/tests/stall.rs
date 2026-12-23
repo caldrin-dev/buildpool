@@ -5,11 +5,9 @@ use super::{
 };
 use crate::controller::server::{
     router,
-    tests::stall::{hold_database, wait_for_idle, wait_for_work},
+    tests::stall::{LIMIT, hold_database, wait_for_idle, wait_for_work},
 };
 use std::{num::NonZeroUsize, time::Duration};
-
-const LIMIT: Duration = Duration::from_secs(5);
 
 pub(super) fn identity(placement: Placement) -> Arc<Identity> {
     let mut identity = policy().workers.remove(0);
