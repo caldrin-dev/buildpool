@@ -4,9 +4,9 @@ import signal
 import subprocess
 
 # The oldest release the pull agents run with. Raise it in the change that makes
-# pull-agent.sh or pull_agents.py need something newer. 0.14.0 is the first with
-# --version: an older binary cannot say which release it is.
-MINIMUM_VERSION = (0, 14, 0)
+# pull-agent.sh or pull_agents.py need something newer. 0.15.0 is the first
+# release with --version: an older one cannot say which release it is.
+MINIMUM_VERSION = (0, 15, 0)
 # `buildpool --version`: the crate version, then the commit when built from a checkout.
 VERSION = re.compile(r"buildpool (\d{1,6})\.(\d{1,6})\.(\d{1,6})(?: \([0-9a-f]+\))?")
 # Seconds that --version may take.
