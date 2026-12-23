@@ -30,7 +30,7 @@ struct Stored {
     text: String,
 }
 
-/// Append one batch with a single write, so a reader sees whole lines only.
+/// Append one batch, whole or not at all if the write fails.
 pub(crate) fn append_log(path: &Path, attempt: u16, rows: &[(&str, String)]) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
@@ -64,7 +64,13 @@ pub(crate) fn append_log(path: &Path, attempt: u16, rows: &[(&str, String)]) -> 
         )?;
         batch.push(b'\n');
     }
-    file.write_all(&batch)?;
+    if let Err(error) = file.write_all(&batch) {
+        // Take back what was written, because the caller writes these rows
+        // again. The cursor of a reader that saw some of them stays valid:
+        // the same bytes return to the same place.
+        file.set_len(length)?;
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -167,6 +173,39 @@ mod tests {
         assert!(rest.complete);
         let unfinished = page(&path, 0, "succeeded".into(), true)?;
         assert!(!unfinished.complete);
+        Ok(())
+    }
+
+    #[test]
+    fn a_batch_written_in_part_is_taken_back_and_not_repeated() -> Result<()> {
+        const CHILD: &str = "BUILDPOOL_TEST_SMALL_LOG";
+        let rows = [
+            ("stdout", "small\n".to_owned()),
+            ("stdout", "x".repeat(64 * 1024)),
+        ];
+        // The child process may not write files as large as the batch.
+        if let Some(path) = std::env::var_os(CHILD) {
+            assert!(append_log(Path::new(&path), 1, &rows).is_err());
+            return Ok(());
+        }
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("logs");
+        append_log(&path, 1, &[("stdout", "before\n".into())])?;
+        let before = std::fs::read(&path)?;
+        let child = std::process::Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 8; exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe()?)
+            .arg("a_batch_written_in_part_is_taken_back_and_not_repeated")
+            .env(CHILD, &path)
+            .output()?;
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{output}");
+        assert!(output.contains("1 passed"), "{output}");
+        assert_eq!(std::fs::read(&path)?, before);
+        append_log(&path, 1, &rows)?;
+        let page = page(&path, 0, "succeeded".into(), true)?;
+        let texts: Vec<_> = page.entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, ["before\n", &rows[0].1, &rows[1].1]);
         Ok(())
     }
 }
