@@ -300,13 +300,18 @@ impl Database {
             else {
                 return Ok((None, false));
             };
-            // A worker whose engine was found dead is the last choice, even
-            // after its cool-down, until a job has worked there again.
+            // A worker found dead is the last choice, even after its cool-down,
+            // until a job has worked there again. So is one that has only slots
+            // left whose own engine was dead or had an earlier session.
             engine_faults::prune(tx, now)?;
             let mut ranked = offers
                 .iter()
                 .filter(|offer| offer.usable())
-                .map(|offer| Ok((engine_faults::suspect(tx, &offer.worker)?, offer)))
+                .map(|offer| {
+                    let name = &offer.worker;
+                    let slot = worker_state::free_slot(tx, name, offer.slots, &[], now)?;
+                    Ok((engine_faults::suspect(tx, name, slot)?, offer))
+                })
                 .collect::<Result<Vec<_>>>()?;
             ranked.sort_by_key(|(suspect, _)| *suspect);
             let mut placement = None;

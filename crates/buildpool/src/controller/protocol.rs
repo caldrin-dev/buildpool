@@ -245,6 +245,11 @@ pub struct WorkerMaintenance {
     /// from a controller older than this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engine_cooldowns: Vec<EngineCooldown>,
+    /// Slots that get no new lease for now, because a pull agent found an
+    /// earlier session on their engine. They have a list of their own because
+    /// v0.14.0 cannot read `engine_cooldowns` with a fault it does not know.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_cooldowns: Vec<EngineCooldown>,
 }
 
 /// How the engine of a leased AWS slot failed the agent that leased it.
@@ -255,6 +260,8 @@ pub enum EngineFault {
     Refused,
     /// Nothing answered. The worker may be dead, or out of the agent's reach.
     Unanswered,
+    /// The engine works, but still ran an earlier session on the slot.
+    Occupied,
 }
 
 #[cfg(feature = "engine")]
@@ -264,11 +271,12 @@ impl EngineFault {
         match self {
             Self::Refused => "refused",
             Self::Unanswered => "unanswered",
+            Self::Occupied => "occupied",
         }
     }
 
     pub(crate) fn parse(name: &str) -> Option<Self> {
-        [Self::Refused, Self::Unanswered]
+        [Self::Refused, Self::Unanswered, Self::Occupied]
             .into_iter()
             .find(|fault| fault.name() == name)
     }

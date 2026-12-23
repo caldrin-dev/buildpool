@@ -11,6 +11,8 @@ use crate::{
 use serde_json::json;
 use std::cell::Cell;
 
+mod occupied;
+
 const CONFIG: &str = "default_platform = 'linux/amd64'
 [[workers]]
 name = 'aws'
@@ -380,6 +382,31 @@ fn a_worker_found_dead_stays_the_last_choice_until_a_job_works_there() {
     assert_eq!(first(after), healthy.worker);
     scene.works(MAC, after + 2, &[&dead]).unwrap();
     assert_eq!(first(after + 4), dead.worker);
+}
+
+#[test]
+fn a_result_on_another_slot_ends_the_last_choice_of_the_worker_but_not_of_the_dead_slot() {
+    let scene = Scene::new();
+    let (dead, healthy) = (worker('a', false), worker('b', false));
+    let offers = [&dead, &healthy];
+    scene.finds(MAC, 0, &dead, REFUSED);
+    let after = 2 + COOLDOWN_S;
+    let got = scene.works(MAC, after, &offers).unwrap();
+    assert_eq!(got.0, healthy.worker);
+    // The host works again, shown by a job on the slot that had no fault.
+    let got = scene.works(MAC, after + 2, &[&dead]).unwrap();
+    assert_eq!(got.1, 2);
+    let busy = scene.lease(MAC, after + 4, &offers).unwrap();
+    let remote = busy.remote.as_ref().unwrap();
+    assert_eq!((&remote.worker, remote.slot), (&dead.worker, 2));
+    // With only the slot in question left there, another worker goes first.
+    let got = scene.works(OTHER, after + 5, &offers).unwrap();
+    assert_eq!(got.0, healthy.worker);
+    // A job that works on that slot too ends it.
+    let got = scene.works(OTHER, after + 7, &[&dead]).unwrap();
+    assert_eq!(got.1, 1);
+    let got = scene.works(OTHER, after + 9, &offers).unwrap();
+    assert_eq!(got, (dead.worker.clone(), 1));
 }
 
 #[test]

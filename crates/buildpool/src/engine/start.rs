@@ -10,7 +10,7 @@
 //!
 //! Only a wait that ran to its end calls an engine dead. A job that fails later
 //! says nothing about its engine: the next job's own wait finds out.
-use crate::{Worker, controller::EngineFault, ended::EngineSilent, engine_probe::probe};
+use crate::{Worker, controller::EngineFault, ended::EngineUnusable, engine_probe::probe};
 use anyhow::{Context, Result};
 use std::time::Duration;
 use tokio::{
@@ -66,7 +66,7 @@ impl Start {
 
     /// Returns once the engine answers: `None` if it did at once, otherwise
     /// the end of the setup time that a cold start may still use. Fails with
-    /// [`EngineSilent`] when the engine stays silent for the whole limit. The
+    /// [`EngineUnusable`] when the engine stays silent for the whole limit. The
     /// last probe starts within the limit or one pause later, and gets its full
     /// time, because it decides what is said about the engine.
     pub(super) async fn answered(&self, worker: &Worker, job: &str) -> Result<Option<Instant>> {
@@ -108,7 +108,7 @@ impl Start {
                      check that worker's bootstrap and Tailscale connection",
                     self.limit
                 );
-                return Err(EngineSilent { fault, detail }.into());
+                return Err(EngineUnusable { fault, detail }.into());
             }
             sleep(self.pause).await;
         }

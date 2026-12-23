@@ -35,28 +35,28 @@ impl fmt::Display for Unclosed {
     }
 }
 
-/// The engine of a leased slot did not answer during the whole setup wait.
+/// The engine of a slot stayed unusable during a job's whole wait for it.
 #[derive(Debug)]
-pub(crate) struct EngineSilent {
+pub(crate) struct EngineUnusable {
     pub fault: EngineFault,
     pub detail: String,
 }
 
-impl fmt::Display for EngineSilent {
+impl fmt::Display for EngineUnusable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.detail)
     }
 }
 
-impl Error for EngineSilent {}
+impl Error for EngineUnusable {}
 
-/// Why a tagged execution error calls the leased engine dead, if it does.
+/// Why a tagged execution error calls the leased engine unusable, if it does.
 pub(crate) fn engine_fault_of(error: &anyhow::Error) -> Option<EngineFault> {
     let ended = error.downcast_ref::<Ended>()?;
     ended
         .error
-        .downcast_ref::<EngineSilent>()
-        .map(|silent| silent.fault)
+        .downcast_ref::<EngineUnusable>()
+        .map(|unusable| unusable.fault)
 }
 
 /// Tag `error` with the way its attempt ended and the timing observed for it.

@@ -18,9 +18,9 @@ pub(crate) fn activity(conn: &Connection, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Lease the first free slot under controller admission rules: gates, drain,
-/// maintenance pause, fleet runtime readiness and engines found dead. A pull
-/// claim passes its job.
+/// Lease a free slot under controller admission rules: gates, drain,
+/// maintenance pause, fleet runtime readiness and engine faults. A pull claim
+/// passes its job.
 pub(crate) fn take_slot(
     tx: &Connection,
     name: &str,
@@ -39,9 +39,7 @@ pub(crate) fn take_slot(
     if blocked || !super::fleet_runtime::eligible(tx, name, fleet)? {
         return Ok(None);
     }
-    let occupied = occupied(tx, name, count, now)?;
-    let Some(slot) = (1..=count).find(|slot| !excluded.contains(slot) && !occupied.contains(slot))
-    else {
+    let Some(slot) = free_slot(tx, name, count, excluded, now)? else {
         return Ok(None);
     };
     tx.execute(
@@ -52,8 +50,24 @@ pub(crate) fn take_slot(
     Ok(Some(slot))
 }
 
+/// The slot of `name` that the next job gets, if one is free: the lowest one
+/// without an engine fault on record, or else the lowest one.
+pub(super) fn free_slot(
+    conn: &Connection,
+    name: &str,
+    count: u16,
+    excluded: &[u16],
+    now: u64,
+) -> Result<Option<u16>> {
+    let occupied = occupied(conn, name, count, now)?;
+    let faulty = engine_faults::slots(conn, name)?;
+    Ok((1..=count)
+        .filter(|slot| !excluded.contains(slot) && !occupied.contains(slot))
+        .min_by_key(|slot| (faulty.contains(slot), *slot)))
+}
+
 /// The first `count` slots that take no new job: leased ones, and those whose
-/// engine was found dead a moment ago.
+/// engine was found unusable a moment ago.
 fn occupied(conn: &Connection, name: &str, count: u16, now: u64) -> Result<HashSet<u16>> {
     let mut slots = conn
         .prepare("SELECT slot FROM leases WHERE worker=?1 AND slot<=?2")?
