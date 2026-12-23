@@ -145,10 +145,13 @@ impl Egress {
 /// An agent clock more than a minute behind the controller's, or ahead of it by
 /// the whole setup time, refuses every grant: it fails closed. The caller
 /// checks again when setup is over. The worker's proxy must then attest the
-/// same key before the job starts.
+/// same key before the job starts. A token that names a worker must name
+/// `instance`, the EC2 instance this agent leased: any other worker's proxy
+/// would refuse it in the middle of the job. Older controllers name none.
 pub(crate) fn accept(
     grant: &EgressGrant,
     pinned: Option<&Pinned>,
+    instance: &str,
     network: &Networks,
     job: &str,
     attempt: u16,
@@ -181,6 +184,10 @@ pub(crate) fn accept(
         ensure!(
             claims.job == job && claims.attempt == u32::from(attempt) && claims.hosts == hosts,
             "egress authorization does not match this job"
+        );
+        ensure!(
+            claims.worker.as_deref().is_none_or(|id| id == instance),
+            "egress authorization is for another worker than the one this job leased"
         );
         ensure!(
             claims.expires_at <= latest,

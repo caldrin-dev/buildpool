@@ -973,8 +973,10 @@ its listener on the Dagger gateway at `10.87.0.1:3128`. Take a worker out
 of the pool before reapplying the bootstrap.
 
 A token for a slot leased to a pull agent names the leased EC2 instance, and
-the proxy of any other worker refuses it with 403. This protection starts on a
-worker only when its bootstrap has been applied with a proxy release that
+the proxy of any other worker refuses it with 403. The pull agent also refuses a
+token that names another instance than the one it leased, so such a job ends as
+an infrastructure error before its command starts. The proxy's protection starts
+on a worker only when its bootstrap has been applied with a proxy release that
 checks the instance. The pinned `v0.2.1` does not: it ignores the instance and
 honours the token on any worker, and `/attest` does not tell the two apart.
 The first release after v0.15.0 checks it, once the bootstrap pins that proxy.

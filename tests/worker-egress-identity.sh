@@ -36,7 +36,7 @@ chmod 0755 "$work/bin/curl"
 
 identity() {
     rm -f "$work/env"
-    TOKEN=$1 INSTANCE=$2 PATH="$work/bin:$PATH" bash "$work/identity" "$work/env" 2>/dev/null
+    TOKEN=$1 INSTANCE=$2 PATH="$work/bin:$PATH" bash "$work/identity" "$work/env" 2>"$work/error"
 }
 for id in i-0123456789abcdef0 i-01234567; do
     identity token== "$id" || fail "The instance ID $id was refused."
@@ -47,6 +47,10 @@ for answers in '|i-0123456789abcdef0' 'token|' 'token|<html>' 'token|i-0123' 'ba
     if identity "${answers%%|*}" "${answers#*|}"; then fail "Metadata was accepted: $answers"; fi
     [[ ! -e "$work/env" ]] || fail "An identity was written from: $answers"
 done
+# A malformed token says why the proxy did not start.
+identity 'bad token' i-01234567 && fail 'A malformed metadata token was accepted.'
+grep -qxF 'the metadata service returned no valid session token' "$work/error" ||
+    fail "A malformed metadata token gave no reason: $(<"$work/error")"
 
 unit=$(written /etc/systemd/system/buildpool-egress.service)
 # `+` runs the script as root. `-` lets it run before the file exists.

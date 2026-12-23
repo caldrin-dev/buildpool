@@ -220,7 +220,8 @@ EOF
 # The proxy honours a leased slot's token only on the instance it names. Its own
 # user cannot reach the metadata service, so root reads the ID at every start,
 # which also keeps an image of this worker from carrying the ID along. If the
-# read fails, the proxy does not start and systemd tries again.
+# read fails, the proxy does not start. At boot and at later restarts systemd
+# tries again; an apply of this bootstrap stops with the error.
 install -d -m 0755 /usr/local/libexec
 cat >/usr/local/libexec/buildpool-egress-worker <<'EOF'
 #!/usr/bin/env bash
@@ -231,7 +232,10 @@ request=(curl --fail --silent --show-error --noproxy '*' --max-time 3
   --retry 4 --retry-all-errors --retry-delay 1)
 token=$("${request[@]}" --request PUT \
   --header 'X-aws-ec2-metadata-token-ttl-seconds: 60' "$metadata/api/token")
-[[ "$token" =~ ^[A-Za-z0-9+/=_.-]+$ ]]
+if [[ ! "$token" =~ ^[A-Za-z0-9+/=_.-]+$ ]]; then
+  echo 'the metadata service returned no valid session token' >&2
+  exit 1
+fi
 instance=$(printf 'header = "X-aws-ec2-metadata-token: %s"\n' "$token" |
   "${request[@]}" --config - "$metadata/meta-data/instance-id")
 if [[ ! "$instance" =~ ^i-([0-9a-f]{8}|[0-9a-f]{17})$ ]]; then
@@ -492,7 +496,8 @@ EOF
 fi
 
 # Docker brings up the bridge as the engine starts. The service retries its
-# bind after reboot, and a bootstrap checks that the proxy is listening.
+# bind after reboot. A bootstrap stops here if the restart fails, such as on a
+# failed metadata read, and then checks that the proxy is listening.
 systemctl enable buildpool-egress.service
 systemctl restart buildpool-egress.service
 curl --fail --silent --show-error --noproxy '*' --retry 12 --retry-all-errors \

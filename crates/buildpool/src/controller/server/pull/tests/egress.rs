@@ -98,8 +98,10 @@ async fn a_leased_aws_slot_carries_egress_signed_for_its_job() {
     let grant = lease.egress.unwrap();
     assert!(grant.run.is_none() && grant.build.is_some());
     let pinned = crate::egress::tests::pinned();
-    let accept =
-        |grant, job: &str| crate::egress::accept(grant, Some(&pinned), &network(), job, 1, TIMEOUT);
+    let accept = |grant, job: &str| {
+        let instance = "i-0123456789abcdef0";
+        crate::egress::accept(grant, Some(&pinned), instance, &network(), job, 1, TIMEOUT)
+    };
     accept(&grant, &job.to_string()).unwrap();
     // The tokens name this job only.
     assert!(accept(&grant, "999").is_err());
@@ -246,7 +248,17 @@ async fn the_largest_two_phase_allowlist_fits_every_pull_body() {
     let lease = worker.poll(&poll()).await.unwrap().unwrap();
     let pinned = crate::egress::tests::pinned();
     let grant = lease.egress.as_ref().unwrap();
-    crate::egress::accept(grant, Some(&pinned), &largest, &job.to_string(), 1, TIMEOUT).unwrap();
+    let (instance, job_id) = ("i-0123456789abcdef0", job.to_string());
+    crate::egress::accept(
+        grant,
+        Some(&pinned),
+        instance,
+        &largest,
+        &job_id,
+        1,
+        TIMEOUT,
+    )
+    .unwrap();
     assert!(worker.renew(&lease).await.unwrap());
     let completion = Completion {
         lease,

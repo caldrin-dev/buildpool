@@ -337,7 +337,14 @@ impl Pool {
         let cold_start = if target.is_some() && slot.worker.engine.is_some() {
             // Refuse egress this agent cannot accept now, not after the wait.
             // It is checked again below, where less of its lifetime is left.
-            self.authorize(granted, job, job_id, attempt, job_timeout)?;
+            self.authorize(
+                granted,
+                &slot.worker.name,
+                job,
+                job_id,
+                attempt,
+                job_timeout,
+            )?;
             self.start.answered(&slot.worker, job_id).await?
         } else {
             None
@@ -384,8 +391,14 @@ impl Pool {
                         }
                     }
                 }
-                let (authorization, attestation) =
-                    self.authorize(granted, job, job_id, attempt, job_timeout)?;
+                let (authorization, attestation) = self.authorize(
+                    granted,
+                    &slot.worker.name,
+                    job,
+                    job_id,
+                    attempt,
+                    job_timeout,
+                )?;
                 let verify_proxy = (storage || authorization.needs_proxy())
                     .then(|| attestation.context("egress signer missing"))
                     .transpose()?;
@@ -438,7 +451,14 @@ impl Pool {
         // The job's own time limit starts now. The session and the checks may
         // have used up the setup time of a grant that was accepted above.
         if granted.is_some() {
-            self.authorize(granted, job, job_id, attempt, job_timeout)?;
+            self.authorize(
+                granted,
+                &slot.worker.name,
+                job,
+                job_id,
+                attempt,
+                job_timeout,
+            )?;
         }
         Ok(Connected {
             session: Some(session),
