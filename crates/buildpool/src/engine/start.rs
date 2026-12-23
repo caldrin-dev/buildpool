@@ -10,9 +10,7 @@
 //!
 //! Only a wait that ran to its end calls an engine dead. A job that fails later
 //! says nothing about its engine: the next job's own wait finds out.
-use crate::{
-    Worker, controller::EngineFault, egress::LEASED_SETUP, ended::EngineSilent, engine_probe::probe,
-};
+use crate::{Worker, controller::EngineFault, ended::EngineSilent, engine_probe::probe};
 use anyhow::{Context, Result};
 use std::time::Duration;
 use tokio::{
@@ -22,10 +20,7 @@ use tokio::{
 
 /// Covers the first boot of a fleet member, whose bootstrap installs and pulls
 /// the engine. An engine silent for longer is taken for dead.
-const LIMIT: Duration = Duration::from_secs(10 * 60);
-// The lease's egress credentials outlast the job's timeout by the setup
-// budget. Leave part of it for the session and network checks after the wait.
-const _: () = assert!(LIMIT.as_secs() + 2 * 60 <= LEASED_SETUP.as_secs());
+pub(super) const LIMIT: Duration = Duration::from_secs(10 * 60);
 
 #[cfg(test)]
 mod tests;

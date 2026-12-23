@@ -30,6 +30,7 @@ mod close;
 pub(crate) mod fake;
 mod inventory;
 mod line;
+mod occupancy;
 mod readiness;
 mod remote;
 mod setup;
@@ -55,6 +56,8 @@ pub struct Pool {
     tart: tart::Host,
     /// How long a leased engine may take to start.
     start: start::Start,
+    /// How long an earlier job may keep a slot's own engine busy.
+    occupancy: occupancy::Occupancy,
     /// How long a job's engine session may take to close.
     closing: close::Closing,
 }

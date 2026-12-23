@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{
     Attempt, Config, Outcome, Timing,
+    boot_clock::since_boot_ms,
     queue::{Request, now_ms},
     slots,
 };
@@ -253,7 +254,7 @@ impl Database {
             [initial_config],
         )?;
         tx.execute("INSERT OR IGNORE INTO config_history(version,toml,created_ms) SELECT version,toml,?1 FROM config WHERE id=1", [timestamp_ms(now_ms())])?;
-        pull::restart(&tx, now_ms(), pull::since_boot_ms()?)?;
+        pull::restart(&tx, now_ms(), since_boot_ms()?)?;
         restart::recover(&tx)?;
         // The prior process ran every other job itself, so those executions are
         // abandoned and their status is uncertain: a trigger makes a paused

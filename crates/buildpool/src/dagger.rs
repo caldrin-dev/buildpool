@@ -254,6 +254,8 @@ impl Session {
             "_EXPERIMENTAL_DAGGER_RUNNER_HOST",
             "DAGGER_SESSION_PORT",
             "DAGGER_SESSION_TOKEN",
+            // Sessions that share an ID are one to an engine that lists them.
+            "DAGGER_SESSION_CLIENT_ID",
             RUN_PROXY_ENV,
         ] {
             command.env_remove(name);
@@ -370,6 +372,12 @@ impl Session {
             .await
             .context("attesting worker egress proxy")?;
         expected.verify(&reply)
+    }
+
+    /// The main client of every session on the engine, with this one.
+    pub(crate) async fn clients(&self) -> Result<Vec<String>> {
+        self.query("{ engine { clients } }", "/engine/clients")
+            .await
     }
 
     async fn probe(&self, worker: &Worker, command: &[&str]) -> Result<String> {

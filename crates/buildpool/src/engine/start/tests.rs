@@ -1,34 +1,20 @@
 use super::*;
 use crate::{
-    Config, ContainerSource, Job, Market, Network, Networks, Outcome, Pool, Provider, RunOptions,
+    Config, Network, Outcome, Pool,
     config::LeasedEgressSettings,
-    controller::StorageResult,
-    egress::{Egress, Pinned},
+    egress::{Egress, LEASED_SETUP, Pinned},
     ended::{Unclosed, engine_fault_of, outcome_of, timing_of},
-    engine::{
-        Placement,
-        fake::{self, Run, engine, session_api},
+    engine::fake::{
+        self, Run, engine,
+        leased::{CONFIG, job, leased},
+        session_api,
     },
-    fleet::Target,
-    queue::Ticket,
-    slots::Slot,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::SigningKey;
-use std::{
-    path::{Path, PathBuf},
-    sync::atomic::Ordering,
-};
+use std::{path::Path, sync::atomic::Ordering};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-
-const CONFIG: &str = "default_platform = 'linux/amd64'
-[[workers]]
-name = 'aws'
-provider = 'aws'
-platform = 'linux/amd64'
-slots = 1
-engine = 'tailscale://tail.ts.net:1234'";
 
 /// A pull agent's pool whose `dagger` records that it ran in `opened`.
 fn pool(dir: &Path, port: u16, limit: Duration) -> Pool {
@@ -38,60 +24,13 @@ fn pool(dir: &Path, port: u16, limit: Duration) -> Pool {
     pool
 }
 
-fn leased(engine: &str) -> (Slot, Target) {
-    let worker = Worker {
-        name: "ec2-i-0123456789abcdef0".into(),
-        provider: Provider::Aws,
-        platform: "linux/amd64".into(),
-        slots: 1.try_into().unwrap(),
-        engine: Some(engine.into()),
-    };
-    let target = Target {
-        id: "i-0123456789abcdef0".into(),
-        market: Market::OnDemand,
-        port: 1234,
-        slot_resources: None,
-        capacity_requested_ms: None,
-        fallback_after_seconds: None,
-        fleet: None,
-    };
-    (Slot::remote(worker, 1), target)
-}
-
-fn job(source: &Path) -> Job {
-    Job {
-        source: source.into(),
-        container: ContainerSource::Image("alpine".into()),
-        argv: vec!["true".into()],
-        env: Default::default(),
-        exclude: vec![],
-        caches: Default::default(),
-        output: None,
-        fresh: false,
-        network: Networks {
-            run: Network::None {},
-            build: Network::None {},
-        },
-    }
-}
-
 async fn execute(
     pool: &Pool,
     dir: &Path,
     engine: &str,
     cancel: &CancellationToken,
-) -> Result<StorageResult> {
-    let (slot, target) = leased(engine);
-    let options = RunOptions::default();
-    let ticket = Ticket::reserved(7, pool.request(&options), dir.join("logs"));
-    let placement = Placement::Remote {
-        slot,
-        worktree: PathBuf::from(dir),
-        target,
-        egress: None,
-    };
-    pool.execute_ticket(job(dir), options, &ticket, cancel, placement)
-        .await
+) -> Result<crate::controller::StorageResult> {
+    fake::leased::execute(pool, dir, leased(engine), cancel).await
 }
 
 #[tokio::test]

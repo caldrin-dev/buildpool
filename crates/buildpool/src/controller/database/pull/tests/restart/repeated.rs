@@ -1,6 +1,7 @@
 //! Controllers that restart again before an agent returns, and clocks that are
 //! set in between.
 use super::*;
+use crate::boot_clock::since_boot_ms;
 
 /// An arbitrary time since boot.
 const BOOT: u64 = 1_000_000;

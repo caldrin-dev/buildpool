@@ -26,6 +26,15 @@ const ADMISSION_WITH_FALLBACK_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a job that does not wait for a slot may take to connect to one.
 const IMMEDIATE_ADMISSION_TIMEOUT: Duration =
     STATIC_CONNECTION_TIMEOUT.saturating_add(NETWORK_ADMISSION_TIMEOUT);
+// Leased egress credentials outlast the job timeout by the setup budget. It must
+// cover every wait of a leased job before its own time starts.
+const _: () = assert!(
+    super::start::LIMIT.as_secs()
+        + MANAGED_CONNECTION_TIMEOUT.as_secs()
+        + super::occupancy::LIMIT.as_secs()
+        + 2 * NETWORK_ADMISSION_TIMEOUT.as_secs()
+        <= crate::egress::LEASED_SETUP.as_secs()
+);
 
 impl Pool {
     /// Looks for a slot. No pull job can start until this returns, so the two
@@ -368,12 +377,20 @@ impl Pool {
             })
             .await
             .context("engine connection timed out")??;
+        // Only a slot with resources of its own has an engine of its own. Its
+        // earlier job must be gone before the checks below start a container.
+        let resources = target.as_ref().and_then(|target| target.slot_resources);
+        if let Some(resources) = resources {
+            timeout(
+                allowed(NETWORK_ADMISSION_TIMEOUT),
+                session.verify_slot_profile(slot.number, resources),
+            )
+            .await
+            .context("the engine did not name its slot in time")??;
+            self.occupancy.ended(&session, &slot, job_id).await?;
+        }
         let checks_start = Instant::now();
         timeout(allowed(NETWORK_ADMISSION_TIMEOUT), async {
-            let resources = target.as_ref().and_then(|target| target.slot_resources);
-            if let Some(resources) = resources {
-                session.verify_slot_profile(slot.number, resources).await?;
-            }
             if readiness.is_none() {
                 session.probe_isolation(&slot.worker, resources).await?;
             }
