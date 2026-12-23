@@ -2,10 +2,10 @@
 //! scaling, idle-stop and fleet replacement see it as a controller-run job.
 use super::{
     Admission, Clock, Database, LocalTicket, Market, Poll, Remote, admission_available, blocked,
-    event, expiry, now_ms, oldest, replay, timestamp_ms,
+    event, expiry, finish_in, maintenance, now_ms, oldest, record, replay, timestamp_ms,
 };
 use crate::{
-    Provider,
+    Outcome, Provider, Timing,
     controller::{
         engine_faults,
         pull::{LEASE_MS, Lease},
@@ -14,7 +14,7 @@ use crate::{
     fleet::Target,
     queue::Request,
 };
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use rusqlite::{Connection, Transaction, params};
 use serde_json::json;
 
@@ -226,6 +226,31 @@ impl Database {
                 egress,
             )))
         })
+    }
+
+    /// Fails a queued ticket that this controller can never lease, such as one
+    /// asking for egress when no signer is left. Returns whether it did. It
+    /// leaves alone a ticket that is no longer queued, and any ticket while
+    /// maintenance pauses admission, when queued jobs outlive their deadline too.
+    pub(crate) fn refuse_pull(&self, id: i64, reason: &str, clock: impl Clock) -> Result<bool> {
+        let refused = self.timed_transaction(clock, |tx, now, _| {
+            let queued: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs JOIN pull_jobs p ON p.job_id=jobs.id
+                 WHERE jobs.id=?1 AND status='queued')",
+                [id],
+                |row| row.get(0),
+            )?;
+            if !queued || maintenance::admission_paused(tx)? {
+                return Ok(false);
+            }
+            record(tx, id, now, Outcome::InfrastructureError, Timing::default())?;
+            finish_in(tx, id, Err(anyhow!("{reason}")), false, now)?;
+            Ok(true)
+        })?;
+        if refused {
+            self.notify().notify_waiters();
+        }
+        Ok(refused)
     }
 
     /// `slots` is the identity's configured agent slots. Every poll records

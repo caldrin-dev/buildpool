@@ -129,12 +129,17 @@ worker with `provider = "aws"` and
 `buildpool-<instance id>.<suffix>` endpoints on the port its slot implies.
 For a job with an egress allowlist, the controller signs that job's hosts
 into the lease with its `[egress]` key; a controller without one refuses
-the ticket. The agent's config pins the controller's public key in
+the ticket, and fails one that is already queued at the agent's next poll.
+The agent's config pins the controller's public key in
 `[leased_egress] public_key` (standard base64 Ed25519; `proxy` defaults to
 `http://10.87.0.1:3128`). Without it the agent refuses such jobs. The agent
 checks the tokens against its own job and its pins, and requires the
-worker's proxy to attest the pinned key. An agent clock more than a minute
-behind the controller's refuses every grant. An interruption notice fails the
+worker's proxy to attest the pinned key. Keep the agent's clock synchronized.
+A lease allows 15 minutes of setup, such as a cold engine start, before the
+job's own time limit begins. An agent clock that runs ahead of the
+controller's loses its lead from those 15 minutes, so at 5 minutes ahead 10
+are left, and at 15 minutes or more ahead the agent refuses every grant. So
+does a clock more than a minute behind. An interruption notice fails the
 next renewal. Identities default to `"local"`. Remove AWS identities before
 rolling a controller back to 0.11.0, which rejects them. See
 [AWS-backed pull leases](docs/plans/2026-12-18-aws-pull-leases.md).

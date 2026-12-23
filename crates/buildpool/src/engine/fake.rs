@@ -87,8 +87,8 @@ fn answered(query: &str, exit: u8) -> Value {
     )
 }
 
-/// A Dagger session API whose isolation probe finds every route rejected, and
-/// on which a job goes as `run` says.
+/// A Dagger session API whose isolation probe finds every route rejected, whose
+/// egress proxy trusts the test signing key, and on which a job goes as `run` says.
 pub(crate) async fn session_api(run: Run) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -99,8 +99,13 @@ pub(crate) async fn session_api(run: Run) -> u16 {
             let data = if query == "{ defaultPlatform }" {
                 json!({"defaultPlatform": "linux/amd64"})
             } else if query.contains("BUILDPOOL_ISOLATION_PROBE") {
-                let stdout = "internet=rejected\nengine=rejected\nssh=rejected\n\
-                              metadata=rejected\ndns=rejected\n";
+                let stdout = if query.contains("/attest") {
+                    crate::egress::tests::fingerprint()
+                } else {
+                    "internet=rejected\nengine=rejected\nssh=rejected\n\
+                     metadata=rejected\ndns=rejected\n"
+                        .into()
+                };
                 let exec = json!({"id": "x", "exitCode": 0, "stdout": stdout, "stderr": ""});
                 json!({"container": {"from": {"withEnvVariable": {"withExec": exec}}}})
             } else {

@@ -373,6 +373,11 @@ impl Pool {
         })
         .await
         .context("worker network admission timed out")??;
+        // The job's own time limit starts now. The session and the checks may
+        // have used up the setup time of a grant that was accepted above.
+        if granted.is_some() {
+            self.authorize(granted, job, job_id, attempt, job_timeout)?;
+        }
         Ok(Connected {
             session: Some(session),
             _tunnel: tunnel,

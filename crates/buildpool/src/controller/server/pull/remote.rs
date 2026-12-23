@@ -28,16 +28,24 @@ pub(super) fn claim(
     // The oldest ticket's own market and age decide the offers, so a ticket
     // that waited past a fleet's fallback delay is offered On-Demand capacity.
     // The claim takes only that ticket. A replayed poll needs no capacity, and
-    // a stopping controller answers no other. A ticket asking for egress stays
-    // queued while this controller has no signer, rather than holding a slot it
-    // cannot authorize.
-    let waiting = if app.shutdown.is_cancelled() {
-        None
-    } else {
+    // a stopping controller answers no other. A ticket asking for egress fails
+    // at once while this controller has no signer, as its submission would now.
+    // Left queued, it would hold back younger tickets, count as AWS demand, and
+    // block the configuration change that restores the signer.
+    let waiting = loop {
+        if app.shutdown.is_cancelled() {
+            break None;
+        }
         match database.pull_waiting(worker, &poll.platform)? {
-            Some((_, _, true)) if pool.egress().is_none() => None,
-            Some((job, request, _)) => Some((job, pool.pull_offers(&request)?)),
-            None => None,
+            Some((job, _, true)) if pool.egress().is_none() => {
+                let reason = "this controller has no egress signing key for jobs that allow hosts";
+                if !database.refuse_pull(job, reason, SystemClock)? {
+                    break None;
+                }
+                crate::log_line!("buildpool: job {job}: {reason}");
+            }
+            Some((job, request, _)) => break Some((job, pool.pull_offers(&request)?)),
+            None => break None,
         }
     };
     let mut lease = {
