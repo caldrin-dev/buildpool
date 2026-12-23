@@ -24,6 +24,8 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+mod locked;
+
 const TRACE: &str = "trace";
 const OPEN: JobEgress = JobEgress {
     run: None,

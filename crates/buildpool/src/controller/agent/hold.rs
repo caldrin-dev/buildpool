@@ -6,7 +6,7 @@
 //! answer never makes the lease look longer than it is, and stops
 //! `Terms::margin` earlier.
 use super::super::pull::{
-    Completion, LEASE_MS, Lease, Poll, PullClient, REQUEST_LIMIT, denied, unanswered,
+    Completion, LEASE_MS, Lease, Poll, PullClient, REQUEST_LIMIT, denied, unanswered, unavailable,
 };
 use super::{link::LONGEST_PAUSE, outage::Outage, pause};
 use crate::{boot_clock::since_boot_ms, engine::SESSION_STOP, queue::now_ms};
@@ -189,6 +189,14 @@ impl<'a, H: Holder> Hold<'a, H> {
         *self.renewed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The controller accepted a renewal that was about to be sent at `sent`.
+    fn accepted(&self, sent: Moment) {
+        let mut renewed = self.renewed.lock().unwrap_or_else(PoisonError::into_inner);
+        if sent.boot_ms > renewed.boot_ms {
+            *renewed = sent;
+        }
+    }
+
     fn left(&self) -> Option<Duration> {
         self.renewed().left(self.terms.limit(), self.holder.now())
     }
@@ -218,10 +226,7 @@ impl<'a, H: Holder> Hold<'a, H> {
             match answer {
                 // An answer that took until after the deadline is too late.
                 Ok(Ok(true)) if self.valid() => {
-                    let mut renewed = self.renewed.lock().unwrap_or_else(PoisonError::into_inner);
-                    if sent.boot_ms > renewed.boot_ms {
-                        *renewed = sent;
-                    }
+                    self.accepted(sent);
                     return true;
                 }
                 Ok(Err(error)) if !unanswered(&error) => {
@@ -281,6 +286,12 @@ impl<'a, H: Holder> Hold<'a, H> {
     /// only once if that time is over or the agent is stopping. The controller
     /// ends a job it never hears about when the lease expires. This fails only
     /// if the controller denies the agent's credential.
+    ///
+    /// A controller whose database is locked replies that it cannot save the
+    /// end now, but it still accepts renewals. The lease is renewed for as long
+    /// as it does. The slot loses nothing by that, because such a controller
+    /// leases nothing either. No other failure keeps the lease alive, so a
+    /// report that the controller can never save does not hold the slot.
     pub(super) async fn complete(
         &self,
         completion: &Completion,
@@ -297,8 +308,17 @@ impl<'a, H: Holder> Hold<'a, H> {
                 Err(error) if denied(&error) => return Err(error),
                 Err(error) => error,
             };
-            let passed = self.renewed().elapsed(self.holder.now());
-            let left = self.terms.lease.saturating_sub(passed);
+            let passed = || self.renewed().elapsed(self.holder.now());
+            if unavailable(&error) && passed() >= self.terms.renewal {
+                let sent = self.holder.now();
+                // Any other answer leaves the lease as it is. The next report
+                // finds out what became of it. No answer is logged here: this
+                // is still the outage that the report was logged for.
+                if let Some(Ok(true)) = stopping.run_until_cancelled(self.holder.renew()).await {
+                    self.accepted(sent);
+                }
+            }
+            let left = self.terms.lease.saturating_sub(passed());
             let last = left.is_zero() || stopping.is_cancelled();
             if !unanswered(&error) || (repeated && last) {
                 crate::log_line!("buildpool: could not report the end of job {id}: {error:#}");
