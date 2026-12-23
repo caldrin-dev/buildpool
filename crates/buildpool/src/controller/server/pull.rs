@@ -1,11 +1,10 @@
-use super::{ApiError, ApiResult, App, authentication_required, not_found, unavailable};
+use super::{ApiError, ApiResult, App, StateData, authentication_required, not_found, unavailable};
 use crate::{
     config::valid_name,
     controller::{
-        Admission, EngineFault,
+        Admission, EngineFault, SystemClock,
         pull::{Completion, Lease, LocalTicket, Poll, identifier},
     },
-    queue::now_ms,
 };
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
@@ -18,7 +17,12 @@ use axum::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, net::SocketAddr, num::NonZeroU16, sync::Arc};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    num::{NonZeroU16, NonZeroUsize},
+    sync::Arc,
+};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -360,6 +364,17 @@ async fn cancel(
     )))
 }
 
+/// `limit` is the locked `max_in_flight`. Hold it until the claim is over: an
+/// earlier try of the same poll has then either leased its job, or sees the
+/// stop and leases none.
+fn admission(app: &StateData, limit: &NonZeroUsize, caller_gone: CancellationToken) -> Admission {
+    Admission {
+        limit: limit.get(),
+        stopping: app.shutdown.is_cancelled(),
+        caller_gone,
+    }
+}
+
 async fn poll(
     State(app): State<App>,
     Extension(id): Principal,
@@ -391,14 +406,13 @@ async fn poll(
     app.database
         .run(move |db| {
             let limit = state.max_in_flight.lock().map_err(|_| unavailable())?;
-            if state.shutdown.is_cancelled() {
-                return Ok(Json(None));
-            }
-            let admission = Admission {
-                limit: limit.get(),
-                caller_gone,
-            };
-            Ok(Json(db.claim_pull(&id.name, &poll, admission, now_ms)?))
+            let admission = admission(&state, &limit, caller_gone);
+            Ok(Json(db.claim_pull(
+                &id.name,
+                &poll,
+                admission,
+                SystemClock,
+            )?))
         })
         .await
 }
@@ -412,7 +426,7 @@ async fn renew(
     id.lease(&lease)?;
     Ok(Json(
         app.database
-            .run(move |db| db.renew_pull(&id.name, &lease, now_ms))
+            .run(move |db| db.renew_pull(&id.name, &lease, SystemClock))
             .await?,
     ))
 }
@@ -434,7 +448,7 @@ async fn complete(
     completion.engine = query.engine.as_deref().and_then(EngineFault::parse);
     Ok(Json(
         app.database
-            .run(move |db| db.complete_pull(&id.name, &completion, now_ms))
+            .run(move |db| db.complete_pull(&id.name, &completion, SystemClock))
             .await?,
     ))
 }

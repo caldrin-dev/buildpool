@@ -139,6 +139,56 @@ async fn a_stopping_controller_still_ends_expired_leases() {
 }
 
 #[tokio::test]
+async fn a_stopping_controller_answers_a_repeated_poll_with_its_lease_and_credentials() {
+    for placement in [Placement::Local, Placement::Aws] {
+        let aws = placement == Placement::Aws;
+        let (dir, keys) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let app = egress::signing_state(dir.path(), &keys);
+        *app.max_in_flight.lock().unwrap() = NonZeroUsize::new(8).unwrap();
+        let db = app.database.direct();
+        let submit = |handle: &str| {
+            let ticket = LocalTicket {
+                egress: egress::ticket().egress.filter(|_| aws),
+                ..ticket(handle)
+            };
+            let market = aws.then_some(crate::Market::OnDemand);
+            db.submit_local("pull:studio", &ticket, market).unwrap()
+        };
+        let lost = Poll {
+            remote: aws,
+            ..poll("3")
+        };
+        let job = submit("1");
+        let open = Admission::open(8);
+        // The controller has no AWS capacity to offer, so claim as if it had.
+        let lease = if aws {
+            let offers = [egress::offer()];
+            db.claim_remote_pull("pull:studio", 3, &lost, open, Some((job, &offers)), now_ms)
+        } else {
+            db.claim_pull("pull:studio", &lost, open, now_ms)
+        };
+        let lease = lease.unwrap().unwrap();
+        let queued = submit("5");
+
+        app.shutdown.cancel();
+        let agent = stall::identity(placement);
+        let repeated = stall::answer(&app, agent.clone(), lost).await.unwrap();
+        assert_eq!((repeated.job_id, &repeated.token), (job, &lease.token));
+        assert_eq!(repeated.remote, lease.remote);
+        assert_eq!(repeated.egress.is_some(), aws);
+        assert!(db.renew_pull("pull:studio", &repeated, now_ms).unwrap());
+
+        let new = Poll {
+            remote: aws,
+            slot: 2,
+            ..poll("6")
+        };
+        assert!(stall::answer(&app, agent, new).await.is_none());
+        assert_eq!(stall::status(&app, queued), "queued");
+    }
+}
+
+#[tokio::test]
 async fn a_lease_is_renewed_while_the_controller_stops_and_by_its_successor() {
     let dir = tempfile::tempdir().unwrap();
     let (url, admin, token, stop, controller) = start(dir.path()).await;
@@ -157,6 +207,9 @@ async fn a_lease_is_renewed_while_the_controller_stops_and_by_its_successor() {
         "a submitter sees its job go on"
     );
     submitter.submit(&ticket("5")).await.unwrap();
+    // The agent that lost the answer to its poll still gets it.
+    let repeated = worker.poll(&poll("3")).await.unwrap();
+    assert_eq!(repeated.as_ref(), Some(&lease));
     assert!(worker.poll(&poll("6")).await.unwrap().is_none());
     held.write_all(b"{}").await.unwrap();
     timeout(LIMIT, controller).await.unwrap().unwrap().unwrap();
@@ -164,6 +217,8 @@ async fn a_lease_is_renewed_while_the_controller_stops_and_by_its_successor() {
 
     let (url, _, _, stop, controller) = start(dir.path()).await;
     let (worker, submitter) = (client(&url, "a"), client(&url, "b"));
+    let recovered = worker.poll(&poll("3")).await.unwrap();
+    assert_eq!(recovered.as_ref(), Some(&lease));
     assert!(worker.renew(&lease).await.unwrap());
     // Another agent process cannot take the slot from the running job.
     assert!(worker.poll(&poll("7")).await.unwrap().is_none());

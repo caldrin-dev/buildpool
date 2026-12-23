@@ -8,7 +8,7 @@ const STEP: u64 = 3_600_000;
 const NOT_RENEWED: &str = "worker lease expired: not renewed since the controller restarted";
 
 /// What a controller does to the database when it starts at these times.
-fn start(db: &Database, now: u64, boot: u64) {
+pub(super) fn start(db: &Database, now: u64, boot: u64) {
     db.transaction(|tx| crate::controller::database::pull::restart(tx, now, boot))
         .unwrap();
 }
@@ -77,6 +77,8 @@ fn a_restart_after_the_whole_period_frees_the_slot_at_once() {
         start(&db, later, BOOT + LEASE_MS);
         assert!(!db.renew_pull(WORKER, &lease, || later).unwrap());
         db.expire_pull(|| later).unwrap();
+        let job = db.job(id).unwrap().unwrap();
+        assert_eq!(job.error.as_deref(), Some(NOT_RENEWED));
         assert_eq!(status(&db, id), "interrupted", "{place:?}");
         assert!(claim(&db, place, 2, now_ms()).is_some(), "{place:?}");
     }
@@ -189,6 +191,8 @@ fn a_fenced_lease_is_over_whatever_the_clock_says() {
     let dir = tempfile::tempdir().unwrap();
     let now = now_ms();
     let (db, id, lease) = leased(dir.path(), Aws, now);
+    // Not this machine's own time since boot, which may be shorter than the step.
+    start(&db, now, BOOT + STEP);
     db.fence_departed_pull(&[]).unwrap();
     assert!(!db.renew_pull(WORKER, &lease, || now - STEP).unwrap());
     db.expire_pull(|| now - STEP).unwrap();
