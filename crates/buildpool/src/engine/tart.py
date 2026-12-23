@@ -152,8 +152,9 @@ def discard(name):
         return
     deleted = sp.run([TART, "delete", name], stdin=sp.DEVNULL, capture_output=True,
                      timeout=30, check=False)
-    # Exit 2 is Tart's "does not exist". With the directory still there, Tart no
-    # longer sees a VM in it, as after an interrupted delete, and never will.
+    # Exit 2 is Tart's "does not exist". With the directory still there, Tart could
+    # not open a VM in it, as after an interrupted delete. The slot lock and the
+    # name, unique to one run, make it safe to remove.
     if deleted.returncode == 2 and present(clone):
         shutil.rmtree(clone)
     if present(clone):
@@ -294,7 +295,8 @@ def supervise(base, work, request, lock, using):
         # Record the clone before creating it, so that if this supervisor is
         # killed the guard, or else the slot's next holder, deletes it.
         record(lock, name)
-        tart("clone", base, name, pass_fds=(using,))
+        # The lock too: a clone that outlives every other process stays recorded.
+        tart("clone", base, name, pass_fds=(lock, using))
         # Tart inherits the slot lock: the slot stays held while the VM runs,
         # even if this supervisor and its guard die first.
         vm = sp.Popen([TART, "run", name, "--no-graphics", "--no-audio", "--no-clipboard",
