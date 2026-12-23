@@ -123,14 +123,8 @@ async fn a_claim_without_a_signer_fails_its_job_instead_of_every_poll() {
         .direct()
         .submit_local("pull:studio", &ticket(), Some(crate::Market::OnDemand))
         .unwrap();
-    // Declined before claiming: the ticket stays queued.
-    assert!(worker.poll(&poll()).await.unwrap().is_none());
-    assert_eq!(
-        app.database.direct().job(job).unwrap().unwrap().status,
-        "queued"
-    );
-    // A claim made anyway, as by a replay after a config replace, fails the
-    // job and frees its slots; later polls answer normally.
+    // Claimed before the signer was removed: the replay fails the job and
+    // frees its slots; later polls answer normally.
     app.database
         .direct()
         .claim_remote_pull(
@@ -148,6 +142,58 @@ async fn a_claim_without_a_signer_fails_its_job_instead_of_every_poll() {
     let view = app.database.direct().job(job).unwrap().unwrap();
     assert_eq!(view.status, "failed");
     assert!(view.error.unwrap().contains("egress"));
+    app.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn queued_egress_tickets_fail_without_a_signer_and_free_younger_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = test_state(dir.path());
+    let (worker, submitter) = serve_identity(&app, Placement::Aws).await;
+    let db = app.database.direct();
+    // Queued before the signer was removed, so the listener's 422 never ran.
+    let queue = |handle: &str| {
+        let ticket = LocalTicket {
+            handle: handle.repeat(64),
+            ..ticket()
+        };
+        db.submit_local("pull:studio", &ticket, Some(crate::Market::OnDemand))
+            .unwrap()
+    };
+    let refused = [queue("5"), queue("6")];
+    let plain = LocalTicket {
+        egress: None,
+        ..ticket()
+    };
+    let younger = submitter.submit(&plain).await.unwrap();
+    let oldest = || {
+        let waiting = db.pull_waiting("pull:studio", "linux/arm64").unwrap();
+        waiting.map(|(job, ..)| job)
+    };
+
+    // A maintenance pause keeps every queued ticket, as it does past a deadline.
+    let generation = std::num::NonZeroU32::new(1).unwrap();
+    db.change_maintenance(generation, true, now_ms()).unwrap();
+    assert!(worker.poll(&poll()).await.unwrap().is_none());
+    assert_eq!(oldest(), Some(refused[0]));
+    db.change_maintenance(generation, false, now_ms()).unwrap();
+
+    // One poll fails them both and leaves only the younger ticket as demand.
+    assert!(worker.poll(&poll()).await.unwrap().is_none());
+    for job in refused {
+        let view = db.job(job).unwrap().unwrap();
+        assert_eq!(view.status, "failed");
+        assert!(view.error.unwrap().contains("no egress signing key"));
+        let attempts = db.attempts(job).unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].outcome, crate::Outcome::InfrastructureError);
+        assert_eq!(attempts[0].worker, None);
+    }
+    assert_eq!(db.job(younger).unwrap().unwrap().status, "queued");
+    assert_eq!(oldest(), Some(younger));
+    assert_eq!(db.pending().unwrap().len(), 1);
+    // A job that has ended is not refused again.
+    assert!(!db.refuse_pull(refused[0], "again", now_ms).unwrap());
     app.shutdown.cancel();
 }
 

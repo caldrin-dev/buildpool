@@ -274,6 +274,52 @@ async fn a_job_cancelled_before_connecting_reports_no_connection_time() {
 }
 
 #[tokio::test]
+async fn a_grant_that_setup_outlasts_is_refused_before_the_job_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let signer = Egress::load(crate::egress::tests::fixture(dir.path())).unwrap();
+    let api = session_api(Run::Fails).await;
+    let mut pool = pool(dir.path(), api, Duration::from_secs(60));
+    pool.leased_egress = Some(crate::egress::tests::pinned());
+    let mut allowing = job(dir.path());
+    allowing.network.run = Network::Allow {
+        hosts: vec!["example.com".into()],
+    };
+    let asked = Duration::from_secs(60);
+    let request = crate::egress::request(&allowing.network, asked)
+        .unwrap()
+        .unwrap();
+    // The refused first connection makes this a cold start, so the slow session
+    // below may take the rest of the minute.
+    let connect = async |timeout: Duration, grant| {
+        let (url, _) = engine(1).await;
+        let (slot, target) = leased(&url);
+        let granted = (timeout, false, Some(grant));
+        pool.connect(slot, Some(target), &allowing, "7", 1, granted)
+            .await
+    };
+    let grant = signer.grant(&request, 7).unwrap();
+    let ready = connect(asked, &grant).await.unwrap();
+    assert!(ready.session.is_some());
+
+    // The setup time that the grant leaves for this timeout ends after three
+    // seconds, and the session opens only later. On a machine so slow that they
+    // pass before the session is asked for, an earlier check refuses the same.
+    let left = 3;
+    let dagger = dir.path().join("dagger");
+    let script = std::fs::read_to_string(&dagger).unwrap();
+    let grant = signer.grant(&request, 7).unwrap();
+    let over = crate::egress_token::unix_now().unwrap().as_secs() + left + 1;
+    let wait = format!("#!/bin/sh\nwhile [ \"$(date +%s)\" -le {over} ]; do sleep 0.1; done\n");
+    std::fs::write(&dagger, script.replacen("#!/bin/sh\n", &wait, 1)).unwrap();
+    let timeout = asked + LEASED_SETUP - Duration::from_secs(left);
+    let error = connect(timeout, &grant).await.err().unwrap();
+    assert!(
+        format!("{error:#}").contains("would lapse before this job's timeout"),
+        "{error:#}"
+    );
+}
+
+#[tokio::test]
 async fn a_grant_the_agent_cannot_accept_is_refused_before_the_wait() {
     let dir = tempfile::tempdir().unwrap();
     let signer = Egress::load(crate::egress::tests::fixture(dir.path())).unwrap();

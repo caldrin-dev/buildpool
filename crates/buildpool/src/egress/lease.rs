@@ -26,10 +26,12 @@ const LEASED_ATTEMPT: u16 = 1;
 /// How far the agent's clock may trail the controller's.
 const CLOCK_SKEW: Duration = Duration::from_secs(60);
 const MAX_TIMEOUT_MS: u64 = 86_400_000;
-/// Time a leased job may spend between its claim and its command: renewals,
-/// reading the spooled snapshot, waiting for a cold engine to start and opening
-/// the session. Leased credentials are signed at claim time, so they carry this
-/// on top of the job's timeout and the usual grace.
+/// Time a leased job may spend between its claim and the start of its own time
+/// limit: renewals, reading the spooled snapshot, waiting for a cold engine to
+/// start, opening the session and checking the worker's network. The source
+/// upload comes later and counts against the job's limit. Leased credentials
+/// are signed at claim time, so they carry this on top of the job's timeout and
+/// the usual grace. An agent clock that runs ahead takes its lead out of it.
 pub(crate) const LEASED_SETUP: Duration = Duration::from_secs(15 * 60);
 
 /// What a pull agent leasing AWS slots trusts for egress: the controller's
@@ -117,11 +119,14 @@ impl Egress {
 /// Checks a grant against the job this agent is about to run and turns it
 /// into proxy access. The grant must name the pinned key and proxy. Each
 /// token must verify under that key, name this job and attempt, carry exactly
-/// the job's hosts for its phase, last at least the job's timeout from now,
-/// and expire no later than a claim made now could sign. An agent clock more
-/// than a minute behind the controller's refuses every grant: it fails
-/// closed. The worker's proxy must then attest the same key before the job
-/// starts.
+/// the job's hosts for its phase, last at least the job's timeout and the
+/// usual grace from now, and expire no later than a claim made now could sign.
+/// The proxy judges expiry by the worker's clock, so the grace stays whole to
+/// absorb a difference between the clocks: setup may only use [`LEASED_SETUP`].
+/// An agent clock more than a minute behind the controller's, or ahead of it by
+/// the whole setup time, refuses every grant: it fails closed. The caller
+/// checks again when setup is over. The worker's proxy must then attest the
+/// same key before the job starts.
 pub(crate) fn accept(
     grant: &EgressGrant,
     pinned: Option<&Pinned>,
@@ -145,7 +150,7 @@ pub(crate) fn accept(
     let now = egress_token::unix_now()
         .context("the system clock reads before the Unix epoch")?
         .as_secs();
-    let earliest = now.saturating_add(timeout.as_secs());
+    let earliest = expires_at(timeout)?;
     let latest = expires_at(timeout.saturating_add(LEASED_SETUP + CLOCK_SKEW))?;
     let phase = |network: &Network, token: Option<&String>| -> Result<Option<ProxyAccess>> {
         let (hosts, token) = match (network, token) {
@@ -166,7 +171,8 @@ pub(crate) fn accept(
         );
         ensure!(
             claims.expires_at >= earliest,
-            "egress authorization would lapse before this job's timeout"
+            "egress authorization would lapse before this job's timeout: \
+             setup took too long, or this agent's clock runs ahead of the controller's"
         );
         access(proxy, &hosts, token.clone()).map(Some)
     };

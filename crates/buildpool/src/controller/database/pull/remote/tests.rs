@@ -50,16 +50,6 @@ fn a_normal_completion_needs_no_drain_verification_under_rollout() {
     db.submit_local(WORKER, &ticket(), Some(Market::Spot))
         .unwrap();
     let lease = claim(&db, "a", &[offer()]).unwrap();
-    let flag = |db: &Database| -> i64 {
-        db.read(|conn| {
-            Ok(conn.query_row(
-                "SELECT requires_drain_verification FROM worker_runtime_rollout WHERE worker=?1",
-                [EC2],
-                |row| row.get(0),
-            )?)
-        })
-        .unwrap()
-    };
     let mut other = ticket();
     other.handle = "o".into();
     db.submit_local(WORKER, &other, Some(Market::Spot)).unwrap();
@@ -76,6 +66,51 @@ fn a_normal_completion_needs_no_drain_verification_under_rollout() {
     )
     .unwrap()
     .unwrap();
+    roll_out(&db);
+    let completion = Completion {
+        lease,
+        exit_code: Some(0),
+        timing: Timing::default(),
+        engine: None,
+        cut: None,
+    };
+    assert!(db.complete_pull(WORKER, &completion, now_ms).unwrap());
+    assert!(!needs_drain_verification(&db));
+    // An expired lease stays unconfirmed.
+    db.expire_pull(|| now_ms() + crate::controller::pull::LEASE_MS + 1)
+        .unwrap();
+    assert!(needs_drain_verification(&db));
+}
+
+#[test]
+fn a_claim_that_cannot_be_handed_out_fails_and_frees_both_slots_unconfirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let id = db
+        .submit_local(WORKER, &ticket(), Some(Market::Spot))
+        .unwrap();
+    let lease = claim(&db, "a", &[offer()]).unwrap();
+    // The agent's slot and the EC2 slot.
+    assert_eq!(all_leases(&db), 2);
+    roll_out(&db);
+    assert!(db.fail_pull(WORKER, &lease, "no signer", now_ms).unwrap());
+    assert_eq!(all_leases(&db), 0);
+    let job = db.job(id).unwrap().unwrap();
+    assert_eq!(job.status, "failed");
+    assert_eq!(job.error.as_deref(), Some("no signer"));
+    let attempts = db.attempts(id).unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].outcome, Outcome::InfrastructureError);
+    assert_eq!(attempts[0].worker.as_deref(), Some(EC2));
+    // No agent reported the slot clean, so the rollout must verify it.
+    assert!(needs_drain_verification(&db));
+    // The lease is spent.
+    assert!(!db.fail_pull(WORKER, &lease, "again", now_ms).unwrap());
+    assert!(!db.renew_pull(WORKER, &lease, now_ms).unwrap());
+}
+
+/// Pauses the EC2 worker for a runtime rollout.
+fn roll_out(db: &Database) {
     db.transaction(|tx| {
         tx.execute_batch(&format!(
             "INSERT INTO worker_maintenance(worker,generation,paused_ms) VALUES('{EC2}',1,1);
@@ -85,19 +120,17 @@ fn a_normal_completion_needs_no_drain_verification_under_rollout() {
         Ok(())
     })
     .unwrap();
-    let completion = Completion {
-        lease,
-        exit_code: Some(0),
-        timing: Timing::default(),
-        engine: None,
-        cut: None,
-    };
-    assert!(db.complete_pull(WORKER, &completion, now_ms).unwrap());
-    assert_eq!(flag(&db), 0);
-    // An expired lease stays unconfirmed.
-    db.expire_pull(|| now_ms() + crate::controller::pull::LEASE_MS + 1)
-        .unwrap();
-    assert_eq!(flag(&db), 1);
+}
+
+fn needs_drain_verification(db: &Database) -> bool {
+    db.read(|conn| {
+        Ok(conn.query_row(
+            "SELECT requires_drain_verification FROM worker_runtime_rollout WHERE worker=?1",
+            [EC2],
+            |row| row.get(0),
+        )?)
+    })
+    .unwrap()
 }
 
 #[test]

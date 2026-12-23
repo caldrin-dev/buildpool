@@ -266,12 +266,16 @@ fn the_agent_refuses_expired_short_or_overlong_credentials() {
         .is_ok()
     };
     assert!(!accepted(now() - 1));
-    // Credentials that would lapse before the job's timeout.
+    // Credentials that would lapse before the job's timeout, or during the
+    // grace after it, which setup may not use.
+    let shortest = (TIMEOUT + TOKEN_GRACE).as_secs();
     assert!(!accepted(now() + TIMEOUT.as_secs() - 30));
+    assert!(!accepted(now() + TIMEOUT.as_secs() + 30));
+    assert!(!accepted(now() + shortest - 1));
+    assert!(accepted(now() + shortest + 60));
     // A lease credential may not outlive what a claim made now could sign.
     assert!(!accepted(now() + 3 * 86_400));
     let longest = (TIMEOUT + LEASED_SETUP + TOKEN_GRACE + CLOCK_SKEW).as_secs();
     assert!(!accepted(now() + longest + 5));
     assert!(accepted(now() + longest - 5));
-    assert!(accepted(now() + TIMEOUT.as_secs() + 5));
 }

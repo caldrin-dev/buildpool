@@ -23,6 +23,33 @@ fn single(aws_lines: &str, instance_lines: &str, market: &str, fleet_lines: &str
 }
 
 #[test]
+fn leased_egress_needs_a_leasing_worker_and_defaults_its_proxy() {
+    let config = |provider: &str, engine: &str| {
+        format!(
+            "default_platform = 'linux/amd64'\n[[workers]]\nname = 'agent'\n\
+             provider = '{provider}'\nplatform = 'linux/amd64'\nslots = 1\n{engine}\n\
+             [leased_egress]\npublic_key = 'key'\n"
+        )
+    };
+    // An agent that leases nothing would never use the key it pins.
+    let error = rejection(&config("mac", ""));
+    assert!(
+        error.contains("[leased_egress] belongs in a pull agent config"),
+        "{error}"
+    );
+    let leasing = config("aws", "engine = 'tailscale://tail.ts.net:1234'");
+    let pinned = |contents: &str| {
+        let file = Config::parse_file(contents).unwrap();
+        let settings = file.leased_egress.unwrap();
+        (settings.public_key, settings.proxy)
+    };
+    let key = || "key".to_owned();
+    assert_eq!(pinned(&leasing), (key(), "http://10.87.0.1:3128".into()));
+    let elsewhere = format!("{leasing}proxy = 'http://10.0.0.1:1'\n");
+    assert_eq!(pinned(&elsewhere), (key(), "http://10.0.0.1:1".into()));
+}
+
+#[test]
 fn the_example_configuration_still_parses() {
     let example = include_str!("../../../../buildpool.example.toml");
     Config::parse(example).unwrap();

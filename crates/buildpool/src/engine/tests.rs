@@ -37,6 +37,38 @@ fn allow() -> Network {
     }
 }
 
+#[test]
+fn a_leased_job_needs_the_pinned_key_and_any_other_job_the_signing_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = tempfile::tempdir().unwrap();
+    let mut pool = Pool::new(Config::parse(CONFIG).unwrap(), dir.path(), "dagger".into()).unwrap();
+    let refusal = |pool: &Pool, leased, run| {
+        let mut job = job(dir.path(), run, Network::None {});
+        pool.prepare_for(&mut job, &RunOptions::default(), leased)
+            .err()
+            .map(|error| error.to_string())
+    };
+    let (pin, signer) = (
+        "needs [leased_egress] public_key",
+        "requires an egress signing key",
+    );
+    let refused = |pool: &Pool, leased, reason| {
+        refusal(pool, leased, allow()).is_some_and(|error| error.contains(reason))
+    };
+    // With neither key, only a job that allows no hosts may run.
+    assert!(refused(&pool, true, pin) && refused(&pool, false, signer));
+    assert_eq!(refusal(&pool, true, Network::None {}), None);
+    // The pinned public key signs nothing for the pool's own jobs.
+    pool.leased_egress = Some(egress::tests::pinned());
+    assert_eq!(refusal(&pool, true, allow()), None);
+    assert!(refused(&pool, false, signer));
+    // Nor does a signing key say which controller key the agent trusts.
+    pool.leased_egress = None;
+    pool.egress = Some(Egress::load(egress::tests::fixture(keys.path())).unwrap());
+    assert_eq!(refusal(&pool, false, allow()), None);
+    assert!(refused(&pool, true, pin));
+}
+
 #[tokio::test]
 async fn a_failed_execution_carries_how_its_attempt_ended() {
     use crate::ended::outcome_of;

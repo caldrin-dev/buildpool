@@ -300,6 +300,12 @@ pub(crate) mod tests {
         .unwrap()
     }
 
+    /// What a worker's proxy that trusts the fixture's key attests.
+    pub(crate) fn fingerprint() -> String {
+        let key = SigningKey::from_bytes(&[9; 32]).verifying_key();
+        egress_token::fingerprint(&key).unwrap()
+    }
+
     /// The largest allowlist a network accepts: 32 hosts, 2048 bytes in all.
     pub(crate) fn largest_allowlist(prefix: char) -> Network {
         let hosts: Vec<String> = (0..32)
