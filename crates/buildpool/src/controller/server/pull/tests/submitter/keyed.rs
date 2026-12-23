@@ -1,5 +1,8 @@
 //! Detached and keyed jobs: late job numbers, refusals and logs.
-use super::*;
+use super::{
+    ended::{interrupted, recorded},
+    *,
+};
 use crate::controller::agent::{PullJob, append_log};
 
 impl Scene {
@@ -81,6 +84,30 @@ async fn a_key_is_free_again_if_its_job_ended_unstarted_before_anyone_knew_its_n
     assert_eq!(job.id(), 2);
     // From here on the key keeps its job, also once that has ended.
     assert!(job.cancel(&Link::new(&scene.submitter)).await.unwrap());
+    assert_eq!(scene.detach(Some("key-1")).await.unwrap().id(), 2);
+}
+
+#[tokio::test]
+async fn an_agent_told_to_stop_does_not_wait_for_a_job_number() {
+    let scene = Scene::new().await;
+    let controller = scene.killed("key-1").await;
+    let stop = CancellationToken::new();
+    // Only the stop can end the wait before the test gives up.
+    let endless = agent::Terms {
+        binding: 2 * HANG,
+        ..PATIENT
+    };
+    let told = async {
+        until(|| controller.jobs() != [(1, "queued".into())]).await;
+        // By then the agent has confirmed its lease and waits for the number.
+        sleep(Duration::from_millis(500)).await;
+        stop.cancel();
+    };
+    let both = async { tokio::join!(told, scene.serve_on(endless, &stop)) };
+    timeout(HANG, both).await.unwrap();
+    assert_eq!(recorded(&controller).await, interrupted());
+    assert!(!scene.running.is_cancelled());
+    // The key does not stay with a job that nobody knew and that never ran.
     assert_eq!(scene.detach(Some("key-1")).await.unwrap().id(), 2);
 }
 

@@ -83,15 +83,7 @@ impl Link<'_, Client> {
 
     pub async fn cancel(&self, id: i64) -> Result<JobView> {
         let cancelled = self.ask(|| self.client.cancel(id)).await;
-        cancelled.map_err(|error| {
-            // There is no such job to run on.
-            let rest = if not_found(&error) {
-                ""
-            } else {
-                " and may still run"
-            };
-            error.context(format!("job {id} was not cancelled{rest}"))
-        })
+        cancelled.map_err(|error| not_cancelled(id, error))
     }
 
     /// Cancels the job of an interrupted [`submit_with_key`](Self::submit_with_key)
@@ -119,6 +111,17 @@ impl Link<'_, Client> {
         };
         self.cancel(id).await.map(drop)
     }
+}
+
+/// Adds to the `error` of a cancellation what it means for the job.
+pub(super) fn not_cancelled(id: i64, error: anyhow::Error) -> anyhow::Error {
+    // There is no such job to run on.
+    let rest = if not_found(&error) {
+        ""
+    } else {
+        " and may still run"
+    };
+    error.context(format!("job {id} was not cancelled{rest}"))
 }
 
 fn uncancelled(key: &str) -> String {
@@ -168,8 +171,7 @@ impl Link<'_> {
             Err(error) => error,
         };
         if let Some(id) = outlives()? {
-            return Err(error)
-                .with_context(|| format!("job {id} was not cancelled and may still run"));
+            return Err(not_cancelled(id, error));
         }
         if !unanswered(&error) {
             return Err(error);

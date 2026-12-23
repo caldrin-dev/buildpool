@@ -179,6 +179,31 @@ fn an_accepted_cancellation_is_told_although_the_state_is_unknown() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+/// A refused cancellation leaves the job running, unless there is no such job.
+#[test]
+fn a_refused_cancellation_says_whether_the_job_may_still_run() {
+    for (name, status, expected) in [
+        (
+            "forbidden",
+            "403 Forbidden",
+            "buildpool: job 7 was not cancelled and may still run: ",
+        ),
+        (
+            "unknown",
+            "404 Not Found",
+            "buildpool: job 7 was not cancelled: the controller does not know this job",
+        ),
+    ] {
+        let root = scene(&format!("refused-{name}"));
+        let output = cancelled(&root, vec![Answer::Json("7"), Answer::Refused(status)]);
+        assert_eq!(output.status.code(), Some(125), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let told = String::from_utf8_lossy(&output.stderr);
+        assert!(told.starts_with(expected), "{told}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
 /// The agent recorded that it cancelled the run, and the controller why.
 #[test]
 fn an_interrupted_job_reads_the_same_in_its_log_and_for_its_watchers() {
@@ -215,6 +240,43 @@ fn an_interrupted_job_reads_the_same_in_its_log_and_for_its_watchers() {
         assert_eq!(stderr.trim_end(), told, "{argv:?}");
     }
     fs::remove_dir_all(&root).unwrap();
+}
+
+/// Nothing ran, so the controller alone knows why the job ended.
+#[test]
+fn a_job_that_never_ran_reads_the_same_in_its_log_and_for_its_watchers() {
+    const LATE: &str = r#"{"status":"failed","outcome":"queue-deadline","error":"too late"}"#;
+    const GONE: &str = r#"{"status":"cancelled","outcome":"cancelled"}"#;
+    for (name, status, ended, logs, watch) in [
+        (
+            "late",
+            "\"failed\"",
+            LATE,
+            (1, "too late\n"),
+            (125, "buildpool: job 7: too late\n"),
+        ),
+        // The exit code says all there is to say.
+        ("gone", "\"cancelled\"", GONE, (130, ""), (130, "")),
+    ] {
+        let root = scene(&format!("unstarted-{name}"));
+        let mut answers = vec![Answer::Json("7"), Answer::Json(status)];
+        if name == "late" {
+            answers.push(Answer::Json(ended));
+        }
+        answers.push(Answer::Json(ended));
+        let server = controller(answers);
+        detached(&root, &server);
+        for (argv, (code, told)) in [
+            (&["logs", "--pull", "7"][..], logs),
+            (&["jobs", "watch", "--pull", "7"], watch),
+        ] {
+            let output = buildpool(&root, &server).args(argv).output().unwrap();
+            assert_eq!(output.status.code(), Some(code), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(stderr, told, "{argv:?}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
 
 /// Submits job 7, which nothing runs, and returns the file its output goes to.

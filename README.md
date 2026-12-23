@@ -305,8 +305,9 @@ that request failed or an interruption ended it.
   `status` `unknown` and `outcome` `infrastructure`. Watch the job again, or
   submit it again with the same key. If the job number never reached this Mac and
   the job ended without being started, for example because no agent waits longer
-  than 30 seconds for that number or because its queue deadline passed, the same
-  key starts a new job. A job that was cancelled keeps its key.
+  than 30 seconds for that number, because the agent stopped while it waited or
+  because the job's queue deadline passed, the same key starts a new job. A job
+  that was cancelled keeps its key.
 
 `logs --pull --follow` prints the output as the job writes it, also during an
 outage, because it is on this Mac. If the command gives up, it has printed all
@@ -324,7 +325,8 @@ immediately, with exit code 130.
 
 `jobs cancel --pull` also exits with 125 if the controller accepted the
 cancellation but the state of the job could not be read after that. The error
-says which of the two failed.
+says which of the two failed. If the cancellation failed, it also says that the
+job may still run, unless the controller does not know the job.
 
 For jobs that the controller runs itself, `run --server`, `jobs watch`,
 `jobs cancel`, `logs --follow` and `ci logs --follow` ask again in the same way,
@@ -377,7 +379,8 @@ yourself. A pull job is `interrupted` when its worker's lease lapses, the agent
 fences the attempt itself (a refused lease renewal, 20 seconds without an
 accepted one, a clock jump or the agent stopping), it had no result and its
 session on a leased engine did not close, or a leased Spot instance is reclaimed
-after its interruption notice reached the controller. If the lease was not
+after its interruption notice reached the controller. An agent that stops may
+fence the attempt before the command started. If the lease was not
 renewed after a controller restart, or its instance was reclaimed or found gone,
 `error` says so. If the agent fenced the attempt, `error` says that the agent
 stopped the job, but only if its report arrived while the lease was still valid.
@@ -400,9 +403,11 @@ for every execution failure.
 
 The exit code is unchanged: the command's own status when it ran, 130 when
 cancelled, 125 with the error on stderr otherwise. `logs --pull` ends with the
-same error if the job was `interrupted` or its run left one on this Mac. It exits
-with 1 for a `failed` job, 130 for a `cancelled` one and 125 for an `interrupted`
-one. A job that cannot be found
+same error if the job was `interrupted`, its run left one on this Mac, or the
+controller ended it without a command result, such as at its queue deadline. The
+controller's reason is left out if it does not answer at that moment or is too
+old to give one. `logs --pull` exits with 1 for a `failed` job, 130 for a
+`cancelled` one and 125 for an `interrupted` one. A job that cannot be found
 exits 125 and prints no JSON. Interrupting the watcher itself (SIGINT or
 SIGTERM) exits 130 without printing JSON and leaves the job running.
 `--json` needs `--pull` and cannot be combined with `--timings`.

@@ -367,6 +367,49 @@ async fn a_reader_of_the_log_and_a_watcher_are_told_the_reason_in_the_report() -
     Ok(())
 }
 
+/// No agent recorded an error here, so only the controller can say why.
+#[tokio::test]
+async fn a_reader_of_the_log_is_told_why_the_controller_ended_a_job_without_a_run() -> Result<()> {
+    let away = PullClient::new("http://127.0.0.1:9", &"f".repeat(64))?;
+    let withheld = "the worker fenced the attempt after its command ran, so its result is withheld";
+    for (outcome, error, exit, told) in [
+        ("queue-deadline", Some("too late"), None, Some("too late")),
+        (
+            "infrastructure-error",
+            Some("no signer"),
+            None,
+            Some("no signer"),
+        ),
+        (
+            "infrastructure-error",
+            None,
+            None,
+            Some("the job ended without a result"),
+        ),
+        ("infrastructure-error", None, Some(0), Some(withheld)),
+        // The command's own exit status is no error of the job.
+        ("exit-nonzero", None, Some(3), None),
+    ] {
+        let reply = serde_json::json!({"status": "failed", "outcome": outcome, "error": error});
+        let c = controller_replying(reply).await?;
+        let client = c.client('f')?;
+        let job = submit_durable(&client, &c.pool, &c.root, c.submission(), None, true).await?;
+        if let Some(exit) = exit {
+            command(&job.dir, exit)?;
+        }
+        let logged = job.error(&client, "failed").await?;
+        assert_eq!(logged.as_deref(), told, "{outcome}");
+        assert_eq!(job.report(&client).await.error.as_deref(), told);
+        assert_eq!(job.error(&away, "failed").await?, None, "{outcome}");
+    }
+    // An older controller does not say how the job ended.
+    let c = controller_replying(legacy("failed")).await?;
+    let client = c.client('f')?;
+    let job = submit_durable(&client, &c.pool, &c.root, c.submission(), None, true).await?;
+    assert_eq!(job.error(&client, "failed").await?, None);
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_unreadable_end_is_infrastructure_with_an_unknown_status() -> Result<()> {
     let report = end("surprising", |_| Ok(())).await?;
