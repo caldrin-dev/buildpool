@@ -4,7 +4,7 @@ use super::{
     pull::{Completion, Cut, Lease, LocalTicket, Poll, PullClient, REQUEST_LIMIT, unanswered},
 };
 use crate::{
-    ContainerSource, JobResult, Pool, Provider, Worker,
+    ContainerSource, JobResult, Outcome, Pool, Provider, Worker,
     egress::LEASED_SETUP,
     ended::{Unclosed, engine_fault_of, outcome_of, timing_of},
     engine::Placement,
@@ -362,6 +362,9 @@ async fn assigned(
         ref outage,
     } = *agent;
     let _locks = slot.hold_until_receipt()?;
+    // An entry that this agent never saw says nothing about the submitter,
+    // which may wait with another state directory or on another Mac.
+    let attended = spool::attended(&dir);
     let leased = hold::Leased {
         client,
         lease: &lease,
@@ -466,6 +469,13 @@ async fn assigned(
     }
     .cloned()
     .unwrap_or_default();
+    // An execution that failed by itself carries its outcome, also if the agent
+    // had to stop just after that. Any other error may only follow from the
+    // submitter's private files being gone.
+    let settled = ended.as_ref().is_some_and(|ended| match ended {
+        Ok(_) => true,
+        Err(error) => outcome_of(error).is_some_and(|outcome| outcome != Outcome::Cancelled),
+    });
     // A command that finished before the job had to stop keeps its result. The
     // controller refuses it if the lease is gone.
     let stopped = cancellation.is_cancelled();
@@ -475,12 +485,6 @@ async fn assigned(
     let engine = result
         .as_ref()
         .and_then(|result| engine_fault_of(result.as_ref().err()?));
-    // An execution that failed by itself carries its outcome. Any other error
-    // may only follow from the submitter's private files being gone.
-    let settled = result.as_ref().is_some_and(|result| match result {
-        Ok(_) => true,
-        Err(error) => outcome_of(error).is_some(),
-    });
     // A detached or keyed job outlives its submitter. One that expired before
     // it had its number failed, and a cancelled job would keep its key.
     let cut = if settled {
@@ -488,8 +492,7 @@ async fn assigned(
     } else if spool::alive(&dir) {
         stopped.then_some(Cut::Stopped)
     } else {
-        let foreground = spool::durable(&dir).is_none();
-        foreground.then_some(Cut::Abandoned)
+        (attended && spool::abandoned(&dir)).then_some(Cut::Abandoned)
     };
     let result = result.and_then(Result::ok);
     let completion = Completion {

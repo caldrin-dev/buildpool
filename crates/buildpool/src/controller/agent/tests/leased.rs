@@ -11,7 +11,7 @@ use axum::{
     http::StatusCode,
     routing::post,
 };
-use std::{collections::HashMap, sync::Mutex};
+use std::{collections::HashMap, os::unix::fs::PermissionsExt, sync::Mutex};
 use tokio::net::TcpListener;
 
 /// An agent leasing AWS slots.
@@ -305,8 +305,15 @@ async fn an_outage_that_outlasts_the_time_limit_cancels_the_running_job() -> Res
     Ok(())
 }
 
+/// Terms under which no renewal is due while a job runs.
+const UNHURRIED: Terms = Terms {
+    renewal: Duration::from_secs(600),
+    lease: Duration::from_secs(600),
+    ..TERMS
+};
+
 /// Runs one job whose renewals are answered as `renew` says, from how many came
-/// before. No renewal is due while the job runs. Returns the agent's report.
+/// before, on [`UNHURRIED`] terms. Returns the agent's report.
 async fn reported(
     scene: &Scene,
     renew: impl Fn(u64) -> bool + Send + Sync + 'static,
@@ -315,12 +322,7 @@ async fn reported(
     let signal = stop.clone();
     let completed = Arc::new(Mutex::new(None));
     let received = completed.clone();
-    let terms = Terms {
-        renewal: Duration::from_secs(600),
-        lease: Duration::from_secs(600),
-        ..TERMS
-    };
-    let served = scene.serve_on(terms, &stop, move |call, number| match call {
+    let served = scene.serve_on(UNHURRIED, &stop, move |call, number| match call {
         Call::Poll => Ok(true),
         Call::Renew => Ok(renew(number)),
         Call::Complete(completion) => {
@@ -332,6 +334,70 @@ async fn reported(
     served.await?;
     let completion = completed.lock().unwrap().take();
     completion.context("no completion")
+}
+
+#[tokio::test]
+async fn a_submitter_is_only_reported_as_gone_if_the_agent_saw_it_wait() -> Result<()> {
+    // Its lock is gone before the agent looks, or once the job has its lease.
+    for (seen, cut) in [(false, None), (true, Some(Cut::Abandoned))] {
+        let scene = Scene::working(Run::Exits(0), "exit 0").await?;
+        let alive = scene.pending.dir().join("alive");
+        if !seen {
+            fs::remove_file(&alive)?;
+        }
+        let renew = move |_| {
+            fs::remove_file(&alive).unwrap();
+            true
+        };
+        let completion = reported(&scene, renew).await?;
+        assert_eq!((completion.exit_code, completion.cut), (None, cut));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_submitter_whose_lock_cannot_be_read_is_not_reported_as_gone() -> Result<()> {
+    let scene = Scene::working(Run::Exits(0), "exit 0").await?;
+    let alive = scene.pending.dir().join("alive");
+    let renew = move |_| {
+        fs::set_permissions(&alive, fs::Permissions::from_mode(0o000)).unwrap();
+        true
+    };
+    let completion = reported(&scene, renew).await?;
+    assert_eq!((completion.exit_code, completion.cut), (None, None));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_that_failed_just_before_its_agent_stops_is_not_reported_as_stopped() -> Result<()> {
+    let scene = Scene::working(Run::Fails, "exit 0").await?;
+    let stop = CancellationToken::new();
+    let completed = Arc::new(Mutex::new(None));
+    let received = completed.clone();
+    let served = scene.serve_on(UNHURRIED, &stop, move |call, _| match call {
+        Call::Poll | Call::Renew => Ok(true),
+        Call::Complete(completion) => {
+            *received.lock().unwrap() = Some(completion);
+            Ok(true)
+        }
+    });
+    // Polled before the agent, and in the same task. The agent is therefore
+    // told to stop before it learns that the run has recorded its failure.
+    let failed = std::future::poll_fn(|_| {
+        if spool::has_result(scene.pending.dir()) {
+            stop.cancel();
+        }
+        std::task::Poll::<()>::Pending
+    });
+    tokio::select! {
+        biased;
+        () = failed => {}
+        served = served => served?,
+    }
+    let completion = completed.lock().unwrap().take().context("no completion")?;
+    assert_eq!((completion.exit_code, completion.cut), (None, None));
+    assert_eq!(scene.outcome()?, Outcome::InfrastructureError);
+    Ok(())
 }
 
 #[tokio::test]

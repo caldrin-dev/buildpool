@@ -287,9 +287,11 @@ no job that ran when the controller went away can still end with a result.
 
 - A foreground job without a key ends with its submitter, with exit code 125: no
   agent starts it, or keeps it running, once the submitter is gone. If the agent
-  ends it for that reason, the controller records it as `cancelled` with the
-  error `the submitter left before the job ended`. When the agent or the
-  controller is v0.14.0 or older, it is `failed` with `local execution failed`.
+  had the job already and ends it for that reason, the controller records it as
+  `cancelled` with the error `the submitter left before the job ended`. It is
+  `interrupted` instead if its session on a leased engine did not close. It is
+  `failed` with `local execution failed` if the submitter left while the job was
+  still queued, or if the agent or the controller is v0.14.0 or older.
 - A detached or keyed job stays as it is. `jobs watch --pull --json` reports
   `status` `unknown` and `outcome` `infrastructure`. Watch the job again, or
   submit it again with the same key. If the job number never reached this Mac and
@@ -341,7 +343,9 @@ session on a leased engine did not close, or a leased Spot instance is reclaimed
 after its interruption notice reached the controller. If the lease was not
 renewed after a controller restart, or its instance was reclaimed or found gone,
 `error` says so. If the agent fenced the attempt, `error` says that the agent
-stopped the job. When the agent or the controller is v0.14.0 or older, such a job
+stopped the job, but only if its report arrived while the lease was still valid.
+After that, `error` is `worker lease expired`. When the agent or the controller is
+v0.14.0 or older, a job whose agent reported in time that it fenced the attempt
 has status `failed` and outcome `interrupted`. A Spot engine that
 disappears before the notice is processed reports `infrastructure` if its
 session still closes, and `interrupted` otherwise.
