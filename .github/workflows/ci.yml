@@ -61,6 +61,23 @@ jobs:
       - run: cargo test --locked --workspace --all-features
       - run: cargo test --locked -p buildpool --no-default-features
 
+  test-macos:
+    # Controllers and pull agents also run on Macs, with code of their own for
+    # Tart, the sandbox and the clock that the Linux jobs never compile.
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install --profile minimal
+          rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --workspace --all-features
+
   docs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
