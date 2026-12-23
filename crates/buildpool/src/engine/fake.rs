@@ -94,19 +94,29 @@ fn answered(query: &str, exit: u8) -> Value {
 /// A Dagger session API whose isolation probe finds every route rejected, whose
 /// egress proxy trusts the test signing key, and on which a job goes as `run` says.
 pub(crate) async fn session_api(run: Run) -> u16 {
-    slot_api(run, |_| Some(1)).await.0
+    slot_api(run, |_| Sessions::Listed(1)).await.0
 }
 
 /// The query that asks an engine for its sessions.
 pub(crate) const CLIENTS: &str = "{ engine { clients } }";
 
+/// What a [`slot_api`] does when it is asked for its sessions.
+#[derive(Clone, Copy)]
+pub(crate) enum Sessions {
+    /// Lists this many.
+    Listed(usize),
+    /// Fails the query.
+    Fails,
+    /// Never answers.
+    Silent,
+}
+
 /// A [`session_api`] on slot 1's own engine, which has 2 CPUs and 4096 MiB.
 /// `sessions` gets how often the engine was asked for its sessions before, and
-/// returns how many it lists, or None to fail the query. Also returns every
-/// query so far.
+/// returns what it does this time. Also returns every query so far.
 pub(crate) async fn slot_api(
     run: Run,
-    sessions: impl Fn(usize) -> Option<usize> + Clone + Send + Sync + 'static,
+    sessions: impl Fn(usize) -> Sessions + Clone + Send + Sync + 'static,
 ) -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -126,11 +136,12 @@ pub(crate) async fn slot_api(
             };
             if query == CLIENTS {
                 return Json(match sessions(asked) {
-                    Some(count) => {
+                    Sessions::Listed(count) => {
                         let clients: Vec<_> = (0..count).map(|n| format!("client-{n}")).collect();
                         json!({"data": {"engine": {"clients": clients}}})
                     }
-                    None => json!({"errors": [{"message": "engine error"}]}),
+                    Sessions::Fails => json!({"errors": [{"message": "engine error"}]}),
+                    Sessions::Silent => std::future::pending().await,
                 });
             }
             let data = if query == "{ defaultPlatform }" {
