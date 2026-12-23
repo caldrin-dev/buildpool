@@ -22,7 +22,7 @@ Run with `--provider mac` or `--provider aws` to constrain placement. Buildpool 
 
 `buildpool serve` owns the queue, leases, AWS reconciliation, and job history. It binds to loopback and requires the same `BUILDPOOL_API_TOKEN` on the server and its clients. Start one controller per worker pool and use a local disk for its SQLite database. The default path is `.buildpool-state/controller.sqlite` beside the configuration file. Set `--max-in-flight` as the startup default for how many jobs can have a slot at once, pull jobs included. The same number bounds how many jobs of each kind the controller takes from the queue to wait for a slot. Use `buildpool config max-in-flight 8` to change it live. If you lower the limit, jobs that have a slot finish, and a job that waits for one gets it once fewer jobs than the new limit have one. The API setting persists across restarts. In this mode the controller performs the work of `manage`.
 
-If another process, such as a backup or a `sqlite3` shell, keeps the controller's database locked for more than 4 seconds, the controller goes on. Running jobs continue, but none starts or ends in the history until the lock is gone, and then the controller catches up by itself. Requests that change something get a 503 reply meanwhile. Agents repeat them, and commands that submit, follow or cancel a job do so for up to 60 seconds. Commands that change the configuration, the capacity or maintenance fail at once, so run those again later. The controller logs `writing to the controller database failed` when this begins and `recovered` when it is over. A pull job that ends while the database stays locked can lose its result: its agent reports it for at most 30 seconds after the last lease renewal, and the job is then `interrupted`.
+If another process, such as a backup or a `sqlite3` shell, keeps the controller's database locked for more than 4 seconds, the controller goes on. Running jobs continue, but none starts or ends in the history until the lock is gone, and then the controller catches up by itself. That includes the last output of the jobs it runs itself, which it keeps in memory and adds to the job's log before the job ends in the history. It is missing from the log only if the controller stops or dies before the lock is gone. Requests that change something get a 503 reply meanwhile. Agents repeat them, and commands that submit, follow or cancel a job do so for up to 60 seconds. Commands that change the configuration, the capacity or maintenance fail at once, so run those again later. The controller logs `writing to the controller database failed` when this begins and `recovered` when it is over. The agent of a pull job that ends meanwhile keeps the job's lease and reports the end until the controller can save it. If the agent stops first, or is v0.14.0 or older and the lock lasts longer than the 30-second lease, the result is lost and the job is `interrupted`. A controller that is started while the database is locked does not wait for it: it exits after about 4 seconds with code 125 and `database is locked`. Run it under a supervisor that starts it again.
 
 ```sh
 export BUILDPOOL_API_TOKEN="$(openssl rand -hex 32)"
@@ -205,8 +205,10 @@ answer or replies with a 5xx status, the worker logs it and retries every second
 It stops the job 20 seconds after it sent the last accepted renewal, before the
 lease expires. A controller that restarts keeps the lease, so a job continues if
 the controller answers in time. The worker reports a finished job the same way, every second
-until its lease expires. After that the controller has interrupted the job, and
-the worker drops the report and polls for work again. It exits if the controller
+until its lease expires. It renews the lease meanwhile only if the controller
+replies with a 503 status, as it does while its database is locked. After the
+lease has expired, the controller has interrupted the job, and the worker drops
+the report and polls for work again. It exits if the controller
 refuses its credential. The first answer to any request after a logged failure is
 logged once, as `the controller answers again`.
 
