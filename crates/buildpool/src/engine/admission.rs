@@ -1,4 +1,7 @@
-use super::{Connected, Pool};
+use super::{
+    Connected, Pool,
+    line::{Grant, Want},
+};
 use crate::aws::Tunnel;
 use crate::config::Transport;
 use crate::controller::pull::EgressGrant;
@@ -9,7 +12,10 @@ use crate::slots::Slot;
 use crate::source_files::SourceFiles;
 use crate::{Job, Market, Provider};
 use anyhow::{Context, Result, bail, ensure};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use tokio::time::{Instant, sleep_until, timeout};
 
 const STATIC_CONNECTION_TIMEOUT: Duration = Duration::from_secs(12);
@@ -58,7 +64,7 @@ impl Pool {
             "no configured worker matches {} and the selected provider and market",
             request.platform
         );
-        let passes: &[bool] = if spot_first { &[true, false] } else { &[false] };
+        let place = self.line.join(ticket.order());
         let mut cloud = Vec::new();
         let deadline = Instant::now()
             .checked_add(if wait.is_zero() {
@@ -74,131 +80,129 @@ impl Pool {
         loop {
             let mut new_slot_failure = false;
             if managed && refresh {
-                match timeout(
+                let inventory = timeout(
                     deadline.saturating_duration_since(Instant::now()),
                     self.cloud_candidates(),
-                )
-                .await
-                {
-                    Ok(Ok(inventory)) => {
-                        cloud = self.admitted(inventory.candidates, request);
-                        cloud_problem =
-                            (!inventory.problems.is_empty()).then(|| inventory.problems.join("; "));
-                    }
-                    Ok(Err(error)) => cloud_problem = Some(format!("{error:#}")),
-                    Err(_) => cloud_problem = Some("AWS inventory refresh timed out".into()),
+                );
+                tokio::select! {
+                    biased;
+                    // A slot is there now. If it fails, refresh before waiting again.
+                    () = place.granted() => refresh = false,
+                    inventory = inventory => match inventory {
+                        Ok(Ok(inventory)) => {
+                            cloud = self.admitted(inventory.candidates, request);
+                            cloud_problem = (!inventory.problems.is_empty())
+                                .then(|| inventory.problems.join("; "));
+                        }
+                        Ok(Err(error)) => cloud_problem = Some(format!("{error:#}")),
+                        Err(_) => cloud_problem = Some("AWS inventory refresh timed out".into()),
+                    },
                 }
             }
-            for &spot_pass in passes {
+            // One pass tries each worker at most once.
+            let mut tried: HashSet<String> = HashSet::new();
+            loop {
                 let now = Instant::now();
-                let eligible: Vec<_> = candidates
+                if now >= deadline {
+                    break;
+                }
+                let mut wants: Vec<_> = candidates
                     .iter()
                     .chain(&cloud)
                     .filter(|candidate| {
+                        let name = &candidate.worker.name;
                         matches_request(candidate, request, spot_first)
-                            && (!spot_first || spot_pass == is_spot(candidate))
-                            && errors
-                                .get(&candidate.worker.name)
-                                .is_none_or(|(until, _)| now >= *until)
+                            && !tried.contains(name)
+                            && errors.get(name).is_none_or(|(until, _)| now >= *until)
                     })
-                    .map(|candidate| {
-                        let excluded: Vec<_> = slot_errors
+                    .map(|candidate| Want {
+                        candidate: candidate.clone(),
+                        excluded: slot_errors
                             .get(&candidate.worker.name)
                             .into_iter()
                             .flat_map(|failures| failures.keys().copied())
-                            .collect();
-                        (candidate, excluded)
+                            .collect(),
                     })
                     .collect();
-                for (index, (candidate, excluded)) in eligible.iter().enumerate() {
-                    if Instant::now() >= deadline {
+                if spot_first {
+                    wants.sort_by_key(|want| !is_spot(&want.candidate));
+                }
+                let Some(Grant { want, rest, slot }) = place.ask(wants, &self.slots)? else {
+                    break;
+                };
+                let Want {
+                    candidate,
+                    excluded,
+                } = want;
+                let name = candidate.worker.name.clone();
+                // Each Tart slot has its own lock, so a held slot must
+                // not keep the scheduler from the worker's other slots.
+                let resource_worker = candidate
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.slot_resources.is_some())
+                    || candidate.worker.platform == "darwin/arm64";
+                let failed_slot = resource_worker.then_some(slot.number);
+                let mut budget = deadline.saturating_duration_since(Instant::now());
+                if resource_worker && excluded.len() + 1 < usize::from(candidate.worker.slots.get())
+                {
+                    budget = budget.min(ADMISSION_WITH_FALLBACK_TIMEOUT);
+                }
+                // Leave time for a free fallback without leasing it. The
+                // current lease drops on failure before the next iteration.
+                for other in rest
+                    .iter()
+                    .map(|want| &want.candidate)
+                    .filter(|other| !spot_first || is_spot(other) == is_spot(&candidate))
+                {
+                    let worker = &other.worker;
+                    if self.slots.occupied(worker)? < u32::from(worker.slots.get())
+                        && !self.slots.worker_flags(&worker.name)?.0
+                    {
+                        budget = budget
+                            .min(ADMISSION_WITH_FALLBACK_TIMEOUT)
+                            .min(deadline.saturating_duration_since(Instant::now()) / 2);
                         break;
                     }
-                    // Each Tart slot has its own lock, so a held slot must
-                    // not keep the scheduler from the worker's other slots.
-                    let resource_worker = candidate
-                        .target
-                        .as_ref()
-                        .is_some_and(|target| target.slot_resources.is_some())
-                        || candidate.worker.platform == "darwin/arm64";
-                    let fleet = candidate
-                        .target
-                        .as_ref()
-                        .and_then(|target| target.fleet.as_ref());
-                    let slot = if let Some(fleet) = fleet {
-                        self.slots.try_acquire_for_worker(
-                            &candidate.worker,
-                            if resource_worker { excluded } else { &[] },
-                            Some(fleet),
-                        )?
-                    } else if resource_worker {
-                        self.slots
-                            .try_acquire_excluding(&candidate.worker, excluded)?
-                    } else {
-                        self.slots.try_acquire(&candidate.worker)?
-                    };
-                    let Some(slot) = slot else {
-                        continue;
-                    };
-                    let failed_slot = resource_worker.then_some(slot.number);
-                    let mut budget = deadline.saturating_duration_since(Instant::now());
-                    if resource_worker
-                        && excluded.len() + 1 < usize::from(candidate.worker.slots.get())
-                    {
-                        budget = budget.min(ADMISSION_WITH_FALLBACK_TIMEOUT);
-                    }
-                    // Leave time for a free fallback without leasing it. The
-                    // current lease drops on failure before the next iteration.
-                    for (other, _) in &eligible[index + 1..] {
-                        let worker = &other.worker;
-                        if self.slots.occupied(worker)? < u32::from(worker.slots.get())
-                            && !self.slots.worker_flags(&worker.name)?.0
-                        {
-                            budget = budget
-                                .min(ADMISSION_WITH_FALLBACK_TIMEOUT)
-                                .min(deadline.saturating_duration_since(Instant::now()) / 2);
-                            break;
+                }
+                let connected = timeout(
+                    budget,
+                    self.connect(
+                        slot,
+                        candidate.target,
+                        job,
+                        &ticket.id,
+                        attempt,
+                        (job_timeout, storage, None),
+                    ),
+                )
+                .await
+                .context("worker readiness timed out")
+                .and_then(|result| result);
+                match connected {
+                    Ok(ready) => {
+                        // A notice can arrive while the engine connection is opening.
+                        if !self.slots.worker_flags(&ready.slot.worker.name)?.0 {
+                            return Ok(ready);
                         }
                     }
-                    let connected = timeout(
-                        budget,
-                        self.connect(
-                            slot,
-                            candidate.target.clone(),
-                            job,
-                            &ticket.id,
-                            attempt,
-                            (job_timeout, storage, None),
-                        ),
-                    )
-                    .await
-                    .context("worker readiness timed out")
-                    .and_then(|result| result);
-                    let name = &candidate.worker.name;
-                    match connected {
-                        Ok(ready) => {
-                            // A notice can arrive while the engine connection is opening.
-                            if !self.slots.worker_flags(&ready.slot.worker.name)?.0 {
-                                return Ok(ready);
-                            }
-                        }
-                        Err(error) => {
-                            let failure = (
-                                Instant::now() + Duration::from_secs(5),
-                                format!("{error:#}"),
-                            );
-                            if let Some(number) = failed_slot {
-                                slot_errors
-                                    .entry(name.clone())
-                                    .or_default()
-                                    .insert(number, failure);
-                                new_slot_failure = true;
-                            } else {
-                                errors.insert(name.clone(), failure);
-                            }
+                    Err(error) => {
+                        let failure = (
+                            Instant::now() + Duration::from_secs(5),
+                            format!("{error:#}"),
+                        );
+                        if let Some(number) = failed_slot {
+                            slot_errors
+                                .entry(name.clone())
+                                .or_default()
+                                .insert(number, failure);
+                            new_slot_failure = true;
+                        } else {
+                            errors.insert(name.clone(), failure);
                         }
                     }
                 }
+                tried.insert(name);
             }
             let now = Instant::now();
             if now >= deadline || (wait.is_zero() && (refresh || !managed) && !new_slot_failure) {
@@ -208,7 +212,11 @@ impl Pool {
                 // A pass with no new failures found no untried free slot.
                 // Retry an exhausted worker after even its last failure cools.
                 slot_errors.retain(|_, failures| failures.values().any(|(until, _)| now < *until));
-                sleep_until((now + Duration::from_secs(1)).min(deadline)).await;
+                tokio::select! {
+                    biased;
+                    () = place.granted() => {}
+                    () = sleep_until((now + Duration::from_secs(1)).min(deadline)) => {}
+                }
             }
             refresh = true;
         }
@@ -432,3 +440,6 @@ pub(super) fn matches_request(candidate: &Candidate, request: &Request, spot_fir
         _ => true,
     }
 }
+
+#[cfg(test)]
+mod tests;

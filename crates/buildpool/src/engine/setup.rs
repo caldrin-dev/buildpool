@@ -1,6 +1,6 @@
 //! Builds a pool: from worker settings alone, from a config file, or for a
 //! controller.
-use super::{Pool, close, readiness, start, tart};
+use super::{Pool, close, line, readiness, start, tart};
 use crate::egress::{self, Egress};
 use crate::slots::Slots;
 use crate::source_files::SourceFiles;
@@ -19,6 +19,7 @@ impl Pool {
             egress: None,
             leased_egress: None,
             slots: Slots::open(state)?,
+            line: line::Line::default(),
             source_files: None,
             storage: None,
             dagger,
@@ -112,6 +113,7 @@ impl Pool {
             egress,
             leased_egress: None,
             slots: Slots::Sqlite(database),
+            line: line::Line::default(),
             source_files,
             storage,
             dagger,

@@ -14,7 +14,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 mod spot;
-pub(crate) use spot::{SPOT_CONFIG, reclaimed_spot_worker};
+pub(crate) use spot::{SPOT_CONFIG, reclaimed_spot_worker, silent_ec2};
 
 /// An engine behind a forward that accepts every connection. It drops the
 /// first `refusals` and answers later ones. Returns its URL and the number of

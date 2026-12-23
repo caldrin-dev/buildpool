@@ -38,7 +38,7 @@ pub(crate) struct Target {
     pub fleet: Option<FleetMembership>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct FleetMembership {
     pub group: String,
     pub launch_template: Option<LaunchTemplate>,

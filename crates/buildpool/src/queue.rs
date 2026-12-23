@@ -113,6 +113,18 @@ impl Ticket {
         matches!(&self.storage, Storage::Sqlite { .. })
     }
 
+    /// Where the job stands among those of its process that wait for a slot: the lowest is
+    /// served first. A controller job keeps its number, so also its turn, over a restart and
+    /// a retry.
+    pub(crate) fn order(&self) -> i64 {
+        match &self.storage {
+            Storage::Sqlite { id, .. } => *id,
+            Storage::Files { .. } | Storage::Reserved { .. } => {
+                i64::try_from(self.request.submitted_ms).unwrap_or(i64::MAX)
+            }
+        }
+    }
+
     pub fn waiting(&self) -> Result<()> {
         match &self.storage {
             Storage::Reserved { .. } => Ok(()),

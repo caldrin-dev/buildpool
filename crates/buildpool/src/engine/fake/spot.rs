@@ -1,4 +1,4 @@
-//! A Spot worker that EC2 has reclaimed, without an AWS account.
+//! A Spot worker that EC2 has reclaimed and an EC2 that never answers, without an AWS account.
 use crate::{
     Market, Pool, Provider,
     aws::Aws,
@@ -71,6 +71,21 @@ async fn terminated() -> SdkConfig {
     );
     let app = Router::new().fallback(move || async move { reply });
     tokio::spawn(async move { axum::serve(listener, app).await });
+    settings(endpoint)
+}
+
+/// Gives `pool` an EC2 API that accepts connections and never answers.
+pub(crate) async fn silent_ec2(pool: &Pool) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _open = listener;
+        std::future::pending::<()>().await;
+    });
+    assert!(pool.aws.set(Aws::new(&settings(endpoint))).is_ok());
+}
+
+fn settings(endpoint: String) -> SdkConfig {
     let credentials = Credentials::new("test", "test", None, None, "test");
     SdkConfig::builder()
         .behavior_version(BehaviorVersion::latest())

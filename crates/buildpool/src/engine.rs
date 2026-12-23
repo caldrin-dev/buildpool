@@ -27,6 +27,7 @@ mod authorization;
 mod close;
 #[cfg(test)]
 pub(crate) mod fake;
+mod line;
 mod readiness;
 mod remote;
 mod setup;
@@ -42,6 +43,8 @@ pub struct Pool {
     /// A pull agent's pinned trust for the egress of leased AWS slots.
     leased_egress: Option<egress::Pinned>,
     slots: Slots,
+    /// The jobs of this process that wait for a slot.
+    line: line::Line,
     source_files: Option<SourceFiles>,
     storage: Option<Storage>,
     dagger: PathBuf,
