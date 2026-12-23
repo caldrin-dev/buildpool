@@ -80,7 +80,7 @@ async fn a_key_is_free_again_if_its_job_ended_unstarted_before_anyone_knew_its_n
     let job = scene.detach(Some("key-1")).await.unwrap();
     assert_eq!(job.id(), 2);
     // From here on the key keeps its job, also once that has ended.
-    assert!(job.cancel(&scene.submitter).await.unwrap());
+    assert!(job.cancel(&Link::new(&scene.submitter)).await.unwrap());
     assert_eq!(scene.detach(Some("key-1")).await.unwrap().id(), 2);
 }
 
@@ -166,7 +166,7 @@ async fn a_refused_credential_and_an_unknown_job_end_a_submitter_at_once() {
     let unknown = "the controller does not know this job";
     let report = job.report(&scene.submitter).await;
     assert!(report.error.unwrap().starts_with(unknown));
-    let error = job.cancel(&scene.submitter).await.unwrap_err();
+    let error = job.cancel(&Link::new(&scene.submitter)).await.unwrap_err();
     assert!(format!("{error:#}").contains(unknown), "{error:#}");
 }
 

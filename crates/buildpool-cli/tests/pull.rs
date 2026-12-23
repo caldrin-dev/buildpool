@@ -84,11 +84,10 @@ fn a_second_interruption_leaves_without_the_controller() {
     let by_key = format!("{left}; the job with key build-1 may still run");
     let by_number = format!("{left}; job 7 may still run");
     let numbering = controller(vec![Answer::Json("7")]);
-    // The wait for a numbered job and its cancellation each tell of the outage.
-    for (name, server, options, outages, last) in [
-        ("foreground", AWAY, &[][..], 1, left),
-        ("unnumbered", AWAY, KEYED, 1, &by_key),
-        ("numbered", &numbering, KEYED, 2, &by_number),
+    for (name, server, options, last) in [
+        ("foreground", AWAY, &[][..], left),
+        ("unnumbered", AWAY, KEYED, &by_key),
+        ("numbered", &numbering, KEYED, &by_number),
     ] {
         let root = scene(name);
         let mut submitter = submitter(&root, server, options).spawn().unwrap();
@@ -106,7 +105,7 @@ fn a_second_interruption_leaves_without_the_controller() {
         assert_eq!(output.status.code(), Some(130), "{name}: {seen:?}");
         assert!(output.stdout.is_empty());
         let told = seen.iter().filter(|line| line.contains("does not answer"));
-        assert_eq!(told.count(), outages, "{name}: {seen:?}");
+        assert_eq!(told.count(), 1, "{name}: {seen:?}");
         assert!(seen.last().unwrap().ends_with(last), "{name}: {seen:?}");
         // The foreground job's private copy of the source is gone, so no agent
         // can start it. A keyed job stays for whoever repeats its key.
