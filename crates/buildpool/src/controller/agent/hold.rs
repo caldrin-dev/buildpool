@@ -312,7 +312,8 @@ impl<'a, H: Holder> Hold<'a, H> {
             if unavailable(&error) && passed() >= self.terms.renewal {
                 let sent = self.holder.now();
                 // Any other answer leaves the lease as it is. The next report
-                // finds out what became of it.
+                // finds out what became of it. No answer is logged here: this
+                // is still the outage that the report was logged for.
                 if let Some(Ok(true)) = stopping.run_until_cancelled(self.holder.renew()).await {
                     self.accepted(sent);
                 }
