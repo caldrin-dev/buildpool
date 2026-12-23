@@ -244,7 +244,7 @@ impl Database {
                 return Ok(false);
             }
             record(tx, id, now, Outcome::InfrastructureError, Timing::default())?;
-            finish_in(tx, id, Err(anyhow!("{reason}")), false, now)?;
+            finish_in(tx, id, &Err(anyhow!("{reason}")), false, now)?;
             Ok(true)
         })?;
         if refused {

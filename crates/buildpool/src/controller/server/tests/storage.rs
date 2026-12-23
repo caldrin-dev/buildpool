@@ -96,7 +96,7 @@ read_role = "arn:aws:iam::123456789012:role/blob-reader"
             .direct()
             .finish(
                 id,
-                Ok(StorageResult {
+                &Ok(StorageResult {
                     command: crate::JobResult {
                         worker: "test-worker".to_owned(),
                         slot: 1,

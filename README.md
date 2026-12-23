@@ -22,6 +22,8 @@ Run with `--provider mac` or `--provider aws` to constrain placement. Buildpool 
 
 `buildpool serve` owns the queue, leases, AWS reconciliation, and job history. It binds to loopback and requires the same `BUILDPOOL_API_TOKEN` on the server and its clients. Start one controller per worker pool and use a local disk for its SQLite database. The default path is `.buildpool-state/controller.sqlite` beside the configuration file. Set `--max-in-flight` as the startup default for how many jobs can have a slot at once, pull jobs included. The same number bounds how many jobs of each kind the controller takes from the queue to wait for a slot. Use `buildpool config max-in-flight 8` to change it live. If you lower the limit, jobs that have a slot finish, and a job that waits for one gets it once fewer jobs than the new limit have one. The API setting persists across restarts. In this mode the controller performs the work of `manage`.
 
+If another process, such as a backup or a `sqlite3` shell, keeps the controller's database locked for more than 4 seconds, the controller goes on. Running jobs continue, but none starts or ends in the history until the lock is gone, and then the controller catches up by itself. Requests that change something get a 503 reply meanwhile. The controller logs `writing to the controller database failed` when this begins and `recovered` when it is over. A pull job that ends while the database stays locked can lose its result: its agent reports it for at most 30 seconds after the last lease renewal, and the job is then `interrupted`.
+
 ```sh
 export BUILDPOOL_API_TOKEN="$(openssl rand -hex 32)"
 buildpool --config buildpool.toml serve --workspace-root /path/to/worktrees

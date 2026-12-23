@@ -1,3 +1,4 @@
+use super::database::{Locked, is_locked};
 use super::{
     AsyncDatabase, ControllerCapacity, ControllerConfig, Database, JobEvent, JobTimings, JobView,
     StorageResult,
@@ -352,6 +353,10 @@ impl IntoResponse for ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
+        // The database logs a lockout itself. Clients repeat a request after any 5xx status.
+        if is_locked(&error) {
+            return Self(StatusCode::SERVICE_UNAVAILABLE, Locked.to_string());
+        }
         crate::log_line!("buildpool: controller error: {error:#}");
         Self(
             StatusCode::INTERNAL_SERVER_ERROR,

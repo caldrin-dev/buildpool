@@ -216,7 +216,7 @@ async fn maintenance_drains_claims_and_preserves_queue_after_restart() {
         .direct()
         .finish(
             running.id,
-            Ok(StorageResult {
+            &Ok(StorageResult {
                 command: JobResult {
                     worker: "engine".into(),
                     slot,
@@ -304,7 +304,7 @@ async fn maintenance_drains_claims_and_preserves_queue_after_restart() {
                 .direct()
                 .finish(
                     queued[index].id,
-                    Err(anyhow::anyhow!("admission failed")),
+                    &Err(anyhow::anyhow!("admission failed")),
                     false,
                 )
                 .unwrap();

@@ -1,8 +1,8 @@
 //! A local ticket has no remote execution authority. Only its originating
 //! worker can claim it. Local work is never implicitly retryable.
 use super::{
-    Database, JOB_FIELDS, LocalConflict, event, finish_in, in_flight::pull_has_room, job_row,
-    maintenance, now_ms, record_in, submission, timestamp_ms,
+    Database, JOB_FIELDS, LocalConflict, event, finish_in, in_flight::pull_has_room, is_locked,
+    job_row, maintenance, now_ms, record_in, submission, timestamp_ms,
 };
 use crate::{
     Attempt, JobResult, Market, Outcome, Provider, Timing,
@@ -24,12 +24,14 @@ mod remote;
 mod restart;
 #[cfg(test)]
 mod tests;
+mod unsaved;
 
 pub(crate) use clock::SystemClock;
 use clock::{Clock, Now};
 pub(crate) use remote::Offer;
 pub(super) use remote::{migrate, pending_remote};
 pub(super) use restart::{LEASED, restart};
+pub(super) use unsaved::Unsaved;
 
 /// What a poll must still satisfy once it holds the database.
 pub(crate) struct Admission {
@@ -127,23 +129,30 @@ impl Database {
         ticket: &LocalTicket,
         cancel: bool,
     ) -> Result<Option<JobView>> {
-        let view = self.transaction(|tx| {
-            let Some((id, original)) = by_handle(tx, worker, ticket)? else {
-                return Ok(None);
-            };
-            if original != serde_json::to_string(ticket)? {
-                return Ok(None);
-            }
-            if cancel {
-                return submission::cancel_in(tx, id);
-            }
-            Ok(Some(tx.query_row(
-                &format!("SELECT {JOB_FIELDS} FROM jobs WHERE id=?1"),
-                [id],
-                job_row,
-            )?))
+        let find = |conn: &Connection| -> Result<Option<i64>> {
+            let found = by_handle(conn, worker, ticket)?;
+            let request = serde_json::to_string(ticket)?;
+            Ok(found.and_then(|(id, original)| (original == request).then_some(id)))
+        };
+        if !cancel {
+            // A submitter asks for the status all the time and gives up after a while without
+            // an answer, so this must work while the database is locked.
+            return self.read(|conn| {
+                let Some(id) = find(conn)? else {
+                    return Ok(None);
+                };
+                Ok(Some(conn.query_row(
+                    &format!("SELECT {JOB_FIELDS} FROM jobs WHERE id=?1"),
+                    [id],
+                    job_row,
+                )?))
+            });
+        }
+        let view = self.transaction(|tx| match find(tx)? {
+            Some(id) => submission::cancel_in(tx, id),
+            None => Ok(None),
         })?;
-        if cancel && view.is_some() {
+        if view.is_some() {
             self.notify().notify_waiters();
         }
         Ok(view)
@@ -278,15 +287,19 @@ impl Database {
         &self,
         worker: &str,
         lease: &Lease,
-        clock: impl Clock,
+        clock: impl Clock + Copy,
     ) -> Result<bool> {
-        self.timed_transaction(clock, |tx, _, lease_now| {
+        let renewed = self.timed_transaction(clock, |tx, _, lease_now| {
             if !matches!(lookup(tx, worker, lease, lease_now)?, State::Active) {
                 return Ok(false);
             }
             renew(tx, lease.job_id, lease_now)?;
             Ok(true)
-        })
+        });
+        match renewed {
+            Err(error) if is_locked(&error) => self.renew_unsaved(worker, lease, clock),
+            renewed => renewed,
+        }
     }
 
     /// Fails a job the controller claimed but cannot hand out, such as a
@@ -306,7 +319,7 @@ impl Database {
             let id = lease.job_id;
             record(tx, id, now, Outcome::InfrastructureError, Timing::default())?;
             release(tx, id, None, false)?;
-            finish_in(tx, id, Err(anyhow!("{reason}")), false, now)?;
+            finish_in(tx, id, &Err(anyhow!("{reason}")), false, now)?;
             Ok(true)
         })?;
         if failed {
@@ -379,7 +392,7 @@ impl Database {
                 end(tx, id, now, status, reason)?;
             } else {
                 let result = result.ok_or_else(|| anyhow!("local execution failed"));
-                finish_in(tx, id, result, false, now)?;
+                finish_in(tx, id, &result, false, now)?;
             }
             Ok((accepted, true, noted))
         })?;
@@ -419,7 +432,7 @@ impl Database {
                     );
                 }
                 record(tx, id, now, Outcome::QueueDeadline, Timing::default())?;
-                finish_in(tx, id, Err(anyhow!(reason)), false, now)?;
+                finish_in(tx, id, &Err(anyhow!(reason)), false, now)?;
             }
             Ok(interrupted || !expired.is_empty())
         })?;
@@ -650,7 +663,7 @@ fn interrupt(tx: &Transaction<'_>, now: u64, lease_now: u64) -> Result<bool> {
         record(tx, *id, now, outcome, Timing::default())?;
         release(tx, *id, None, false)?;
         if outcome == Outcome::Cancelled {
-            finish_in(tx, *id, Err(anyhow!(reason)), false, now)?;
+            finish_in(tx, *id, &Err(anyhow!(reason)), false, now)?;
         } else {
             end(tx, *id, now, "interrupted", reason)?;
         }

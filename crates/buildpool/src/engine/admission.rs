@@ -4,6 +4,7 @@ use super::{
 };
 use crate::aws::Tunnel;
 use crate::config::{AwsConfig, Transport};
+use crate::controller::is_locked;
 use crate::controller::pull::EgressGrant;
 use crate::dagger::Session;
 use crate::fleet::{self, Candidate, Target};
@@ -16,7 +17,7 @@ use std::{
     collections::{HashMap, HashSet},
     time::Duration,
 };
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 const STATIC_CONNECTION_TIMEOUT: Duration = Duration::from_secs(12);
 const MANAGED_CONNECTION_TIMEOUT: Duration = Duration::from_secs(25);
@@ -39,9 +40,17 @@ const _: () = assert!(
 impl Pool {
     /// Looks for a slot. No pull job can start until this returns, so the two
     /// together stay within the controller's job limit.
-    fn look(&self, place: &Place<'_>, ticket: &Ticket, avoid: Avoid) -> Result<Option<Grant>> {
-        let room = ticket.room()?;
-        place.ask(avoid, self.config.aws.as_ref(), &self.slots, room.jobs)
+    async fn look(
+        &self,
+        place: &Place<'_>,
+        ticket: &Ticket,
+        avoid: impl Fn() -> Avoid,
+    ) -> Result<Option<Grant>> {
+        let look = || {
+            let room = ticket.room()?;
+            place.ask(avoid(), self.config.aws.as_ref(), &self.slots, room.jobs)
+        };
+        self.slots.patiently(look).await
     }
 
     pub(super) async fn acquire(
@@ -111,6 +120,13 @@ impl Pool {
                                 .then(|| inventory.problems.join("; "));
                             place.renew(inventory.candidates);
                         }
+                        Ok(Err(error)) if is_locked(&error) => {
+                            sleep(Duration::from_secs(1)).await;
+                            if wait.is_zero() {
+                                deadline = Instant::now() + IMMEDIATE_ADMISSION_TIMEOUT;
+                            }
+                            continue;
+                        }
                         Ok(Err(error)) => cloud_problem = Some(format!("{error:#}")),
                         Err(_) => cloud_problem = Some("AWS inventory refresh timed out".into()),
                     },
@@ -122,7 +138,7 @@ impl Pool {
                 if Instant::now() >= deadline {
                     break;
                 }
-                let avoid = Avoid {
+                let avoid = || Avoid {
                     tried: tried.clone(),
                     workers: errors
                         .iter()
@@ -133,11 +149,17 @@ impl Pool {
                         .map(|(name, failures)| (name.clone(), failures.keys().copied().collect()))
                         .collect(),
                 };
+                let asked = Instant::now();
+                let grant = self.look(&place, ticket, avoid).await?;
+                if wait.is_zero() {
+                    // The time is for connecting, not for a locked database.
+                    deadline += asked.elapsed();
+                }
                 let Some(Grant {
                     candidate,
                     rest,
                     slot,
-                }) = self.look(&place, ticket, avoid)?
+                }) = grant
                 else {
                     break;
                 };

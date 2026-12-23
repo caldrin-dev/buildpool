@@ -139,6 +139,14 @@ impl Slots {
         Ok(Self::Files(directory.canonicalize()?))
     }
 
+    /// Does `work`, again for as long as another process has the controller database locked.
+    pub(crate) async fn patiently<T>(&self, mut work: impl FnMut() -> Result<T>) -> Result<T> {
+        match self {
+            Self::Files(_) => work(),
+            Self::Sqlite(database) => database.patiently(work).await,
+        }
+    }
+
     pub(crate) fn exclusive(&self, name: &str) -> Result<Option<Exclusive>> {
         match self {
             Self::Files(dir) => Ok(lock(&dir.join(format!("{name}.gate")), false)?

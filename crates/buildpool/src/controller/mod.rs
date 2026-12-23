@@ -29,7 +29,7 @@ mod worker_state;
 
 pub use client::Client;
 #[cfg(feature = "engine")]
-pub(crate) use database::{Admission, Database, Offer, SystemClock};
+pub(crate) use database::{Admission, Database, Offer, SystemClock, is_locked};
 #[cfg(feature = "engine")]
 pub(crate) use protocol::StoredSubmission;
 pub use protocol::{
