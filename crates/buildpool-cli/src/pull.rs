@@ -205,10 +205,7 @@ async fn finish(client: &PullClient, job: &PullJob, timings: bool) -> Result<u8>
     match job.wait(client).await {
         Ok(Some(result)) => print_result(result, timings),
         Ok(None) => Ok(130),
-        Err(error) => match job.error()? {
-            Some(message) => bail!("job {}: {message}", job.id()),
-            None => Err(error),
-        },
+        Err(error) => Err(error.context(format!("job {}", job.id()))),
     }
 }
 

@@ -1,7 +1,7 @@
 use super::*;
 use crate::controller::pull::{LocalTicket, Refused};
 use reqwest::StatusCode;
-use std::{collections::VecDeque, future::pending};
+use std::{collections::VecDeque, future::pending, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -38,6 +38,9 @@ struct Script {
     jump: Option<(usize, i64)>,
     /// How long the submitter waits for its job.
     patience: Duration,
+    outage: Outage,
+    /// What the outage logged.
+    lines: Arc<Mutex<Vec<String>>>,
 }
 
 impl Script {
@@ -89,7 +92,12 @@ impl Script {
 }
 
 fn script(replies: &[Reply], last: Reply) -> Script {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let log = move |line: &str| sink.lock().unwrap().push(line.to_owned());
     Script {
+        outage: Outage::with_sink(Box::new(log)),
+        lines,
         replies: Mutex::new(replies.iter().copied().collect()),
         last,
         started: Instant::now(),
@@ -102,7 +110,7 @@ fn script(replies: &[Reply], last: Reply) -> Script {
 /// Runs a job under a lease claimed now. Returns when it had to stop, or None
 /// if it still ran after ten minutes.
 async fn stopped(script: &Script) -> Option<Duration> {
-    let hold = Hold::new(script, TERMS, script.now());
+    let hold = Hold::new(script, TERMS, script.now(), &script.outage);
     let kept = timeout(Duration::from_secs(600), hold.keep()).await;
     assert!(kept.is_ok() || hold.valid());
     kept.ok().map(|()| script.started.elapsed())
@@ -191,7 +199,7 @@ async fn a_wall_clock_jump_stops_the_job_before_the_next_renewal() {
         let claimed = script.now();
         script.jump = Some((0, by));
         let stop = CancellationToken::new();
-        let hold = Hold::new(&script, TERMS, claimed);
+        let hold = Hold::new(&script, TERMS, claimed, &script.outage);
         // The job is first polled long before the first renewal is due.
         let stopped = hold.guard(&stop, async { stop.is_cancelled() }).await;
         assert_eq!(stopped, stops, "{by}");
@@ -202,7 +210,7 @@ async fn a_wall_clock_jump_stops_the_job_before_the_next_renewal() {
 #[tokio::test(start_paused = true)]
 async fn a_job_that_must_stop_is_awaited_until_it_ended() {
     let script = script(&[], Reply::Withdrawn);
-    let hold = Hold::new(&script, TERMS, script.now());
+    let hold = Hold::new(&script, TERMS, script.now(), &script.outage);
     let stop = CancellationToken::new();
     let job = async {
         stop.cancelled().await;
@@ -235,7 +243,7 @@ async fn reported(
         engine: None,
         cut: None,
     };
-    let hold = Hold::new(&script, TERMS, claimed);
+    let hold = Hold::new(&script, TERMS, claimed, &script.outage);
     let accepted = hold.complete(&completion, stopping).await;
     let sent = script.sent.lock().unwrap().clone();
     (accepted, sent)
@@ -292,6 +300,43 @@ async fn a_definite_answer_to_a_report_is_final() {
         let (accepted, sent) = reported(script(&[], reply), Duration::ZERO, &serving).await;
         assert_eq!(accepted.ok(), goes_on.then_some(false));
         assert_eq!(sent.len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outage_is_told_once_across_requests_and_so_is_its_end() {
+    let completion = Completion {
+        lease: lease(),
+        exit_code: None,
+        timing: Default::default(),
+        engine: None,
+        cut: None,
+    };
+    let serving = CancellationToken::new();
+    let error = Refused(StatusCode::SERVICE_UNAVAILABLE);
+    let renewing = format!("buildpool: renewing a lease failed, retrying: {error}");
+    let reporting = format!("buildpool: reporting the end of job 13 failed, retrying: {error}");
+    let back = "buildpool: the controller answers again".to_owned();
+    let refused = Reply::Status(StatusCode::BAD_REQUEST);
+    // Any answer ends the outage, also one that the lease is over.
+    for answer in [HELD, Reply::Withdrawn, refused] {
+        // The outage begins with a renewal, and only the report is answered.
+        let script = script(&[], DOWN);
+        let hold = Hold::new(&script, TERMS, script.now(), &script.outage);
+        assert!(!hold.renew().await);
+        script.replies.lock().unwrap().extend([DOWN, DOWN, answer]);
+        let _: bool = hold.complete(&completion, &serving).await.unwrap();
+        let expected = [&renewing, &reporting, &back].map(Clone::clone);
+        assert_eq!(*script.lines.lock().unwrap(), expected);
+        // A renewal ends one too, and begins the next.
+        script.lines.lock().unwrap().clear();
+        script.replies.lock().unwrap().extend([DOWN, answer]);
+        let hold = Hold::new(&script, TERMS, script.now(), &script.outage);
+        hold.renew().await;
+        assert_eq!(
+            *script.lines.lock().unwrap(),
+            [&renewing, &back].map(Clone::clone)
+        );
     }
 }
 

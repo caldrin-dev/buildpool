@@ -8,7 +8,7 @@
 use super::super::pull::{
     Completion, LEASE_MS, Lease, Poll, PullClient, REQUEST_LIMIT, denied, unanswered,
 };
-use super::{link::LONGEST_PAUSE, pause};
+use super::{link::LONGEST_PAUSE, outage::Outage, pause};
 use crate::{engine::SESSION_STOP, queue::now_ms};
 use anyhow::Result;
 use std::{
@@ -145,20 +145,22 @@ impl Holder for Leased<'_> {
     }
 }
 
-pub(super) struct Hold<H> {
+pub(super) struct Hold<'a, H> {
     holder: H,
     terms: Terms,
     /// When the last request the controller accepted was about to be sent.
     renewed: Mutex<Moment>,
+    outage: &'a Outage,
 }
 
-impl<H: Holder> Hold<H> {
+impl<'a, H: Holder> Hold<'a, H> {
     /// `claimed` is a moment before the request that leased the job.
-    pub(super) fn new(holder: H, terms: Terms, claimed: Moment) -> Self {
+    pub(super) fn new(holder: H, terms: Terms, claimed: Moment, outage: &'a Outage) -> Self {
         Self {
             holder,
             terms,
             renewed: Mutex::new(claimed),
+            outage,
         }
     }
 
@@ -179,7 +181,6 @@ impl<H: Holder> Hold<H> {
     /// the lease, so it is repeated for as long as the job may run. False once
     /// the job must stop.
     pub(super) async fn renew(&self) -> bool {
-        let mut reported = false;
         loop {
             if !self.holder.wanted() {
                 return false;
@@ -189,7 +190,11 @@ impl<H: Holder> Hold<H> {
                 crate::log_line!("buildpool: could not renew a lease in time, stopping its job");
                 return false;
             };
-            match timeout(left, self.holder.renew()).await {
+            let answer = timeout(left, self.holder.renew()).await;
+            if let Ok(answer) = &answer {
+                self.outage.note("renewing a lease", answer);
+            }
+            match answer {
                 // An answer that took until after the deadline is too late.
                 Ok(Ok(true)) if self.valid() => {
                     let mut renewed = self.renewed.lock().unwrap_or_else(PoisonError::into_inner);
@@ -198,21 +203,15 @@ impl<H: Holder> Hold<H> {
                     }
                     return true;
                 }
-                Ok(Err(error)) if unanswered(&error) => {
-                    if !reported {
-                        crate::log_line!("buildpool: renewing a lease failed, retrying: {error:#}");
-                        reported = true;
-                    }
-                }
-                Ok(Err(error)) => {
+                Ok(Err(error)) if !unanswered(&error) => {
                     crate::log_line!(
                         "buildpool: the controller refused to renew a lease: {error:#}"
                     );
                     return false;
                 }
                 Ok(Ok(_)) => return false,
-                // The time was up while the request was still waiting.
-                Err(_) => {}
+                // No answer, or the time was up while the request still waited.
+                Ok(Err(_)) | Err(_) => {}
             }
             sleep(self.terms.retry.min(self.left().unwrap_or_default())).await;
         }
@@ -266,9 +265,13 @@ impl<H: Holder> Hold<H> {
         completion: &Completion,
         stopping: &CancellationToken,
     ) -> Result<bool> {
+        let id = completion.lease.job_id;
+        let reporting = format!("reporting the end of job {id}");
         let mut repeated = false;
         loop {
-            let error = match self.holder.complete(completion).await {
+            let answer = self.holder.complete(completion).await;
+            self.outage.note(&reporting, &answer);
+            let error = match answer {
                 Ok(accepted) => return Ok(accepted),
                 Err(error) if denied(&error) => return Err(error),
                 Err(error) => error,
@@ -277,13 +280,10 @@ impl<H: Holder> Hold<H> {
             let left = self.terms.lease.saturating_sub(passed);
             let last = left.is_zero() || stopping.is_cancelled();
             if !unanswered(&error) || (repeated && last) {
-                crate::log_line!("buildpool: could not report a finished job: {error:#}");
+                crate::log_line!("buildpool: could not report the end of job {id}: {error:#}");
                 return Ok(false);
             }
-            if !repeated {
-                crate::log_line!("buildpool: reporting a finished job failed, retrying: {error:#}");
-                repeated = true;
-            }
+            repeated = true;
             pause(self.terms.retry.min(left), stopping).await;
         }
     }

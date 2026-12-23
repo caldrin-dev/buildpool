@@ -1,7 +1,7 @@
 //! Detached and keyed pull submissions. A durable entry outlives its
 //! submitting process, so any local process of the same user can later watch,
 //! read logs from or cancel the job by number. Ohio still sees only the ticket.
-use super::{Link, LocalTicket, PullClient, Submission, logs, spool};
+use super::{Link, LocalTicket, PullClient, Submission, logs, report::unfinished, spool};
 use crate::{
     JobResult, Outcome, Pool,
     controller::{
@@ -261,21 +261,38 @@ impl PullJob {
         logs::page(&self.dir.join("logs"), after, status, settled)
     }
 
-    /// The executor's error, when the job produced no command result.
-    pub fn error(&self) -> Result<Option<String>> {
-        spool::failure(&self.dir)
+    /// Why the job ended in the terminal `status` without a command result. The
+    /// controller knows why it ended a job as interrupted, but its reason is
+    /// left out if it does not answer now.
+    pub async fn error(&self, client: &PullClient, status: &str) -> Result<Option<String>> {
+        if status == "interrupted" {
+            let ended = client.local_status(&self.ticket).await;
+            let reason = ended.ok().and_then(|ended| ended.error);
+            return Ok(Some(JobInterrupted(reason).to_string()));
+        }
+        Ok(match spool::failure(&self.dir)? {
+            Some(message) if status != "cancelled" => {
+                Some(unfinished(&self.dir, None, &anyhow!(message)).1)
+            }
+            message => message,
+        })
     }
 
     /// Wait for the job, then publish its output once. `None` means cancelled.
     /// This fails if the controller stays away for too long, and the job then
-    /// stays as it is: whoever waits for it may ask again.
+    /// stays as it is: whoever waits for it may ask again. The error of a job
+    /// that ended is the one in its [`report`](Self::report).
     pub async fn wait(&self, client: &PullClient) -> Result<Option<JobResult>> {
-        match settle(&Link::new(client), &self.ticket, &self.dir).await? {
-            Settled::Cancelled => Ok(None),
-            Settled::Interrupted(reason) => Err(JobInterrupted(reason).into()),
-            Settled::Finished(succeeded) => self.collect(succeeded).await.map(Some),
-            Settled::Unfinished(unfinished) => Err(unfinished.error),
-        }
+        let (outcome, error) = match settle(&Link::new(client), &self.ticket, &self.dir).await? {
+            Settled::Cancelled => return Ok(None),
+            Settled::Interrupted(reason) => return Err(JobInterrupted(reason).into()),
+            Settled::Finished(succeeded) => match self.collect(succeeded).await {
+                Ok(result) => return Ok(Some(result)),
+                Err(error) => (None, error),
+            },
+            Settled::Unfinished(job) => (job.outcome, job.error),
+        };
+        Err(anyhow!(unfinished(&self.dir, outcome, &error).1))
     }
 
     pub(super) async fn settle_timed(

@@ -117,6 +117,8 @@ pub struct Completion {
 pub enum Cut {
     /// The submitter that the job belongs to is gone.
     Abandoned,
+    /// The agent is stopping, or could not keep the lease of the job.
+    Stopped,
 }
 
 #[cfg(feature = "engine")]
@@ -125,11 +127,14 @@ impl Cut {
     const fn name(self) -> &'static str {
         match self {
             Self::Abandoned => "abandoned",
+            Self::Stopped => "stopped",
         }
     }
 
     pub(super) fn parse(name: &str) -> Option<Self> {
-        [Self::Abandoned].into_iter().find(|cut| cut.name() == name)
+        [Self::Abandoned, Self::Stopped]
+            .into_iter()
+            .find(|cut| cut.name() == name)
     }
 
     /// The status, the outcome and the reason that the controller records.
@@ -139,6 +144,11 @@ impl Cut {
                 "cancelled",
                 crate::Outcome::Cancelled,
                 "the submitter left before the job ended",
+            ),
+            Self::Stopped => (
+                "interrupted",
+                crate::Outcome::Interrupted,
+                "the agent stopped the job: it was shutting down or could not keep the lease",
             ),
         }
     }

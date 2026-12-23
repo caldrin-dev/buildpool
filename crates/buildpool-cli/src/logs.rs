@@ -21,10 +21,10 @@ impl Source<'_> {
         }
     }
 
-    async fn error(&self, id: i64) -> Result<Option<String>> {
+    async fn error(&self, id: i64, status: &str) -> Result<Option<String>> {
         match self {
             Self::Controller(client) => Ok(client.job(id).await?.error),
-            Self::Pull(_, job) => job.error(),
+            Self::Pull(client, job) => job.error(client, status).await,
         }
     }
 }
@@ -108,7 +108,7 @@ pub(super) async fn run(source: &Source<'_>, options: Options) -> Result<u8> {
                 }
                 emit(&entry, options.json)?;
             }
-            if let Some(error) = source.error(options.id).await? {
+            if let Some(error) = source.error(options.id, &page.status).await? {
                 eprintln!("{error}");
             }
             return Ok(match page.status.as_str() {

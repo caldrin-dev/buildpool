@@ -20,6 +20,11 @@ const ABANDONED: (&str, Outcome, Option<&str>) = (
     Outcome::Cancelled,
     Some("the submitter left before the job ended"),
 );
+const STOPPED: (&str, Outcome, Option<&str>) = (
+    "interrupted",
+    Outcome::Interrupted,
+    Some("the agent stopped the job: it was shutting down or could not keep the lease"),
+);
 
 /// Reports `completion` with a query string of any release.
 async fn report(url: &str, query: &str, completion: &Completion) -> bool {
@@ -42,9 +47,12 @@ async fn the_reason_counts_only_for_a_job_that_has_nothing_better_to_say() {
         ("", None, FAILED, 0),
         ("?ended=evaporated", None, FAILED, 0),
         ("?ended=abandoned", None, ABANDONED, 0),
+        ("?ended=stopped", None, STOPPED, 0),
         ("?ended=abandoned", Some(0), passed, 0),
+        ("?ended=stopped", Some(0), passed, 0),
         // A dead engine is reported as before.
         ("?engine=refused&ended=abandoned", None, FAILED, 1),
+        ("?engine=refused&ended=stopped", None, FAILED, 1),
         // An engine fault of a newer release reads as none.
         ("?engine=melted&ended=abandoned", None, ABANDONED, 0),
     ] {
@@ -80,16 +88,18 @@ async fn the_reason_counts_only_for_a_job_that_has_nothing_better_to_say() {
 
 #[tokio::test]
 async fn a_pending_cancellation_wins_over_the_reason() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, url, completion) = leased(dir.path()).await;
-    let submitter = PullClient::new(&url, &"b".repeat(64)).unwrap();
-    assert!(submitter.cancel(&completion.lease.ticket).await.unwrap());
-    // As without the parameter, the agent is told that its report is void.
-    assert!(!report(&url, "?ended=abandoned", &completion).await);
-    let job = app.database.direct().job(completion.lease.job_id);
-    let job = job.unwrap().unwrap();
-    assert_eq!((job.status.as_str(), job.error), ("cancelled", None));
-    app.shutdown.cancel();
+    for query in ["?ended=abandoned", "?ended=stopped"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, url, completion) = leased(dir.path()).await;
+        let submitter = PullClient::new(&url, &"b".repeat(64)).unwrap();
+        assert!(submitter.cancel(&completion.lease.ticket).await.unwrap());
+        // As without the parameter, the agent is told that its report is void.
+        assert!(!report(&url, query, &completion).await);
+        let job = app.database.direct().job(completion.lease.job_id);
+        let job = job.unwrap().unwrap();
+        assert_eq!((job.status.as_str(), job.error), ("cancelled", None));
+        app.shutdown.cancel();
+    }
 }
 
 #[tokio::test]
@@ -111,12 +121,14 @@ async fn an_older_controller_accepts_a_report_with_a_reason() {
     let url = format!("http://{}", socket.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(socket, old).await });
     let agent = PullClient::new(&url, &"a".repeat(64)).unwrap();
-    completion.cut = Some(Cut::Abandoned);
-    assert!(agent.complete(&completion).await.unwrap());
+    for cut in [Cut::Abandoned, Cut::Stopped] {
+        completion.cut = Some(cut);
+        assert!(agent.complete(&completion).await.unwrap());
+    }
     // Only one of the two is sent, and it is the one that counts.
     completion.engine = Some(EngineFault::Refused);
     assert!(agent.complete(&completion).await.unwrap());
-    let expected = ["ended=abandoned", "engine=refused"];
+    let expected = ["ended=abandoned", "ended=stopped", "engine=refused"];
     assert_eq!(*queries.lock().unwrap(), expected);
     app.shutdown.cancel();
 }

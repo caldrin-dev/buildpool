@@ -85,6 +85,7 @@ async fn complete(
     completion.engine = query
         .get("engine")
         .and_then(|name| crate::controller::EngineFault::parse(name));
+    completion.cut = query.get("ended").and_then(|name| Cut::parse(name));
     let number = controller.completions.fetch_add(1, Ordering::SeqCst);
     (controller.answer)(Call::Complete(completion.into()), number).map(Json)
 }
@@ -139,6 +140,15 @@ impl Scene {
         stop: &CancellationToken,
         answer: impl Fn(Call, u64) -> Answer<bool> + Send + Sync + 'static,
     ) -> Result<()> {
+        self.serve_on(TERMS, stop, answer).await
+    }
+
+    async fn serve_on(
+        &self,
+        terms: Terms,
+        stop: &CancellationToken,
+        answer: impl Fn(Call, u64) -> Answer<bool> + Send + Sync + 'static,
+    ) -> Result<()> {
         let controller = Controller {
             ticket: self.pending.ticket.clone(),
             answer: Box::new(answer),
@@ -157,7 +167,9 @@ impl Scene {
         timeout(Duration::from_secs(60), async {
             tokio::select! {
                 result = axum::serve(socket, app) => result.map_err(anyhow::Error::from),
-                result = serve(&client, &self.pool, &self.root, 1, stop.cancelled()) => result,
+                result = serve_on(
+                    &client, &self.pool, &self.root, 1, terms, stop.cancelled(),
+                ) => result,
             }
         })
         .await
@@ -285,10 +297,72 @@ async fn an_outage_that_outlasts_the_time_limit_cancels_the_running_job() -> Res
     assert!(failed.load(Ordering::SeqCst) > 1);
     let completion = completed.lock().unwrap().take().context("no completion")?;
     assert_eq!((completion.lease.job_id, completion.exit_code), (13, None));
+    assert_eq!(completion.cut, Some(Cut::Stopped));
     assert!(completion.timing.dagger_session_ms.is_some());
     assert_eq!(scene.outcome()?, Outcome::Cancelled);
     // Its submitter does not take the cancelled run for a finished one.
     assert!(!spool::acknowledged(scene.pending.dir()));
+    Ok(())
+}
+
+/// Runs one job whose renewals are answered as `renew` says, from how many came
+/// before. No renewal is due while the job runs. Returns the agent's report.
+async fn reported(
+    scene: &Scene,
+    renew: impl Fn(u64) -> bool + Send + Sync + 'static,
+) -> Result<Completion> {
+    let stop = CancellationToken::new();
+    let signal = stop.clone();
+    let completed = Arc::new(Mutex::new(None));
+    let received = completed.clone();
+    let terms = Terms {
+        renewal: Duration::from_secs(600),
+        lease: Duration::from_secs(600),
+        ..TERMS
+    };
+    let served = scene.serve_on(terms, &stop, move |call, number| match call {
+        Call::Poll => Ok(true),
+        Call::Renew => Ok(renew(number)),
+        Call::Complete(completion) => {
+            *received.lock().unwrap() = Some(*completion);
+            signal.cancel();
+            Ok(true)
+        }
+    });
+    served.await?;
+    let completion = completed.lock().unwrap().take();
+    completion.context("no completion")
+}
+
+#[tokio::test]
+async fn a_job_whose_lease_was_lost_before_it_started_is_reported_as_stopped() -> Result<()> {
+    // The agent renews the lease twice before it starts the job.
+    for lost in [0, 1] {
+        let scene = Scene::working(Run::Exits(0), "exit 0").await?;
+        let completion = reported(&scene, move |number| number < lost).await?;
+        let ended = (completion.exit_code, completion.cut);
+        assert_eq!(ended, (None, Some(Cut::Stopped)), "{lost}");
+        assert!(!spool::has_result(scene.pending.dir()), "{lost}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_that_failed_by_itself_is_not_reported_as_ended_by_the_agent() -> Result<()> {
+    // Whether its submitter still waits or was killed just before the end.
+    for killed in [false, true] {
+        let scene = Scene::working(Run::Fails, "exit 0").await?;
+        let alive = scene.pending.dir().join("alive");
+        let renew = move |number| {
+            if killed && number == 1 {
+                fs::remove_file(&alive).unwrap();
+            }
+            true
+        };
+        let completion = reported(&scene, renew).await?;
+        assert_eq!((completion.exit_code, completion.cut), (None, None));
+        assert_eq!(scene.outcome()?, Outcome::InfrastructureError, "{killed}");
+    }
     Ok(())
 }
 
