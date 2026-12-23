@@ -20,7 +20,7 @@ const STREAMS: [&str; 2] = ["stdout", "stderr"];
 /// with each further failure. A write to a locked database holds up all jobs
 /// for seconds before it fails, so the pause is also at least eight times as
 /// long as the failed try.
-fn retry_pause(previous: Option<Duration>, took: Duration) -> Duration {
+pub(crate) fn retry_pause(previous: Option<Duration>, took: Duration) -> Duration {
     previous
         .map_or(BATCH_WINDOW, |pause| pause * 2)
         .max(took.saturating_mul(8))

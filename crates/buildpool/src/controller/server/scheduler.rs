@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use futures::{StreamExt, stream::FuturesUnordered};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// The scheduler, its jobs, reconciliation and telemetry use the database throughout, so they
@@ -63,6 +63,7 @@ pub(super) async fn expire_while_stopping(state: &App, stop: &CancellationToken)
 async fn schedule(state: App, database: &Database) -> Result<()> {
     let mut jobs = FuturesUnordered::new();
     let mut tick = tokio::time::interval(TICK);
+    let mut releases = Failures::new("buildpool: repeating failed slot releases", "failed");
     let mut outcome = async {
         loop {
             database.expire_pull(SystemClock)?;
@@ -80,6 +81,10 @@ async fn schedule(state: App, database: &Database) -> Result<()> {
                     .map_err(|_| anyhow::anyhow!("active job map poisoned"))?
                     .insert(claim.id, token.clone());
                 jobs.push(execute(state.clone(), database, claim, token));
+            }
+            // The writes above went through, so the database is most likely not locked now.
+            if let Some(released) = database.repeat_releases(Instant::now()) {
+                releases.report(&released);
             }
             // A claimed job starts before the next claim. One that no worker can run ends at
             // once then, so a long queue of those is never in memory together.
