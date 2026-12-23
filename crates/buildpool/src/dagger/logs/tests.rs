@@ -545,6 +545,53 @@ async fn output_just_within_the_limit_is_complete() {
     assert!(kept == text, "{} of {} bytes kept", kept.len(), text.len());
 }
 
+/// What the log holds of a command that printed `text`, if the live stream
+/// carried only `live`.
+async fn printed_with_gaps(live: &[&str], text: &str) -> Vec<(String, String)> {
+    let fixture = Fixture::new();
+    let (engine, response) = Engine::new();
+    for piece in live {
+        burst(&engine, piece);
+    }
+    let execution = async {
+        sleep(BATCH_WINDOW * 2).await;
+        Ok(exited(text))
+    };
+    let result = fixture.capture().follow(Some(response), execution).await;
+    assert!(result.is_ok());
+    fixture.saved()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_character_split_over_two_lost_records_does_not_hide_the_end() {
+    // The engine cannot encode half a character, so it drops both records.
+    let text = "one\nprix : 5 €\nthree\nFINAL ERROR\n";
+    let mut saved = printed_with_gaps(&["one\n", "three\n"], text).await;
+    let end = "prix : 5 €\nthree\nFINAL ERROR\n";
+    assert_eq!(saved.pop(), Some(("stdout".into(), end.into())));
+    let (stream, notice) = saved.pop().unwrap();
+    assert_eq!(stream, "notice");
+    assert!(notice.contains("may repeat lines"), "{notice}");
+    assert_eq!(saved, stdout(["one\n", "three\n"]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_live_log_with_a_gap_still_gets_the_end_of_the_result() {
+    let text = numbered(80_000) + "FINAL ERROR\n";
+    let saved = printed_with_gaps(&[&text[..650], &text[1300..]], &text).await;
+    let [.., (live, full), (gap, differs), (stream, end)] = &saved[..] else {
+        panic!("{} rows", saved.len());
+    };
+    assert_eq!([live, gap, stream], ["notice", "notice", "stdout"]);
+    assert!(full.starts_with("Live log limit reached."), "{full}");
+    assert!(differs.contains("live stdout differs"), "{differs}");
+    assert!(text.ends_with(end.as_str()) && end.ends_with("0\nFINAL ERROR\n"));
+    assert!(end.len() <= END && end.len() + 65 > END, "{}", end.len());
+    let output = saved.iter().filter(|(stream, _)| stream != "notice");
+    let kept: usize = output.map(|(_, text)| text.len()).sum();
+    assert!(kept <= LIMIT, "{kept} bytes kept");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_stopped_attempt_keeps_the_start_of_a_burst_and_one_notice() {
     let fixture = Fixture::new();

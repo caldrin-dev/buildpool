@@ -55,12 +55,18 @@ The controller stores up to 2 MiB or 8,192 records of output per attempt. Live
 output stops 64 KiB or four records before that, and a notice says so. When the
 command finishes, with success or not, the end of its output takes the rest, so
 the last lines of a failed job are there. A notice before it says how many bytes
-of stdout or stderr are missing, if any. Output is cut between two lines, or inside
-a line longer than 4 KiB. The controller saves live output in batches, up to
-250 ms after it arrives. What is left is saved before the job ends, also on a
-cancellation, a timeout or a planned stop. If the controller is killed or loses power, output not yet saved is lost, normally at most the last
-batch. When output cannot be saved, for example because the disk is full, it
-stays in memory within the same limits and is tried again after 250 ms, then
+of stdout or stderr are missing, if any. A cut falls between two lines if it can.
+It can fall inside a line that is longer than 4 KiB or that arrived in pieces.
+Sometimes the live output differs from the job result, for example because Dagger
+lost a piece of it. A notice then says so, and the result is added from the first
+line that differs, but at most its last 64 KiB. Lines that were already shown can
+appear again there. Nothing is added if the live output already ends the same way.
+
+The controller saves live output in batches, up to 250 ms after it arrives. What
+is left is saved before the job ends, also on a cancellation, a timeout or a
+planned stop. If the controller is killed or loses power, output not yet saved is
+lost, normally at most the last batch. When output cannot be saved, for example
+because the disk is full, it stays in memory within the same limits and is tried again after 250 ms, then
 after longer pauses of up to 30 seconds (longer at once if the failed try was
 slow), and once more when the attempt ends. The job is not affected. If live
 telemetry is unavailable, output can arrive at completion. Use the job result for full

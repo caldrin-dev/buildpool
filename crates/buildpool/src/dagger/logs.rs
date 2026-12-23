@@ -3,11 +3,11 @@ use crate::{controller::Database, egress::JobEgress};
 use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
-use std::{future::pending, io::Read, path::Path, time::Duration};
+use std::{borrow::Cow, future::pending, io::Read, path::Path, time::Duration};
 use tokio::time::{Instant, sleep, timeout};
 
 mod limit;
-use limit::{END, END_RECORDS, LIMIT, RECORDS, finished_rows, start};
+use limit::{END, END_RECORDS, LIMIT, RECORDS, Rest, finished_rows, start};
 
 /// Live output waits this long for more to share its write. Each write to the
 /// controller database is a durable commit on the thread that runs all jobs.
@@ -43,6 +43,7 @@ impl LogTarget<'_> {
     /// macOS guest's, within the size limit of captured logs. A macOS guest
     /// is offline, so its output holds no egress credential to redact.
     pub(crate) fn record_finished(self, stdout: &str, stderr: &str) -> Result<()> {
+        let [stdout, stderr] = [stdout, stderr].map(Rest::Next);
         self.append(&finished_rows(stdout, stderr, LIMIT))
     }
 
@@ -252,22 +253,16 @@ impl<'a> Capture<'a> {
     /// Records what the log does not have yet of a finished command. If that
     /// is more than the limit allows, the end is kept.
     fn finish(&mut self, result: &ExecResult) {
-        let safe = [&result.stdout, &result.stderr].map(|full| self.auth.redact(full.clone()));
-        let mut rest = [""; 2];
-        for (index, full) in safe.iter().enumerate() {
-            if let Some(tail) = full.strip_prefix(&self.recorded[index]) {
-                rest[index] = tail;
+        let [stdout, stderr] = [&result.stdout, &result.stderr].map(|full| {
+            if self.auth.needs_proxy() {
+                Cow::Owned(self.auth.redact(full.clone()))
             } else {
-                self.push(
-                    "notice",
-                    format!(
-                        "{} stream incomplete. Check the job result.\n",
-                        STREAMS[index]
-                    ),
-                );
+                Cow::Borrowed(full.as_str())
             }
-        }
-        for (stream, text) in finished_rows(rest[0], rest[1], self.remaining) {
+        });
+        let stdout = Rest::after(&self.recorded[0], &stdout);
+        let stderr = Rest::after(&self.recorded[1], &stderr);
+        for (stream, text) in finished_rows(stdout, stderr, self.remaining) {
             self.push(stream, text);
         }
     }
