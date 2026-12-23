@@ -69,6 +69,24 @@ async fn a_reported_engine_cools_down_and_repeating_the_report_changes_nothing()
 }
 
 #[tokio::test]
+async fn an_occupied_slot_is_reported_like_a_dead_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, url, mut completion) = leased(dir.path()).await;
+    let worker = PullClient::new(&url, &"a".repeat(64)).unwrap();
+    completion.engine = Some(EngineFault::Occupied);
+    assert!(worker.complete(&completion).await.unwrap());
+    let database = app.database.direct();
+    let status = database.worker_maintenance(&offer().worker).unwrap();
+    let slot = completion.lease.remote.unwrap().slot;
+    let [cooldown] = &status.session_cooldowns[..] else {
+        panic!("{status:?}");
+    };
+    assert_eq!(cooldown.slot, Some(slot));
+    assert_eq!(cooldown.reported_by, "pull:studio");
+    app.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn an_older_agent_and_a_newer_reason_still_end_the_job() {
     // v0.13.0 sends no parameter. A later release may send another value.
     for query in ["", "?engine=melted"] {
@@ -100,18 +118,26 @@ pub(super) struct OldCompletion {
     timing: Timing,
 }
 
+/// The query as v0.14.0 reads it. It takes a value other than `refused` and
+/// `unanswered` for none.
+#[derive(Deserialize)]
+struct OldQuery {
+    engine: Option<String>,
+}
+
 #[tokio::test]
 async fn an_older_controller_accepts_the_report() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _, mut completion) = leased(dir.path()).await;
-    completion.engine = Some(EngineFault::Unanswered);
     let queries = Arc::new(Mutex::new(Vec::new()));
     let seen = queries.clone();
     let old = Router::new().route(
         "/v1/worker/complete",
         post(
-            async move |RawQuery(query): RawQuery, Json(_): Json<OldCompletion>| {
-                seen.lock().unwrap().push(query);
+            async move |RawQuery(raw): RawQuery,
+                        Query(query): Query<OldQuery>,
+                        Json(_): Json<OldCompletion>| {
+                seen.lock().unwrap().push((raw.unwrap(), query.engine));
                 Json(true)
             },
         ),
@@ -120,10 +146,12 @@ async fn an_older_controller_accepts_the_report() {
     let url = format!("http://{}", socket.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(socket, old).await });
     let agent = PullClient::new(&url, &"a".repeat(64)).unwrap();
-    assert!(agent.complete(&completion).await.unwrap());
-    assert_eq!(
-        *queries.lock().unwrap(),
-        [Some("engine=unanswered".to_owned())]
-    );
+    for fault in [EngineFault::Unanswered, EngineFault::Occupied] {
+        completion.engine = Some(fault);
+        assert!(agent.complete(&completion).await.unwrap());
+    }
+    let expected =
+        ["unanswered", "occupied"].map(|name| (format!("engine={name}"), Some(name.to_owned())));
+    assert_eq!(*queries.lock().unwrap(), expected);
     app.shutdown.cancel();
 }

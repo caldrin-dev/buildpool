@@ -80,7 +80,8 @@ does not notice at once that a client vanished. An engine that serves one slot
 lists its sessions, so each job asks it (`engine { clients }`) after connecting
 and starts no container until its own session is the only one. That needs no
 guess about how long a lost client lingers. A job never shares the slot instead:
-a leased job fails as an infrastructure error after 2 minutes. A controller-run
+a leased job fails as an infrastructure error after 2 minutes, and its slot then
+rests, as described below for engines that an agent reports. A controller-run
 job gives the slot up after at most 2 minutes, or 15 seconds if it has another
 slot to try. It then looks for a slot as before, also this one again after a
 pause, until its queue deadline.
@@ -111,7 +112,9 @@ keep their worktree scope. See [Studio operations](ops/studio/README.md).
 
 An agent with a broken network sees every engine as dead. A connection that the worker's host turned away proves that the network works. No answer at all proves nothing, so such reports by one identity pause one worker at a time. To pause another meanwhile, the identity must first finish a job on some other AWS worker that it leased after its last such report. A job that finishes on the reported worker during the wait or later clears it. If the slots have an engine each, a refusal then pauses only the reported slot. A second dead worker that stays silent to the same identity is still leased meanwhile.
 
-One wrong report therefore costs one worker for 15 minutes, and in a pool of one worker that is the whole pool. An agent is trusted beyond that: the controller checks that the agent holds the lease, but not how long it waited or that a refusal is true. An agent that lies about refusals can pause every worker it gets a lease on, each for 15 minutes from the last report. It gains no way to stop an instance.
+An agent also reports an engine that still ran an earlier session after the job's whole 2 minute wait for it. That engine answered, so the worker and the agent's network work, and the report always pauses the one slot and never the worker. A result on another slot does not end the pause, because each slot has its own engine. The pause is the same 15 minutes. The controller cannot ask the engine when the session ends, and each retry that comes too early costs a job, because pull work is never retried implicitly. On a worker that drops the connection of a vanished client, the session is gone by then. A session that stays, such as one opened by hand, costs at most one job per pause, and none while other slots are free: after the pause the slot is the last choice until a job works on it. A pool with only that slot waits out the 15 minutes, or until an operator resumes the worker. An older controller takes this reason for none and ends the job as before.
+
+One wrong report about a dead engine therefore costs one worker for 15 minutes, and in a pool of one worker that is the whole pool. One about an earlier session costs one slot. An agent is trusted beyond that: the controller checks that the agent holds the lease, but not how long it waited or that a refusal is true. An agent that lies about refusals can pause every worker it gets a lease on, each for 15 minutes from the last report. It gains no way to stop an instance.
 
 Capacity that is paused is still paid for. If every new instance of a fleet comes up with a broken engine and demand is steady, each one serves 10 minutes of waiting and then 15 minutes of pause, so the fleet needs about 2.5 times the instances it would use without the pause. `max_instances` bounds that, and jobs that wait long enough can start the On-Demand fallback.
 

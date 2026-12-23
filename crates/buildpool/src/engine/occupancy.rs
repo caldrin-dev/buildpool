@@ -9,7 +9,7 @@
 //! A session leaves the list when its last connection is gone. By then the
 //! engine has cancelled its commands and kills their processes. A session that
 //! is closing in order is therefore never waited for.
-use crate::{dagger::Session, slots::Slot};
+use crate::{controller::EngineFault, dagger::Session, ended::EngineUnusable, slots::Slot};
 use anyhow::{Context, Result, bail};
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout_at};
@@ -46,7 +46,8 @@ impl Occupancy {
 
     /// Returns once `session` is the only one on the engine of `slot`, which
     /// must serve no other slot. Fails when the engine does not say so within
-    /// the limit.
+    /// the limit, with [`EngineUnusable`] if it listed another session: the next
+    /// job on the slot would most likely wait in vain too.
     pub(super) async fn ended(&self, session: &Session, slot: &Slot, job: &str) -> Result<()> {
         let place = format!("slot {} of {}", slot.number, slot.worker.name);
         let started = Instant::now();
@@ -77,11 +78,13 @@ impl Occupancy {
             sleep(self.pause).await;
         }
         if waiting {
-            bail!(
+            let detail = format!(
                 "{place} still has an earlier session after {:?}, whose command may still run; \
                  this job did not start",
                 self.limit
             );
+            let fault = EngineFault::Occupied;
+            return Err(EngineUnusable { fault, detail }.into());
         }
         bail!(
             "the engine of {place} did not list its sessions within {:?}",

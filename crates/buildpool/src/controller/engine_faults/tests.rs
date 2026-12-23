@@ -11,6 +11,8 @@ use crate::{
 use serde_json::json;
 use std::cell::Cell;
 
+mod occupied;
+
 const CONFIG: &str = "default_platform = 'linux/amd64'
 [[workers]]
 name = 'aws'

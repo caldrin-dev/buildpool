@@ -103,7 +103,7 @@ pub struct Completion {
     /// Why the job's whole wait for its leased AWS engine was in vain. Sent as
     /// the query parameter `engine`, never in the body: a controller older than
     /// this would reject a body with a field it does not know, and ignores the
-    /// parameter.
+    /// parameter. One that knows the parameter ignores a value it does not know.
     #[serde(skip)]
     pub engine: Option<super::EngineFault>,
     /// Why the agent ended the job before it had a result. Sent as the query

@@ -258,14 +258,28 @@ counts as `connection_ms` and `queue_ms`, not against `--timeout`, and ends at
 once on a cancellation.
 
 - A leased job waits up to 2 minutes. If the earlier session is still there, the
-  job ends with outcome `infrastructure-error` and an error naming the slot. The
-  controller does not take that slot out of use, so while the session stays, the
-  next leased jobs can get the slot and fail in the same way, one after another.
+  job ends with outcome `infrastructure-error` and an error naming the slot. It
+  is not tried again on another slot.
 - A controller-run job waits up to 15 seconds if it has another slot to try, and
   otherwise up to 2 minutes. Then it tries another slot, or the same one again
   after a pause, until its `--wait-seconds` run out and it ends with outcome
   `queue_deadline`. With `--wait-seconds 0` it tries for about 42 seconds in
   total. The time on a slot that it gave up shows only in `queue_ms`.
+
+The agent of a leased job also reports the slot, and the controller gives that
+one slot no new job for 15 minutes. The worker's other slots stay in use. If the
+worker has only that slot, jobs use another worker, scale a fleet out or wait in
+the queue. After the pause, leased jobs prefer any other free slot, until a job
+finishes on this one or a day has passed. A leased job that gets the slot while
+the session is still there fails like the first, and the pause starts again.
+`buildpool maintenance worker-status WORKER` lists the pause under
+`session_cooldowns`, with the same fields as `engine_cooldowns` and the reason
+`occupied`. Pausing the worker for maintenance and resuming it ends the pause, but
+not the session. With an agent or a controller older than this feature, nothing is
+paused, and the next leased jobs can fail on the same slot one after another.
+
+A leased job that reaches its queue deadline during a pause of either kind names
+every paused slot and worker in its error, also those it could not have used.
 
 A session that you open on such an engine by hand blocks the slot in the same
 way. Slots that share an engine are not checked.

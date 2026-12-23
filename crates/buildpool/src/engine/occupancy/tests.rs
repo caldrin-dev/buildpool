@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     Config, Outcome, Pool, SlotResources,
     controller::StorageResult,
-    ended::{outcome_of, timing_of},
+    ended::{engine_fault_of, outcome_of, timing_of},
     engine::{
         fake::{
             self, CLIENTS, Run, Sessions,
@@ -86,22 +86,31 @@ async fn a_job_that_cannot_have_its_slot_alone_fails_without_starting() {
     // The engine has to answer within this limit, also on a loaded machine.
     let occupied = Duration::from_secs(2);
     let silent = Duration::from_millis(200);
-    for (limit, sessions, reason) in [
+    // Only a listed session says that the next job would wait in vain too.
+    for (limit, sessions, reason, fault) in [
         (
             occupied,
             Sessions::Listed(2),
             "still has an earlier session after 2s",
+            Some(EngineFault::Occupied),
         ),
-        (MINUTE, Sessions::Fails, "Dagger query failed: engine error"),
+        (
+            MINUTE,
+            Sessions::Fails,
+            "Dagger query failed: engine error",
+            None,
+        ),
         (
             MINUTE,
             Sessions::Listed(0),
             "does not list this job's own session",
+            None,
         ),
         (
             silent,
             Sessions::Silent,
             "did not list its sessions within 200ms",
+            None,
         ),
     ] {
         let cancel = CancellationToken::new();
@@ -111,6 +120,7 @@ async fn a_job_that_cannot_have_its_slot_alone_fails_without_starting() {
         };
         assert_eq!(outcome_of(&error), Some(Outcome::InfrastructureError));
         assert!(timing_of(&error).unwrap().connection_ms.is_some());
+        assert_eq!(engine_fault_of(&error), fault, "{reason}");
         let error = format!("{error:#}");
         assert!(error.contains(reason), "{error}");
         assert!(
