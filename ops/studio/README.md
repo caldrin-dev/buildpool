@@ -71,7 +71,8 @@ The source filter uses the same conservative rules as the controller mirror.
 Unsupported ignore patterns, nested repository subdirectories and oversized
 file inventories fail closed. Only the staged copy, the cache directories
 and the output directory are shared. The guest cannot access the original
-checkout. Tart clones are deleted after completion, cancellation and timeout.
+checkout. Tart clones are deleted after completion, cancellation and timeout,
+and a guard process stops and deletes the guest of a supervisor that was killed.
 Check for orphaned `bp-job-` clones after a forced host shutdown. Never
 delete a running clone or the configured base.
 
