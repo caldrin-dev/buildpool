@@ -183,7 +183,8 @@ lease expires. A controller that restarts keeps the lease, so a job continues if
 the controller answers in time. The worker reports a finished job the same way, every second
 until its lease expires. After that the controller has interrupted the job, and
 the worker drops the report and polls for work again. It exits if the controller
-refuses its credential.
+refuses its credential. The first answer to any request after a logged failure is
+logged once, as `the controller answers again`.
 
 If cleanup is uncertain, the slot stays quarantined. Verify the dedicated engine is
 idle and the old worker has exited before clearing its `.unclean` marker.
@@ -288,7 +289,12 @@ the same whether the controller refuses connections or never replies.
 
 - A foreground job without a key ends with its submitter, with exit code 125: no
   agent starts it, or keeps it running, once the submitter is gone. Before the
-  command exits, it tries once more to cancel the job, for up to 5 seconds.
+  command exits, it tries once more to cancel the job, for up to 5 seconds. If
+  that does not reach the controller and the agent had the job already and ends it for that reason, the controller records it as
+  `cancelled` with the error `the submitter left before the job ended`. It is
+  `interrupted` instead if its session on a leased engine did not close. It is
+  `failed` with `local execution failed` if the submitter left while the job was
+  still queued, or if the agent or the controller is v0.14.0 or older.
 - A detached or keyed job stays as it is. `jobs watch --pull --json` reports
   `status` `unknown` and `outcome` `infrastructure`. Watch the job again, or
   submit it again with the same key. If the job number never reached this Mac and
@@ -351,7 +357,11 @@ accepted one, a clock jump or the agent stopping), it had no result and its
 session on a leased engine did not close, or a leased Spot instance is reclaimed
 after its interruption notice reached the controller. If the lease was not
 renewed after a controller restart, or its instance was reclaimed or found gone,
-`error` says so. A Spot engine that
+`error` says so. If the agent fenced the attempt, `error` says that the agent
+stopped the job, but only if its report arrived while the lease was still valid.
+After that, `error` is `worker lease expired`. When the agent or the controller is
+v0.14.0 or older, a job whose agent reported in time that it fenced the attempt
+has status `failed` and outcome `interrupted`. A Spot engine that
 disappears before the notice is processed reports `infrastructure` if its
 session still closes, and `interrupted` otherwise.
 
@@ -367,7 +377,10 @@ Results recorded by an agent older than this feature report `infrastructure`
 for every execution failure.
 
 The exit code is unchanged: the command's own status when it ran, 130 when
-cancelled, 125 with the error on stderr otherwise. A job that cannot be found
+cancelled, 125 with the error on stderr otherwise. `logs --pull` ends with the
+same error if the job was `interrupted` or its run left one on this Mac. It exits
+with 1 for a `failed` job, 130 for a `cancelled` one and 125 for an `interrupted`
+one. A job that cannot be found
 exits 125 and prints no JSON. Interrupting the watcher itself (SIGINT or
 SIGTERM) exits 130 without printing JSON and leaves the job running.
 `--json` needs `--pull` and cannot be combined with `--timings`.

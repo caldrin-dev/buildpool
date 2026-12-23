@@ -1,12 +1,12 @@
 //! Outbound Studio worker and paired foreground submitter.
 use super::{
     Submission,
-    pull::{Completion, Lease, LocalTicket, Poll, PullClient, REQUEST_LIMIT, unanswered},
+    pull::{Completion, Cut, Lease, LocalTicket, Poll, PullClient, REQUEST_LIMIT, unanswered},
 };
 use crate::{
-    ContainerSource, JobResult, Pool, Provider, Worker,
+    ContainerSource, JobResult, Outcome, Pool, Provider, Worker,
     egress::LEASED_SETUP,
-    ended::{Unclosed, engine_fault_of, timing_of},
+    ended::{Unclosed, engine_fault_of, outcome_of, timing_of},
     engine::Placement,
     log::Failures,
     queue::Ticket,
@@ -261,6 +261,7 @@ pub(super) async fn serve_on(
         pool,
         worker,
         terms,
+        outage: outage::Outage::new(),
     };
     let root = spool::root(state)?;
     let durable = spool::durable_root(state)?;
@@ -269,7 +270,6 @@ pub(super) async fn serve_on(
     let mut gate = engine_gate::EngineGate::new(worker);
     let mut cleanup = Instant::now();
     let mut reaping = Failures::new("buildpool: removing old local jobs", "failed");
-    let mut outage = outage::Outage::new();
     // A poll that got no answer may have leased a job. Repeating that same
     // poll recovers the lease, and a new one could not.
     let mut open: Option<Poll> = None;
@@ -307,18 +307,15 @@ pub(super) async fn serve_on(
                         remote: worker.leases_aws(),
                     },
                 };
-                let claimed = match hold::claim(client, &poll).await {
+                let claimed = hold::claim(client, &poll).await;
+                agent.outage.note("polling for work", &claimed);
+                let claimed = match claimed {
                     // Keep serving through an outage.
                     Err(error) if unanswered(&error) => {
-                        outage.failed(&error);
                         open = Some(poll);
                         None
                     }
-                    claimed => {
-                        let claimed = claimed?;
-                        outage.answered();
-                        claimed
-                    }
+                    claimed => claimed?,
                 };
                 if let Some((lease, claimed)) = claimed {
                     let dir = spool::locate(&root, &durable, &lease.ticket.handle);
@@ -346,6 +343,8 @@ struct Agent<'a> {
     pool: &'a Pool,
     worker: &'a Worker,
     terms: hold::Terms,
+    /// One for all requests, so that any answer ends the outage.
+    outage: outage::Outage,
 }
 
 async fn assigned(
@@ -360,21 +359,30 @@ async fn assigned(
         pool,
         worker,
         terms,
+        ref outage,
     } = *agent;
     let _locks = slot.hold_until_receipt()?;
+    // An entry that this agent never saw says nothing about the submitter,
+    // which may wait with another state directory or on another Mac.
+    let attended = spool::attended(&dir);
     let leased = hold::Leased {
         client,
         lease: &lease,
         dir: &dir,
     };
-    let hold = hold::Hold::new(leased, terms, claimed);
+    let hold = hold::Hold::new(leased, terms, claimed, outage);
     let cancellation = stopping.child_token();
     // Set if the job's work may still run on a leased engine.
     let unclosed = AtomicBool::new(false);
-    // A stopping agent does not wait for a controller that is out of reach.
+    // A stopping agent does not wait for a controller that is out of reach. A
+    // job whose lease is lost before it starts had to stop, as one that runs.
     let confirmed = async || {
         let renewed = cancellation.run_until_cancelled(hold.renew()).await;
-        renewed == Some(true)
+        let held = renewed == Some(true);
+        if !held {
+            cancellation.cancel();
+        }
+        held
     };
     let run = async {
         let active = File::open(dir.join("executing"))?;
@@ -461,20 +469,38 @@ async fn assigned(
     }
     .cloned()
     .unwrap_or_default();
+    // An execution that failed by itself carries its outcome, also if the agent
+    // had to stop just after that. Any other error may only follow from the
+    // submitter's private files being gone.
+    let settled = ended.as_ref().is_some_and(|ended| match ended {
+        Ok(_) => true,
+        Err(error) => outcome_of(error).is_some_and(|outcome| outcome != Outcome::Cancelled),
+    });
     // A command that finished before the job had to stop keeps its result. The
     // controller refuses it if the lease is gone.
-    let result = ended.filter(|ended| ended.is_ok() || !cancellation.is_cancelled());
+    let stopped = cancellation.is_cancelled();
+    let result = ended.filter(|ended| ended.is_ok() || !stopped);
     let staged = result.is_some();
     // A job that had to stop says nothing about its engine, and is gone here.
     let engine = result
         .as_ref()
         .and_then(|result| engine_fault_of(result.as_ref().err()?));
+    // A detached or keyed job outlives its submitter. One that expired before
+    // it had its number failed, and a cancelled job would keep its key.
+    let cut = if settled {
+        None
+    } else if spool::alive(&dir) {
+        stopped.then_some(Cut::Stopped)
+    } else {
+        (attended && spool::abandoned(&dir)).then_some(Cut::Abandoned)
+    };
     let result = result.and_then(Result::ok);
     let completion = Completion {
         lease: lease.clone(),
         exit_code: result.as_ref().map(|result| result.exit_code),
         timing,
         engine,
+        cut,
     };
     if hold.complete(&completion, stopping).await? && staged {
         receipt(&dir, completion.exit_code)?;

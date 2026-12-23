@@ -122,6 +122,7 @@ impl Scene {
             exit_code,
             timing: Timing::default(),
             engine,
+            cut: None,
         };
         self.db
             .complete_pull(who, &completion, || self.at(at))

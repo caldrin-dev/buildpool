@@ -638,16 +638,32 @@ pub(super) fn alive(dir: &Path) -> bool {
         || retained(dir)
 }
 
+/// Whether this is the entry of a foreground job whose submitter waits for it.
+pub(super) fn attended(dir: &Path) -> bool {
+    alive(dir) && matches!(dir.join("durable").try_exists(), Ok(false))
+}
+
+/// Whether the submitter that held this entry is known to be gone. Unlike
+/// [`alive`], this does not take an entry that it cannot read for an old one.
+pub(super) fn abandoned(dir: &Path) -> bool {
+    free(&dir.join("alive")).is_some()
+}
+
+/// Takes a lock whose holder is gone. The inner value is empty if the lock file
+/// is gone too, and the outer one if there is a holder or no telling.
+fn free(lock: &Path) -> Option<Option<FileLock>> {
+    match File::open(lock) {
+        Ok(file) => FileLock::acquire(file).ok().map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
 /// A hard-killed submitter cannot run TempDir cleanup. Only remove our
 /// private directories after the submitter and executor locks are both free. A
 /// removal that was cut short may have left the entry without either lock file.
 /// An entry that cannot be removed does not keep the others.
 pub(super) fn reap(root: &Path) -> Result<()> {
-    let free = |lock: &Path| match File::open(lock) {
-        Ok(file) => FileLock::acquire(file).ok().map(Some),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(None),
-        Err(_) => None,
-    };
     let mut reaped = Ok(());
     for dir in entries(root)? {
         let Ok(meta) = dir.symlink_metadata() else {

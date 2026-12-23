@@ -179,7 +179,7 @@ impl PullJob {
 /// Classify a job the controller ended as succeeded or failed, but whose
 /// command result this machine cannot collect. `controller` is the outcome
 /// the controller recorded, if it reports one.
-fn unfinished(
+pub(super) fn unfinished(
     dir: &Path,
     controller: Option<Outcome>,
     error: &anyhow::Error,

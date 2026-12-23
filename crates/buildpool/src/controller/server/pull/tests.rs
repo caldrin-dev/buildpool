@@ -3,6 +3,7 @@ use crate::controller::{pull::PullClient, server::tests::test_state};
 use crate::{Timing, queue::now_ms};
 
 mod egress;
+mod ended;
 mod engine_fault;
 mod restart;
 mod stall;
@@ -412,6 +413,7 @@ async fn pull_listener_scopes_claims_and_receipts_to_authenticated_worker() {
         exit_code: Some(0),
         timing: Timing::default(),
         engine: None,
+        cut: None,
     };
     assert!(!other.complete(&receipt).await.unwrap());
     assert!(worker.complete(&receipt).await.unwrap());

@@ -157,6 +157,44 @@ fn an_accepted_cancellation_is_told_although_the_state_is_unknown() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+/// The agent recorded that it cancelled the run, and the controller why.
+#[test]
+fn an_interrupted_job_reads_the_same_in_its_log_and_for_its_watchers() {
+    const ENDED: &str = r#"{"status":"interrupted","outcome":"interrupted","error":"lost"}"#;
+    let root = scene("interrupted");
+    let server = controller(vec![
+        Answer::Json("7"),
+        Answer::Json("\"interrupted\""),
+        Answer::Json(ENDED),
+        Answer::Json(ENDED),
+        Answer::Json(ENDED),
+    ]);
+    let mut submitter = submitter(&root, &server, &["--detach"]);
+    assert_eq!(submitter.output().unwrap().stdout, b"7\n");
+    let entries = fs::read_dir(root.join("state/local-jobs/durable")).unwrap();
+    let mut entries = entries.map(|entry| entry.unwrap().path());
+    let entry = entries.find(|path| path.join("job").is_file()).unwrap();
+    fs::write(entry.join("result"), r#"{"Err":"job cancelled"}"#).unwrap();
+    fs::write(entry.join("outcome"), r#""cancelled""#).unwrap();
+    for (argv, told) in [
+        (&["logs", "--pull", "7"][..], "local job interrupted: lost"),
+        (
+            &["jobs", "watch", "--pull", "7"],
+            "buildpool: job 7: local job interrupted: lost",
+        ),
+        (
+            &["jobs", "watch", "--pull", "--json", "7"],
+            "buildpool: job 7: local job interrupted: lost",
+        ),
+    ] {
+        let output = buildpool(&root, &server).args(argv).output().unwrap();
+        assert_eq!(output.status.code(), Some(125), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.trim_end(), told, "{argv:?}");
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
 /// Submits job 7, which nothing runs, and returns the file its output goes to.
 fn detached(root: &Path, server: &str) -> PathBuf {
     let output = submitter(root, server, &["--detach"]).output().unwrap();

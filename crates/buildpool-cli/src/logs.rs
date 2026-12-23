@@ -33,14 +33,14 @@ impl Source<'_> {
         }
     }
 
-    async fn error(&self, options: &Options) -> Result<Option<String>> {
+    async fn error(&self, options: &Options, status: &str) -> Result<Option<String>> {
         let id = options.id;
         match self {
             Self::Controller(client) if options.follow => {
                 Ok(Link::new(*client).job(id).await?.error)
             }
             Self::Controller(client) => Ok(client.job(id).await?.error),
-            Self::Pull(_, job) => job.error(),
+            Self::Pull(client, job) => job.error(client, status).await,
         }
     }
 }
@@ -193,7 +193,7 @@ pub(super) async fn run(source: &Source<'_>, options: Options) -> Result<u8> {
                 return Ok(0);
             }
             printer.print_tail()?;
-            if let Some(error) = source.error(&options).await? {
+            if let Some(error) = source.error(&options, &page.status).await? {
                 eprintln!("{error}");
             }
             return Ok(match page.status.as_str() {

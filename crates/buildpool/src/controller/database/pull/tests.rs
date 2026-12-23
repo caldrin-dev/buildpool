@@ -40,6 +40,7 @@ fn completion(lease: Lease) -> Completion {
         exit_code: Some(0),
         timing: Timing::default(),
         engine: None,
+        cut: None,
     }
 }
 

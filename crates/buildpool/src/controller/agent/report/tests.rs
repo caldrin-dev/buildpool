@@ -330,6 +330,44 @@ async fn an_interrupted_controller_state_is_restartable() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_reader_of_the_log_and_a_watcher_are_told_the_reason_in_the_report() -> Result<()> {
+    let ended = |tag| crate::ended::ended(anyhow::anyhow!("it ended"), tag, Timing::default());
+    let fenced = "the worker fenced the attempt: it ended";
+    let lost = "local job interrupted: worker lease expired";
+    let away = PullClient::new("http://127.0.0.1:9", &"f".repeat(64))?;
+    for (status, tag, told, watched) in [
+        // The agent stopped the attempt, whoever asked for that.
+        ("interrupted", Outcome::Cancelled, lost, Some(lost)),
+        ("failed", Outcome::Cancelled, fenced, Some(fenced)),
+        ("cancelled", Outcome::Cancelled, "it ended", None),
+        ("failed", Outcome::Timeout, "it ended", Some("it ended")),
+    ] {
+        let reply = serde_json::json!({
+            "status": status, "outcome": "infrastructure-error", "error": "worker lease expired",
+        });
+        let c = controller_replying(reply).await?;
+        let client = c.client('f')?;
+        let job = submit_durable(&client, &c.pool, &c.root, c.submission(), None, true).await?;
+        spool::result(&job.dir, &Err(ended(tag)))?;
+        let logged = job.error(&client, status).await?;
+        assert_eq!(logged.as_deref(), Some(told), "{status} {tag:?}");
+        assert_eq!(job.report(&client).await.error.as_deref(), watched);
+        let error = job.wait(&client).await.err();
+        let error = error.map(|error| format!("{error:#}"));
+        assert_eq!(error.as_deref(), watched, "{status} {tag:?}");
+        // Without an answer only the reason of the controller is missing.
+        let logged = job.error(&away, status).await?;
+        let told = if told == lost {
+            "local job interrupted"
+        } else {
+            told
+        };
+        assert_eq!(logged.as_deref(), Some(told), "{status} {tag:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_unreadable_end_is_infrastructure_with_an_unknown_status() -> Result<()> {
     let report = end("surprising", |_| Ok(())).await?;
     assert_eq!(report.outcome, PullOutcome::Infrastructure);

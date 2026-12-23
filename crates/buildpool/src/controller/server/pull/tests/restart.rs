@@ -86,6 +86,7 @@ async fn a_completion_and_a_status_request_that_met_no_controller_succeed_with_t
         exit_code: Some(0),
         timing: Timing::default(),
         engine: None,
+        cut: None,
     };
     stop.cancel();
     timeout(LIMIT, controller).await.unwrap().unwrap().unwrap();
@@ -227,6 +228,7 @@ async fn a_lease_is_renewed_while_the_controller_stops_and_by_its_successor() {
         exit_code: Some(0),
         timing: Timing::default(),
         engine: None,
+        cut: None,
     };
     assert!(worker.complete(&completion).await.unwrap());
     assert_eq!(submitter.status(&ticket("1")).await.unwrap(), "succeeded");
