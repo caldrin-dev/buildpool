@@ -234,9 +234,11 @@ impl PullJob {
     }
 
     /// Request cancellation; true once the controller has accepted it. A
-    /// request without an answer is repeated through a short outage.
-    pub async fn cancel(&self, client: &PullClient) -> Result<bool> {
-        let accepted = Link::new(client).cancel(&self.ticket).await;
+    /// request without an answer is repeated through a short outage. Pass the
+    /// `link` of a [`wait`](Self::wait) that was given up for it, so that both
+    /// count as one outage.
+    pub async fn cancel(&self, link: &Link<'_>) -> Result<bool> {
+        let accepted = link.cancel(&self.ticket).await;
         accepted.with_context(|| format!("job {} was not cancelled and may still run", self.id))
     }
 
@@ -290,8 +292,8 @@ impl PullJob {
     /// This fails if the controller stays away for too long, and the job then
     /// stays as it is: whoever waits for it may ask again. The error of a job
     /// that ended is the one in its [`report`](Self::report).
-    pub async fn wait(&self, client: &PullClient) -> Result<Option<JobResult>> {
-        let (outcome, error) = match settle(&Link::new(client), &self.ticket, &self.dir).await? {
+    pub async fn wait(&self, link: &Link<'_>) -> Result<Option<JobResult>> {
+        let (outcome, error) = match settle(link, &self.ticket, &self.dir).await? {
             Settled::Cancelled => return Ok(None),
             Settled::Interrupted(reason) => return Err(JobInterrupted(reason).into()),
             Settled::Finished(succeeded) => match self.collect(succeeded).await {

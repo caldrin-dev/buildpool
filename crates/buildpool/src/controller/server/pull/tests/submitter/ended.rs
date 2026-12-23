@@ -86,7 +86,10 @@ async fn a_detached_job_whose_agent_stops_is_interrupted_in_every_command() {
     assert_eq!(report.outcome, PullOutcome::Interrupted);
     assert_eq!(report.exit_code, None);
     assert_eq!(report.error.as_ref(), Some(&told));
-    assert_eq!(job.wait(client).await.unwrap_err().to_string(), told);
+    assert_eq!(
+        job.wait(&Link::new(client)).await.unwrap_err().to_string(),
+        told
+    );
     let page = job.logs(client, 0).await.unwrap();
     assert!(page.complete);
     let logged = job.error(client, &page.status).await.unwrap();

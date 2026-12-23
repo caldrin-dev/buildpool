@@ -74,8 +74,29 @@ async fn an_undelivered_cancellation_names_a_keyed_job_that_may_run() -> Result<
     let error = submitted.await.err().context("cancelled")?;
     assert!(format!("{error:#}").starts_with(told), "{error:#}");
     let job = PullJob::open(&away, &c.root, 7)?;
-    let error = job.cancel(&away).await.err().context("cancelled")?;
+    let error = job
+        .cancel(&Link::new(&away))
+        .await
+        .err()
+        .context("cancelled")?;
     assert!(format!("{error:#}").starts_with(told), "{error:#}");
+    Ok(())
+}
+
+/// The cancellation gets what is left of the outage in which the wait ended.
+#[tokio::test]
+async fn a_wait_and_its_cancellation_share_the_limit_of_an_outage() -> Result<()> {
+    let c = controller("running").await?;
+    let client = c.client('f')?;
+    let job = submit_durable(&client, &c.pool, &c.root, c.submission(), KEY, false).await?;
+    let away = PullClient::new("http://127.0.0.1:9", &"f".repeat(64))?;
+    let link = Link::new(&away);
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let waited = tokio::time::timeout(Duration::from_secs(40), job.wait(&link)).await;
+    assert!(waited.is_err(), "the wait ended by itself");
+    let error = job.cancel(&link).await.err().context("cancelled")?;
+    assert_eq!(started.elapsed().as_secs(), 60, "{error:#}");
     Ok(())
 }
 
@@ -393,7 +414,8 @@ async fn concurrent_watchers_publish_the_output_once() -> Result<()> {
     let client = c.client('f')?;
     let job = submit_durable(&client, &c.pool, &c.root, c.submission(), None, true).await?;
     finished(&job.dir, "built")?;
-    let (x, y) = tokio::join!(job.wait(&client), job.wait(&client));
+    let links = (Link::new(&client), Link::new(&client));
+    let (x, y) = tokio::join!(job.wait(&links.0), job.wait(&links.1));
     assert_eq!(x?.context("cancelled")?.stdout, "hello\n");
     assert_eq!(y?.context("cancelled")?.stdout, "hello\n");
     assert_eq!(fs::read_to_string(c.root.join("published"))?, "built");
@@ -409,12 +431,12 @@ async fn an_interrupted_publication_completes_but_a_foreign_file_is_kept() -> Re
     finished(&job.dir, "built")?;
     // The previous collector published, then stopped before recording it.
     fs::write(c.root.join("published"), "built")?;
-    assert!(job.wait(&client).await?.is_some());
+    assert!(job.wait(&Link::new(&client)).await?.is_some());
     fs::remove_file(c.root.join("published"))?;
     let other = submit_durable(&client, &c.pool, &c.root, c.submission(), None, true).await?;
     finished(&other.dir, "built")?;
     fs::write(c.root.join("published"), "someone else's")?;
-    assert!(other.wait(&client).await.is_err());
+    assert!(other.wait(&Link::new(&client)).await.is_err());
     assert_eq!(
         fs::read_to_string(c.root.join("published"))?,
         "someone else's"
