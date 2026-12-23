@@ -11,8 +11,6 @@ use std::{
     cell::Cell,
     fmt::Write as _,
     future::pending,
-    path::Path,
-    process::Command,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -78,7 +76,7 @@ impl Scene {
             engines.push(Engine { sessions, queries });
         }
         let dagger = dir.path().join("dagger");
-        script(
+        fake::script(
             &dagger,
             &format!("case \"$DAGGER_ENGINE\" in\n{routes}esac\nexit 1"),
         );
@@ -135,23 +133,6 @@ impl Scene {
     fn taken(&self) -> bool {
         self.pool.slots.occupied(&self.worker).unwrap() > 0
     }
-}
-
-/// Writes an executable shell script. Another process writes the file: a child
-/// that another test starts in the meantime could inherit an open file of this
-/// one, and running the script would then fail with "Text file busy".
-fn script(path: &Path, commands: &str) {
-    let written = Command::new("/bin/sh")
-        .args([
-            "-c",
-            r#"printf '#!/bin/sh\n%s\n' "$2" >"$1" && chmod 700 "$1""#,
-        ])
-        .arg("sh")
-        .arg(path)
-        .arg(commands)
-        .status()
-        .unwrap();
-    assert!(written.success(), "writing {}", path.display());
 }
 
 /// Waits in real time, as the clock of Tokio may be moved.
