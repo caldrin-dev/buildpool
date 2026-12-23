@@ -8,7 +8,6 @@ mod engine_fault;
 mod restart;
 mod stall;
 mod submitter;
-mod waiting;
 
 fn policy() -> PullListener {
     PullListener {

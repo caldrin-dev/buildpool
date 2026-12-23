@@ -70,35 +70,25 @@ pub(super) fn full_kinds(tx: &Transaction<'_>, limit: usize) -> Result<Option<St
     Ok(Some(serde_json::to_string(&full)?))
 }
 
-/// Whether a pull job may start. It leaves room for the waiting controller jobs of the kind
-/// that has the most of them, and for at least one next to those that connect, so that agents
-/// that keep polling do not shut those out. If those
-/// jobs were `served`, so that none of them can use a free slot now, it may take that room too.
-pub(super) fn pull_has_room(conn: &Connection, limit: usize, served: bool) -> Result<bool> {
-    if maintenance::admission_paused(conn)? {
+/// Whether a pull job may start. While a controller job is `scheduling`, it leaves one place
+/// free. Agents that keep polling then never take the last place, so each place that becomes
+/// free after that goes to a controller job that can use a slot.
+///
+/// The place is kept even if all those jobs may be connecting. The slots without a job do not
+/// tell: one can belong to a cancelled job, or its release may have failed, and a waiting job
+/// would be missed.
+pub(super) fn pull_has_room(tx: &Transaction<'_>, limit: usize) -> Result<bool> {
+    if maintenance::admission_paused(tx)? {
         return Ok(false);
     }
-    let connecting = connecting(conn)?;
-    let mut reserved = connecting;
-    if !served {
-        let counts: Vec<_> = scheduling(conn)?.into_iter().map(|(_, n)| n).collect();
-        // The jobs that connect are `scheduling` too. Any other one waits, whatever its kind.
-        let one_waits = counts.iter().sum::<usize>() > connecting;
-        reserved += usize::from(one_waits);
-        reserved = reserved.max(counts.into_iter().max().unwrap_or_default());
-    }
-    Ok(running(conn)? + reserved < limit)
-}
-
-/// How many more jobs may get a slot.
-pub(super) fn room(conn: &Connection, limit: usize) -> Result<usize> {
-    Ok(limit.saturating_sub(running(conn)? + connecting(conn)?))
+    let kept = usize::from(!scheduling(tx)?.is_empty());
+    Ok(running(tx)? + connecting(tx)? + kept < limit)
 }
 
 impl Database {
     /// How many more jobs may get a slot. It holds until the caller releases the lock on
     /// `limit`, which pull claims take too.
     pub(crate) fn room(&self, limit: usize) -> Result<usize> {
-        self.read(|conn| room(conn, limit))
+        self.read(|conn| Ok(limit.saturating_sub(running(conn)? + connecting(conn)?)))
     }
 }

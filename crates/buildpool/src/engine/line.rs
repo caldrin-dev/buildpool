@@ -3,8 +3,7 @@
 //! Whichever job looks for a slot serves the whole line, so a free slot goes to
 //! the first job that can use it, even while that job is busy with something
 //! else, such as an AWS inventory refresh. A job that cannot use the slot is
-//! passed over and holds nobody back. A pull claim serves the line too before it
-//! takes room that is kept for these jobs.
+//! passed over and holds nobody back.
 use super::admission::{admits, is_spot, matches_request};
 use crate::controller::is_locked;
 use crate::{
@@ -115,27 +114,6 @@ impl Line {
         }
     }
 
-    /// Gives every free slot to the first job in line that can use it, at most `room` slots,
-    /// and returns the room that is left. An error leaves none: what the rest of the line can
-    /// use is not known then. It is logged, and the job it is about meets it when it looks.
-    pub(super) fn serve(&self, aws: Option<&AwsConfig>, slots: &Slots, room: usize) -> usize {
-        let mut waiting = self.waiting();
-        let served = waiting.serve(aws, slots, room).map_err(|(_, error)| error);
-        // The database logs a lockout itself.
-        if !served.as_ref().is_err_and(is_locked) {
-            waiting.failures.report(&served);
-        }
-        served.unwrap_or_default()
-    }
-
-    /// How many jobs have looked for a slot and wait for one.
-    #[cfg(test)]
-    pub(super) fn looked(&self) -> usize {
-        let waiting = self.waiting();
-        let looked = waiting.jobs.values().filter(|job| job.avoid.is_some());
-        looked.count()
-    }
-
     /// Every update leaves the line consistent, so a panic elsewhere does not spoil it.
     fn waiting(&self) -> MutexGuard<'_, Waiting> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
@@ -198,18 +176,15 @@ impl Place<'_> {
         waiting.jobs.get(&self.key).is_some_and(|own| own.held_back)
     }
 
-    /// Whether someone else's look gave this job a slot, which `ask` then returns.
-    pub(super) fn has_grant(&self) -> bool {
-        let waiting = self.line.waiting();
-        waiting
+    /// Returns once another job's look gave this job a slot, which `ask` then returns.
+    pub(super) async fn granted(&self) {
+        while !self
+            .line
+            .waiting()
             .jobs
             .get(&self.key)
-            .is_some_and(|own| own.grant.is_some())
-    }
-
-    /// Returns once [`Self::has_grant`] is true.
-    pub(super) async fn granted(&self) {
-        while !self.has_grant() {
+            .is_some_and(|waiter| waiter.grant.is_some())
+        {
             self.wake.notified().await;
         }
     }
@@ -224,15 +199,14 @@ impl Drop for Place<'_> {
 }
 
 impl Waiting {
-    /// Returns the room that is left. Stops at the first error, and says whose
-    /// question it was: the next one would likely fail too, after another wait
-    /// for the database.
+    /// Stops at the first error, and says whose question it was: the next one
+    /// would likely fail too, after another wait for the database.
     fn serve(
         &mut self,
         aws: Option<&AwsConfig>,
         slots: &Slots,
         mut room: usize,
-    ) -> Result<usize, (Key, Error)> {
+    ) -> Result<(), (Key, Error)> {
         let now = Instant::now();
         let mut refusals = Refusals::default();
         for (key, waiter) in &mut self.jobs {
@@ -272,7 +246,7 @@ impl Waiting {
                 break;
             }
         }
-        Ok(room)
+        Ok(())
     }
 }
 

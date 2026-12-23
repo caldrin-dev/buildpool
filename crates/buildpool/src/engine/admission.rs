@@ -53,17 +53,6 @@ impl Pool {
         self.slots.patiently(look).await
     }
 
-    /// Gives the waiting controller jobs all the slots they can use now, at most `room`, and
-    /// returns the room that is left. The caller holds the lock on the controller's job limit.
-    pub(crate) fn serve_waiting(&self, room: usize) -> usize {
-        self.line.serve(self.config.aws.as_ref(), &self.slots, room)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn jobs_that_looked(&self) -> usize {
-        self.line.looked()
-    }
-
     pub(super) async fn acquire(
         &self,
         job: &Job,
@@ -247,9 +236,8 @@ impl Pool {
             let now = Instant::now();
             // A job that does not wait for a slot does wait for room under the
             // controller's job limit, as it would have in the queue. Without
-            // room its last look did not ask whether a slot is free. A pull claim
-            // on another thread may have given it one since.
-            let held_back = wait.is_zero() && (place.held_back() || place.has_grant());
+            // room its last look did not ask whether a slot is free.
+            let held_back = wait.is_zero() && place.held_back();
             if held_back {
                 deadline = now + IMMEDIATE_ADMISSION_TIMEOUT;
             }

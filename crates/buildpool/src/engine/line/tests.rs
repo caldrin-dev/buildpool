@@ -149,38 +149,6 @@ fn a_look_gives_the_oldest_jobs_no_more_slots_than_there_is_room_for() {
     assert!(!new.held_back());
 }
 
-#[test]
-fn a_pull_claim_gets_the_room_that_the_line_cannot_use() {
-    let scene = Scene::new();
-    let (one, two) = (worker("one", 1), worker("two", 1));
-    let busy = [&one, &two].map(|worker| scene.fill(worker));
-    let [old, new] = [(1, &one), (2, &two)].map(|(order, w)| scene.line.join(order, need(&[w])));
-    for place in [&old, &new] {
-        assert!(scene.look_within(place, 0).unwrap().is_none());
-    }
-    let serve = |room| scene.line.serve(None, &scene.slots, room);
-    assert_eq!(serve(2), 2, "no slot is free");
-    assert!(!old.has_grant() && !new.has_grant());
-
-    drop(busy);
-    assert_eq!(serve(1), 0);
-    assert!(old.has_grant() && !new.has_grant());
-    assert_eq!(serve(3), 2);
-    assert!(new.has_grant());
-    assert_eq!(slot(scene.look(&old).unwrap()), Some(("one".into(), 1)));
-    assert_eq!(slot(scene.look(&new).unwrap()), Some(("two".into(), 1)));
-}
-
-#[test]
-fn a_pull_claim_gets_no_room_if_it_is_not_known_what_the_line_can_use() {
-    let scene = Scene::new();
-    let broken = worker("broken", 1);
-    let place = scene.line.join(1, need(&[&broken]));
-    assert!(scene.look_within(&place, 0).unwrap().is_none());
-    break_worker(scene.dir.path(), &broken);
-    assert_eq!(scene.line.serve(None, &scene.slots, 2), 0);
-}
-
 #[tokio::test]
 async fn a_job_that_leaves_gives_back_the_slot_it_did_not_take() {
     let scene = Scene::new();
