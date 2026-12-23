@@ -35,6 +35,10 @@ struct Script {
     started: Instant,
     /// When each request was sent, counted from the start.
     sent: Mutex<Vec<Duration>>,
+    /// The reply to every renewal while the end of a job is reported. These
+    /// renewals are in `renewed` and not in `sent`.
+    renewals: Option<Reply>,
+    renewed: Mutex<Vec<Duration>>,
     /// Added to the wall clock from this request on, once it is in flight.
     jump: Option<(usize, i64)>,
     /// How long the machine slept when the wall clock jumped. The jump is the
@@ -51,7 +55,11 @@ impl Script {
     async fn reply(&self) -> Result<bool> {
         self.sent.lock().unwrap().push(self.started.elapsed());
         let reply = self.replies.lock().unwrap().pop_front();
-        match reply.unwrap_or(self.last) {
+        Self::answer(reply.unwrap_or(self.last)).await
+    }
+
+    async fn answer(reply: Reply) -> Result<bool> {
+        match reply {
             Reply::Held { after } => {
                 sleep(after).await;
                 Ok(true)
@@ -65,6 +73,10 @@ impl Script {
 
 impl Holder for &Script {
     async fn renew(&self) -> Result<bool> {
+        if let Some(reply) = self.renewals {
+            self.renewed.lock().unwrap().push(self.started.elapsed());
+            return Script::answer(reply).await;
+        }
         self.reply().await
     }
 
@@ -108,6 +120,8 @@ fn script(replies: &[Reply], last: Reply) -> Script {
         last,
         started: Instant::now(),
         sent: Mutex::default(),
+        renewals: None,
+        renewed: Mutex::default(),
         jump: None,
         slept: Duration::ZERO,
         patience: Duration::MAX,
@@ -258,10 +272,20 @@ async fn a_job_that_must_stop_is_awaited_until_it_ended() {
     assert_eq!(script.started.elapsed(), RENEWAL + SESSION_STOP);
 }
 
-/// Reports the end of a job whose lease was claimed `age` ago. Returns what
-/// came of it, and when each request was sent.
+/// Reports the end of a job whose lease was claimed `age` ago, to a controller
+/// that is down for renewals. Returns what came of it, and when each report was
+/// sent.
 async fn reported(
     mut script: Script,
+    age: Duration,
+    stopping: &CancellationToken,
+) -> (Result<bool>, Vec<Duration>) {
+    script.renewals = Some(DOWN);
+    report(&mut script, age, stopping).await
+}
+
+async fn report(
+    script: &mut Script,
     age: Duration,
     stopping: &CancellationToken,
 ) -> (Result<bool>, Vec<Duration>) {
@@ -280,10 +304,64 @@ async fn reported(
         engine: None,
         cut: None,
     };
-    let hold = Hold::new(&script, TERMS, claimed, &script.outage);
+    let script = &*script;
+    let hold = Hold::new(script, TERMS, claimed, &script.outage);
     let accepted = hold.complete(&completion, stopping).await;
     let sent = script.sent.lock().unwrap().clone();
     (accepted, sent)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_controller_that_cannot_save_the_end_yet_keeps_the_lease() {
+    let serving = CancellationToken::new();
+    // Its database is locked for much longer than a lease.
+    let mut locked = script(&[DOWN; 100], HELD);
+    locked.renewals = Some(HELD);
+    let (accepted, sent) = report(&mut locked, Duration::ZERO, &serving).await;
+    assert!(accepted.unwrap());
+    assert_eq!(sent.len(), 101);
+    let every_renewal: Vec<_> = (1..=19).map(|n| n * RENEWAL).collect();
+    assert_eq!(*locked.renewed.lock().unwrap(), every_renewal);
+    // The report failed and was then repeated, which is one outage.
+    assert_eq!(locked.lines.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_other_failure_to_report_keeps_the_lease() {
+    let serving = CancellationToken::new();
+    let stopping = CancellationToken::new();
+    stopping.cancel();
+    let failed = Reply::Status(StatusCode::INTERNAL_SERVER_ERROR);
+    for (last, renewals, stop, reports, renewed) in [
+        // The controller can renew the lease but never save the end.
+        (failed, HELD, &serving, 31, 0),
+        // The lease is lost, or the job was cancelled.
+        (DOWN, Reply::Withdrawn, &serving, 31, 26),
+        // The agent stops.
+        (DOWN, HELD, &stopping, 2, 0),
+    ] {
+        let mut script = script(&[], last);
+        script.renewals = Some(renewals);
+        let (accepted, sent) = report(&mut script, Duration::ZERO, stop).await;
+        assert!(!accepted.unwrap());
+        assert_eq!(sent.len(), reports);
+        assert_eq!(script.renewed.lock().unwrap().len(), renewed);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_stops_does_not_wait_for_a_renewal() {
+    let stopping = CancellationToken::new();
+    let mut script = script(&[], DOWN);
+    script.renewals = Some(Reply::Silence);
+    let stop = async {
+        sleep(RENEWAL + SECOND).await;
+        stopping.cancel();
+    };
+    let ((accepted, sent), ()) = tokio::join!(report(&mut script, Duration::ZERO, &stopping), stop);
+    assert!(!accepted.unwrap());
+    // Seconds 0 to 5. The renewal of second 5 was still open at the stop.
+    assert_eq!(sent.len(), 6);
 }
 
 #[tokio::test(start_paused = true)]

@@ -58,6 +58,10 @@ async fn a_lockout_ends_neither_the_controller_nor_a_job() {
         let events = db.changes(id, 0).unwrap();
         let ends = events.iter().filter(|event| event.kind == "succeeded");
         assert_eq!(ends.count(), 1);
+        // The output of the job that ended during the lockout is not lost.
+        let log = db.logs(&ended, 0).unwrap().entries;
+        let log: Vec<_> = log.iter().map(|row| (&*row.stream, &*row.text)).collect();
+        assert_eq!(log, [("stdout", "x"), ("stderr", "x")]);
     }
     until("the release of the slot", || {
         db.maintenance().unwrap().leases == 0

@@ -269,6 +269,13 @@ pub(crate) fn unanswered(error: &anyhow::Error) -> bool {
     }
 }
 
+/// Whether the controller says that it cannot do this now, as it does while
+/// another process has its database locked.
+#[cfg(feature = "engine")]
+pub(crate) fn unavailable(error: &anyhow::Error) -> bool {
+    status(error) == Some(reqwest::StatusCode::SERVICE_UNAVAILABLE)
+}
+
 /// Whether the controller denies this client's credential. Repeating a
 /// request cannot help then.
 #[cfg(feature = "engine")]

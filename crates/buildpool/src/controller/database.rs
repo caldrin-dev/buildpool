@@ -71,6 +71,8 @@ struct Inner {
     /// Always locked after `connection`, like `unsaved`.
     lock: lockout::Lock,
     unsaved: Mutex<pull::Unsaved>,
+    /// Never locked together with another one.
+    last_output: Mutex<Vec<logs::LastOutput>>,
     _owner: slots::FileLock,
     path: PathBuf,
     notify: Notify,
@@ -278,6 +280,7 @@ impl Database {
             unreleased: Mutex::default(),
             lock: lockout::Lock::default(),
             unsaved: Mutex::default(),
+            last_output: Mutex::default(),
             _owner: owner,
             path,
             notify: Notify::new(),
@@ -548,6 +551,7 @@ impl Database {
         result: &Result<StorageResult>,
         shutdown: bool,
     ) -> Result<()> {
+        self.save_last_output(id)?;
         self.transaction(|tx| finish_in(tx, id, result, shutdown, now_ms()))?;
         self.notify().notify_waiters();
         Ok(())
@@ -641,6 +645,7 @@ impl Database {
     }
 
     pub(crate) fn record(&self, id: i64, attempt: &Attempt) -> Result<()> {
+        self.save_last_output(id)?;
         self.transaction(|tx| record_in(tx, id, attempt))?;
         self.notify().notify_waiters();
         Ok(())

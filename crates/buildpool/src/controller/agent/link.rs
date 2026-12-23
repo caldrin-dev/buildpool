@@ -30,7 +30,8 @@ mod tests;
 /// while the submitter's first failed request was open, which is
 /// [`REQUEST_LIMIT`] at most for a pull job, and the agent's last report may
 /// wait as long for its answer. After that, no job that ran when the outage
-/// began can still end with a result.
+/// began can still end with a result. A controller whose database is locked is
+/// not away: it answers, and an agent goes on reporting to it.
 pub(super) const OUTAGE_LIMIT: Duration = Duration::from_millis(2 * LEASE_MS);
 
 /// The pause after the first request without an answer. It doubles with each
