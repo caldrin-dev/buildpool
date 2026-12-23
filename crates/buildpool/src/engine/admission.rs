@@ -212,8 +212,8 @@ impl Pool {
             }
             let now = Instant::now();
             // A job that does not wait for a slot does wait for room under the
-            // controller's job limit, as it would have in the queue. Other jobs
-            // took that room since its claim, so it has not looked yet.
+            // controller's job limit, as it would have in the queue. Without
+            // room its last look did not ask whether a slot is free.
             let held_back = wait.is_zero() && place.held_back();
             if held_back {
                 deadline = now + IMMEDIATE_ADMISSION_TIMEOUT;
@@ -246,6 +246,9 @@ impl Pool {
         }));
         detail.sort();
         detail.extend(cloud_problem);
+        if place.held_back() {
+            detail.insert(0, "the controller's max-in-flight limit was reached".into());
+        }
         if detail.is_empty() {
             if spot_first && request.provider == Some(Provider::Aws) {
                 bail!(

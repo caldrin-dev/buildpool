@@ -290,7 +290,7 @@ impl Database {
             if admission.stopping {
                 return Ok((None, false));
             }
-            if !pull_has_room(tx,admission.limit)? || blocked(tx, worker, poll.slot)? {
+            if !pull_has_room(tx, admission.limit)? || blocked(tx, worker, poll.slot)? {
                 return Ok((None, false));
             }
             let Some((id, ticket)) = oldest(tx, worker, &poll.platform, now, true)? else {

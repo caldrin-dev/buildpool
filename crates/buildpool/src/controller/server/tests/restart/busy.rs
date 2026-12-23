@@ -23,6 +23,13 @@ fn two_workers(root: &FsPath, port: u16, limit: usize) -> App {
 
 /// Submits a job that can use only the worker of `provider`.
 async fn submit_for(app: &App, provider: &str, wait_seconds: u64) -> i64 {
+    let options = serde_json::json!({
+        "wait_for_slot": {"secs":wait_seconds,"nanos":0}, "provider": provider
+    });
+    submit_with(app, options).await
+}
+
+async fn submit_with(app: &App, options: serde_json::Value) -> i64 {
     let source = app.root.join("source");
     std::fs::create_dir_all(&source).unwrap();
     let body = serde_json::json!({
@@ -32,7 +39,7 @@ async fn submit_for(app: &App, provider: &str, wait_seconds: u64) -> i64 {
             "output": null, "fresh": false,
             "network": {"run":{"kind":"none"}, "build":{"kind":"none"}}
         },
-        "options": {"wait_for_slot": {"secs":wait_seconds,"nanos":0}, "provider": provider}
+        "options": options
     });
     let post = reqwest::Method::POST;
     let (status, text) = send_to(app.clone(), post, "/v1/jobs", &body.to_string()).await;
@@ -135,5 +142,58 @@ async fn a_job_that_does_not_wait_for_a_slot_waits_for_room_under_the_limit() {
     until("the end of the job", || job(&app, id).is_terminal()).await;
     let error = job(&app, id).error.unwrap();
     assert!(error.contains("no ready free slot"), "{error}");
+    stop(app, controller).await;
+}
+
+#[tokio::test]
+async fn a_job_that_only_the_limit_kept_from_a_free_slot_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = fake::session_api(Run::Exits(0)).await;
+    let app = two_workers(dir.path(), api, 1);
+    let db = app.database.direct().clone();
+    assert_eq!(db.lease("engine", 1, &[]).unwrap(), Some(1));
+    let id = submit_for(&app, "aws", 2).await;
+    let controller = start(&app).await;
+    until("the end of the job", || job(&app, id).is_terminal()).await;
+    let error = job(&app, id).error.unwrap();
+    assert!(error.contains("max-in-flight limit"), "{error}");
+    stop(app, controller).await;
+}
+
+#[tokio::test]
+async fn a_queue_of_jobs_that_no_worker_can_run_is_not_claimed_all_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = fake::session_api(Run::Exits(0)).await;
+    let app = two_workers(dir.path(), api, 1);
+    let mut ids = Vec::new();
+    for number in 0..100 {
+        let platform = format!("linux/made-up-{number}");
+        ids.push(submit_with(&app, serde_json::json!({"platform": platform})).await);
+    }
+    let controller = start(&app).await;
+    until("the end of the jobs", || {
+        ids.iter().all(|id| job(&app, *id).is_terminal())
+    })
+    .await;
+    let kinds: Vec<String> = app
+        .database
+        .direct()
+        .read(|conn| {
+            let mut events = conn.prepare("SELECT kind FROM events ORDER BY id")?;
+            let kinds = events.query_map([], |row| row.get(0))?;
+            Ok(kinds.collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap();
+    let (mut claimed, mut most) = (0, 0);
+    for kind in kinds {
+        match kind.as_str() {
+            "scheduling" => claimed += 1,
+            "failed" => claimed -= 1,
+            _ => {}
+        }
+        most = most.max(claimed);
+    }
+    assert_eq!(claimed, 0);
+    assert!((1..10).contains(&most), "{most} claimed at once");
     stop(app, controller).await;
 }

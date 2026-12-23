@@ -54,17 +54,15 @@ fn scheduling(conn: &Connection) -> Result<Vec<(String, usize)>> {
     .collect()
 }
 
-/// The kinds of which no more jobs may be claimed now, as a JSON array, or `None` if that goes
-/// for every kind. A job is claimed only if the running jobs and those of its own kind leave it
-/// room, so at most `limit` jobs of a kind wait.
+/// The kinds of which no more jobs may be claimed now, as a JSON array, or `None` while
+/// admission is paused. A job is claimed if the running jobs and those of its own kind leave it
+/// room, so at most `limit` jobs of a kind wait. One job of each kind is claimed even without
+/// room: otherwise a younger job of another kind that already waits would get the next room.
 pub(super) fn full_kinds(tx: &Transaction<'_>, limit: usize) -> Result<Option<String>> {
     if maintenance::admission_paused(tx)? {
         return Ok(None);
     }
-    let room = limit.saturating_sub(running(tx)?);
-    if room == 0 {
-        return Ok(None);
-    }
+    let room = limit.saturating_sub(running(tx)?).max(1);
     let full: Vec<_> = scheduling(tx)?
         .into_iter()
         .filter_map(|(kind, count)| (count >= room).then_some(kind))

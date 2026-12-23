@@ -77,6 +77,22 @@ fn a_long_queue_for_one_platform_leaves_room_for_another_and_stays_bounded() {
 }
 
 #[test]
+fn the_oldest_job_of_each_kind_is_in_line_even_while_the_limit_is_reached() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let arm = [ARM; 4].map(|kind| enqueue(&db, kind));
+    let amd = [AMD; 2].map(|kind| enqueue(&db, kind));
+    assert_eq!(claim_all(&db, 2), [arm[0], arm[1], amd[0], amd[1]]);
+    for (id, worker) in [(arm[0], "one"), (arm[1], "two")] {
+        assert_eq!(db.lease(worker, 1, &[]).unwrap(), Some(1));
+        db.running(id, worker, 1).unwrap();
+    }
+    // The amd64 jobs are younger and already wait for the next room.
+    assert_eq!(claim_all(&db, 2), arm[2..3]);
+    assert_eq!(db.room(2).unwrap(), 0);
+}
+
+#[test]
 fn a_restart_with_many_waiting_jobs_claims_the_same_ones_again() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());

@@ -66,10 +66,13 @@ async fn schedule(state: App, database: &Database) -> Result<()> {
     let mut outcome = async {
         loop {
             database.expire_pull(SystemClock)?;
-            while !state.shutdown.is_cancelled() {
-                let Some(claim) = claim_with_capacity(&state, database)? else {
-                    break;
-                };
+            let claim = if state.shutdown.is_cancelled() {
+                None
+            } else {
+                claim_with_capacity(&state, database)?
+            };
+            let claimed = claim.is_some();
+            if let Some(claim) = claim {
                 let token = CancellationToken::new();
                 state
                     .active
@@ -78,11 +81,15 @@ async fn schedule(state: App, database: &Database) -> Result<()> {
                     .insert(claim.id, token.clone());
                 jobs.push(execute(state.clone(), database, claim, token));
             }
+            // A claimed job starts before the next claim. One that no worker can run ends at
+            // once then, so a long queue of those is never in memory together.
             tokio::select! {
+                biased;
                 _ = state.shutdown.cancelled() => return Ok(()),
+                Some(result) = jobs.next(), if !jobs.is_empty() => { result?; }
+                _ = tokio::task::yield_now(), if claimed => {},
                 _ = database.notify().notified() => {},
                 _ = tick.tick() => {},
-                Some(result) = jobs.next(), if !jobs.is_empty() => { result?; }
             }
         }
     }
