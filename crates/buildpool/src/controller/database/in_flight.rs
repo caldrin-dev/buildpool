@@ -70,16 +70,19 @@ pub(super) fn full_kinds(tx: &Transaction<'_>, limit: usize) -> Result<Option<St
     Ok(Some(serde_json::to_string(&full)?))
 }
 
-/// Whether a pull job may start. It leaves room for the waiting controller jobs of the kind
-/// that has the most of them, so that agents that keep polling do not shut those out.
+/// Whether a pull job may start. While a controller job is `scheduling`, it leaves one place
+/// free. Agents that keep polling then never take the last place, so each place that becomes
+/// free after that goes to a controller job that can use a slot.
+///
+/// The place is kept even if all those jobs may be connecting. The slots without a job do not
+/// tell: one can belong to a cancelled job, or its release may have failed, and a waiting job
+/// would be missed.
 pub(super) fn pull_has_room(tx: &Transaction<'_>, limit: usize) -> Result<bool> {
     if maintenance::admission_paused(tx)? {
         return Ok(false);
     }
-    let kinds = scheduling(tx)?;
-    let most = kinds.into_iter().map(|(_, count)| count).max();
-    let reserved = connecting(tx)?.max(most.unwrap_or_default());
-    Ok(running(tx)? + reserved < limit)
+    let kept = usize::from(!scheduling(tx)?.is_empty());
+    Ok(running(tx)? + connecting(tx)? + kept < limit)
 }
 
 impl Database {

@@ -1,5 +1,13 @@
 //! Jobs for a busy worker next to jobs for a free one, under one job limit.
 use super::*;
+use crate::{
+    Timing,
+    controller::{
+        Admission,
+        pull::{Completion, Lease, LocalTicket, Poll},
+    },
+};
+use std::cell::Cell;
 
 /// Two workers that no job can choose between. `engine` is the `mac` one.
 const TWO: &str = r#"default_platform = "linux/amd64"
@@ -73,6 +81,114 @@ async fn jobs_waiting_for_a_busy_worker_do_not_keep_a_job_for_a_free_one_in_the_
     for id in waiting {
         assert_eq!(job(&app, id).status, "queued");
     }
+}
+
+const AGENT: &str = "pull:studio";
+
+/// Queues a job for the agent. `handle` is a hexadecimal digit.
+fn submit_pull(app: &App, handle: &str) {
+    let ticket = LocalTicket {
+        handle: handle.repeat(64),
+        digest: "2".repeat(64),
+        platform: "linux/arm64".into(),
+        wait_ms: 60_000,
+        egress: None,
+    };
+    let database = app.database.direct();
+    database.submit_local(AGENT, &ticket, None).unwrap();
+}
+
+/// A new poll of an agent slot, under the lock on the job limit as in the poll route.
+fn poll(app: &App, number: &Cell<u32>, slot: u16) -> Option<Lease> {
+    number.set(number.get() + 1);
+    let poll = Poll {
+        session: format!("{:064x}", number.get()),
+        nonce: "4".repeat(64),
+        slot,
+        platform: "linux/arm64".into(),
+        remote: false,
+    };
+    let limit = app.max_in_flight.lock().unwrap();
+    let database = app.database.direct();
+    database
+        .claim_pull(AGENT, &poll, Admission::open(limit.get()), now_ms)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn agents_fill_all_but_one_place_and_leave_the_last_one_to_waiting_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (running, finish) = (CancellationToken::new(), CancellationToken::new());
+    let api = fake::session_api(Run::Held {
+        running: running.clone(),
+        finish: finish.clone(),
+        exit: 0,
+    })
+    .await;
+    let app = two_workers(dir.path(), api, 3);
+    let db = app.database.direct().clone();
+    // Neither worker takes a job, and neither uses up the limit.
+    for worker in ["engine", "other"] {
+        db.set_draining(worker, false).unwrap();
+    }
+    let mut waiting = Vec::new();
+    for provider in ["mac", "mac", "mac", "aws"] {
+        waiting.push(submit_for(&app, provider, 60).await);
+    }
+    let controller = start(&app).await;
+    until("the claims", || {
+        waiting
+            .iter()
+            .all(|id| job(&app, *id).status == "scheduling")
+    })
+    .await;
+
+    for handle in ["1", "2", "3", "4"] {
+        submit_pull(&app, handle);
+    }
+    let polls = Cell::new(0);
+    let first = poll(&app, &polls, 1).expect("a place for the agent");
+    let second = poll(&app, &polls, 2).expect("another place for the agent");
+    assert!(poll(&app, &polls, 3).is_none(), "the last place is kept");
+
+    // The agent polls all the time, and a waiting job still gets the last place.
+    db.clear_draining("engine").unwrap();
+    until("the first waiting job", || {
+        assert!(poll(&app, &polls, 3).is_none());
+        job(&app, waiting[0]).status == "running"
+    })
+    .await;
+
+    // So it does with a place that becomes free while the limit is reached.
+    db.clear_draining("other").unwrap();
+    assert_eq!(db.room(3).unwrap(), 0);
+    let completion = Completion {
+        lease: second,
+        exit_code: Some(0),
+        timing: Timing::default(),
+        engine: None,
+        cut: None,
+    };
+    assert!(db.complete_pull(AGENT, &completion, now_ms).unwrap());
+    until("the job for the other worker", || {
+        assert!(poll(&app, &polls, 2).is_none());
+        job(&app, waiting[3]).status == "running"
+    })
+    .await;
+    assert!(running.is_cancelled());
+    assert_eq!(job(&app, first.job_id).status, "running");
+
+    finish.cancel();
+    until("the end of the waiting jobs", || {
+        waiting.iter().all(|id| job(&app, *id).is_terminal())
+    })
+    .await;
+    // Nothing waits any more, so the agent gets the last place too.
+    for slot in [2, 3] {
+        assert!(poll(&app, &polls, slot).is_some());
+    }
+    assert_eq!(db.room(3).unwrap(), 0);
+    stop(app, controller).await;
 }
 
 #[tokio::test]
