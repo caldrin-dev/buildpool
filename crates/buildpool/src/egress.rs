@@ -109,8 +109,16 @@ fn access(proxy: &Url, hosts: &[String], token: String) -> Result<ProxyAccess> {
 
 /// The latest expiry a credential for a job with `timeout` may carry.
 fn expires_at(timeout: Duration) -> Result<u64> {
-    Ok(egress_token::unix_now()
-        .context("the system clock reads before the Unix epoch")?
+    expiry_from(now()?, timeout)
+}
+
+fn now() -> Result<Duration> {
+    egress_token::unix_now().context("the system clock reads before the Unix epoch")
+}
+
+/// The expiry of a credential whose `timeout` runs from `start`, a time since the epoch.
+fn expiry_from(start: Duration, timeout: Duration) -> Result<u64> {
+    Ok(start
         .checked_add(timeout)
         .and_then(|expiry| expiry.checked_add(TOKEN_GRACE))
         .context("egress credential expiry is out of range")?
@@ -251,17 +259,26 @@ impl Egress {
             return Ok(None);
         };
         let hosts = canonical(hosts);
-        let token = self.sign(&hosts, job, attempt, expires_at);
+        let token = self.sign(&hosts, job, attempt, expires_at, None);
         access(&self.proxy, &hosts, token).map(Some)
     }
 
-    /// The one place a token is signed. `hosts` are canonical.
-    fn sign(&self, hosts: &[String], job: &str, attempt: u16, expires_at: u64) -> String {
+    /// The one place a token is signed. `hosts` are canonical. `worker` is the
+    /// EC2 instance ID the token is bound to, if any.
+    fn sign(
+        &self,
+        hosts: &[String],
+        job: &str,
+        attempt: u16,
+        expires_at: u64,
+        worker: Option<&str>,
+    ) -> String {
         let claims = Claims {
             job: job.to_owned(),
             attempt: u32::from(attempt),
             hosts: hosts.to_vec(),
             expires_at,
+            worker: worker.map(str::to_owned),
         };
         egress_token::sign(&claims, &self.key)
     }

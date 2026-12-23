@@ -17,6 +17,7 @@ use crate::{
 use anyhow::{Result, anyhow, bail};
 use rusqlite::{Connection, Transaction, params};
 use serde_json::json;
+use std::time::Duration;
 
 #[cfg(test)]
 mod tests;
@@ -377,6 +378,18 @@ impl Database {
             self.notify().notify_waiters();
         }
         Ok(lease)
+    }
+
+    /// When a leased job was claimed, as time since the Unix epoch.
+    pub(crate) fn pull_claimed(&self, id: i64) -> Result<Duration> {
+        let ms: i64 = self.read(|conn| {
+            Ok(
+                conn.query_row("SELECT started_ms FROM jobs WHERE id=?1", [id], |row| {
+                    row.get(0)
+                })?,
+            )
+        })?;
+        Ok(Duration::from_millis(u64::try_from(ms)?))
     }
 
     /// An interrupted or lost EC2 worker fails every renewal on it at once.

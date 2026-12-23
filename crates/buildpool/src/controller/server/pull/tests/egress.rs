@@ -98,15 +98,36 @@ async fn a_leased_aws_slot_carries_egress_signed_for_its_job() {
     let grant = lease.egress.unwrap();
     assert!(grant.run.is_none() && grant.build.is_some());
     let pinned = crate::egress::tests::pinned();
-    let accept =
-        |grant, job: &str| crate::egress::accept(grant, Some(&pinned), &network(), job, 1, TIMEOUT);
+    let accept = |grant, job: &str| {
+        let instance = "i-0123456789abcdef0";
+        crate::egress::accept(grant, Some(&pinned), instance, &network(), job, 1, TIMEOUT)
+    };
     accept(&grant, &job.to_string()).unwrap();
     // The tokens name this job only.
     assert!(accept(&grant, "999").is_err());
-    // A replayed poll gets the same job re-signed, still valid.
+    // A replayed poll gets the same tokens: bound to the leased EC2 worker, with
+    // an expiry that counts from the claim, not from the poll.
+    let db = app.database.direct();
+    let claimed = i64::try_from(now_ms()).unwrap() / 1000 - 300;
+    db.transaction(|tx| {
+        let ms = claimed * 1000;
+        tx.execute("UPDATE jobs SET started_ms=?1 WHERE id=?2", (ms, job))?;
+        Ok(())
+    })
+    .unwrap();
     let replayed = worker.poll(&poll()).await.unwrap().unwrap();
     assert_eq!(replayed.job_id, job);
-    accept(replayed.egress.as_ref().unwrap(), &job.to_string()).unwrap();
+    let grant = replayed.egress.as_ref().unwrap();
+    accept(grant, &job.to_string()).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key();
+    let token = grant.build.as_ref().unwrap();
+    let claims = crate::egress_token::verify(token, &key, 0).unwrap();
+    assert_eq!(claims.worker.as_deref(), Some("i-0123456789abcdef0"));
+    // The timeout, 15 minutes of setup and 5 of grace.
+    assert_eq!(
+        claims.expires_at,
+        u64::try_from(claimed).unwrap() + 600 + 900 + 300
+    );
     // The lease, tokens included, still fits renewal and completion bodies.
     assert!(worker.renew(&replayed).await.unwrap());
     app.shutdown.cancel();
@@ -227,7 +248,17 @@ async fn the_largest_two_phase_allowlist_fits_every_pull_body() {
     let lease = worker.poll(&poll()).await.unwrap().unwrap();
     let pinned = crate::egress::tests::pinned();
     let grant = lease.egress.as_ref().unwrap();
-    crate::egress::accept(grant, Some(&pinned), &largest, &job.to_string(), 1, TIMEOUT).unwrap();
+    let (instance, job_id) = ("i-0123456789abcdef0", job.to_string());
+    crate::egress::accept(
+        grant,
+        Some(&pinned),
+        instance,
+        &largest,
+        &job_id,
+        1,
+        TIMEOUT,
+    )
+    .unwrap();
     assert!(worker.renew(&lease).await.unwrap());
     let completion = Completion {
         lease,
