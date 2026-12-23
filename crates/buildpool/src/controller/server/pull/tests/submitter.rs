@@ -5,7 +5,7 @@ use crate::{
     Config, ContainerSource, Job, JobResult, Network, Networks, Pool, RunOptions,
     controller::{
         Submission,
-        agent::{self, PullOutcome, PullStatus},
+        agent::{self, Link, PullOutcome, PullStatus},
         database::Database,
         server::run,
     },
@@ -380,7 +380,7 @@ async fn a_watcher_and_a_log_reader_outlast_a_restart() {
         // Each of the two asked at least three times.
         scene.front.fails("/v1/local/status", 10).await;
         let next = scene.start().await;
-        assert!(job.cancel(client).await.unwrap());
+        assert!(job.cancel(&Link::new(client)).await.unwrap());
         next
     };
     let all = async { tokio::join!(job.report(client), job.follow(client, 0), drive) };

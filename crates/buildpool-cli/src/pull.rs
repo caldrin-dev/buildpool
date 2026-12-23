@@ -4,7 +4,7 @@ use buildpool::{
     Pool,
     controller::{
         Submission,
-        agent::{self, PullJob, PullOutcome, PullReport},
+        agent::{self, Link, PullJob, PullOutcome, PullReport},
         pull::PullClient,
     },
 };
@@ -150,16 +150,18 @@ async fn keyed(
         return Ok(130);
     };
     number.get_or_init(|| job.id());
+    // One link, so that the wait and the cancellation share an outage.
+    let link = Link::new(client);
     tokio::select! {
         biased;
         () = stop => {
             // A replay of a key first submitted detached only watches it.
             if !job.detached() {
-                job.cancel(client).await?;
+                job.cancel(&link).await?;
             }
             Ok(130)
         }
-        code = finish(client, &job, how.timings) => code,
+        code = finish(&link, &job, how.timings) => code,
     }
 }
 
@@ -167,8 +169,9 @@ async fn keyed(
 pub(super) async fn watch(client: &PullClient, state: &Path, id: i64, timings: bool) -> Result<u8> {
     let job = PullJob::open(client, state, id)?;
     let stop = shutdown()?;
+    let link = Link::new(client);
     tokio::select! {
-        code = finish(client, &job, timings) => code,
+        code = finish(&link, &job, timings) => code,
         () = stop => Ok(130),
     }
 }
@@ -201,7 +204,7 @@ fn exit_code(report: &PullReport) -> Result<u8> {
 
 pub(super) async fn cancel(client: &PullClient, state: &Path, id: i64) -> Result<()> {
     let job = PullJob::open(client, state, id)?;
-    let accepted = job.cancel(client).await?;
+    let accepted = job.cancel(&Link::new(client)).await?;
     let status = job.status(client).await.with_context(|| {
         if accepted {
             format!(
@@ -218,8 +221,8 @@ pub(super) async fn cancel(client: &PullClient, state: &Path, id: i64) -> Result
     }))
 }
 
-async fn finish(client: &PullClient, job: &PullJob, timings: bool) -> Result<u8> {
-    match job.wait(client).await {
+async fn finish(link: &Link<'_>, job: &PullJob, timings: bool) -> Result<u8> {
+    match job.wait(link).await {
         Ok(Some(result)) => print_result(result, timings),
         Ok(None) => Ok(130),
         Err(error) => Err(error.context(format!("job {}", job.id()))),

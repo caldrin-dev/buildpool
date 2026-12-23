@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Timing,
-    controller::agent::{submit_durable, tests::controller_replying},
+    controller::agent::{Link, submit_durable, tests::controller_replying},
 };
 use anyhow::Result;
 use std::{fs, path::Path};
@@ -352,7 +352,7 @@ async fn a_reader_of_the_log_and_a_watcher_are_told_the_reason_in_the_report() -
         let logged = job.error(&client, status).await?;
         assert_eq!(logged.as_deref(), Some(told), "{status} {tag:?}");
         assert_eq!(job.report(&client).await.error.as_deref(), watched);
-        let error = job.wait(&client).await.err();
+        let error = job.wait(&Link::new(&client)).await.err();
         let error = error.map(|error| format!("{error:#}"));
         assert_eq!(error.as_deref(), watched, "{status} {tag:?}");
         // Without an answer only the reason of the controller is missing.
