@@ -198,7 +198,9 @@ fn a_job_that_started_after_many_crashes_ends_like_any_other() {
 #[test]
 fn a_commit_reaches_the_disk_and_not_only_its_cache() {
     let dir = tempfile::tempdir().unwrap();
-    let settings = open(dir.path())
+    // Not `Database::open`, which turns the full flush off in tests.
+    let settings = Database::open_controller(&dir.path().join("controller.sqlite"), CONFIG, None)
+        .unwrap()
         .read(|conn| {
             let setting = |name| conn.pragma_query_value(None, name, |row| row.get::<_, i64>(0));
             Ok((setting("synchronous")?, setting("fullfsync")?))

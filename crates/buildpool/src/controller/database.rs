@@ -169,7 +169,11 @@ fn finish_in(
 
 impl Database {
     pub(crate) fn open(path: &Path, initial_config: &str) -> Result<Self> {
-        Self::open_controller(path, initial_config, None)
+        let database = Self::open_controller(path, initial_config, None)?;
+        // Tests need no power-loss guarantee, and parallel full flushes slow them on macOS.
+        #[cfg(test)]
+        database.read(|conn| Ok(conn.execute_batch("PRAGMA fullfsync=OFF")?))?;
+        Ok(database)
     }
 
     pub(crate) fn open_for_startup(
