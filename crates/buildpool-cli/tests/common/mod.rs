@@ -22,5 +22,9 @@ pub fn buildpool() -> Command {
         .env("AWS_ACCESS_KEY_ID", ACCESS_KEY)
         .env("AWS_SECRET_ACCESS_KEY", ACCESS_KEY)
         .env("AWS_ENDPOINT_URL", "http://127.0.0.1:9");
+    // A sandbox that closes the Keychain leaves this as the only way to find root certificates.
+    if let Some(certificates) = std::env::var_os("SSL_CERT_FILE") {
+        command.env("SSL_CERT_FILE", certificates);
+    }
     command
 }
