@@ -51,7 +51,7 @@ esac
 
 
 class Guest(unittest.TestCase):
-    def run_guest(self, *, wrong_volume=False, busy=False):
+    def run_guest(self, *, wrong_volume=False, busy=False, initial=False, failures=(), change=None):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         home = Path(temporary.name).resolve()
@@ -67,14 +67,28 @@ class Guest(unittest.TestCase):
         self.info = {"VolumeUUID": "wrong" if wrong_volume else volume, "DeviceIdentifier": "disk9s1",
                      "FilesystemType": "apfs", "MountPoint": "/Volumes/Blank"}
 
-        def diskutil(args, timeout):
+        errors = iter(failures)
+
+        def diskutil(args, timeout, stderr=None):
             self.assertEqual(args[0], "/usr/sbin/diskutil")
             if args[1] == "info":
                 return plistlib.dumps(self.info)
             self.assertEqual(args[-1], "disk9s1")
             if args[1] == "unmount":
+                self.assertEqual(args[2:], ["disk9s1"])
                 if busy and self.built.exists():
                     raise subprocess.CalledProcessError(1, args)
+                if self.built.exists() != initial:
+                    detail = next(errors, None)
+                    if detail is not None:
+                        if change:
+                            self.info.update(change)
+                        if detail == "timeout":
+                            raise subprocess.TimeoutExpired(args, timeout)
+                        if isinstance(detail, tuple):
+                            status, message = detail
+                            raise subprocess.CalledProcessError(status, args, stderr=message if stderr else None)
+                        raise subprocess.CalledProcessError(1, args, output=detail)
                 self.info["MountPoint"] = ""
             else:
                 self.assertEqual(args[1], "mount")
@@ -103,6 +117,46 @@ class Guest(unittest.TestCase):
             self.run_guest(busy=True)
         self.assertTrue(self.built.exists())
         self.assertFalse(self.exit.exists())
+
+    # bp-7sk. A diskutil failure used to lose both the phase and the reason.
+    BUSY = (b"Volume Test on disk9s1 failed to unmount: "
+            b"'a device is (already) in use (kDAReturnBusy)' (PID 100)\n")
+
+    def test_one_busy_unmount_can_clear_on_the_same_volume(self):
+        for initial in (True, False):
+            with self.subTest(initial=initial):
+                self.run_guest(initial=initial, failures=[self.BUSY if initial else (1, self.BUSY)])
+                self.assertEqual(self.exit.read_text(), "0")
+                self.assertFalse(self.info["MountPoint"])
+
+    def test_unmount_diagnostic_is_safe_and_never_publishes_on_failure(self):
+        denied = (b"Volume Private on disk9s1 failed to unmount: "
+                  b"'the operation is not allowed by the invoking user (kDAReturnNotPrivileged)' (PID 75)")
+        for phase, reason, errors in [
+                ("initial", "denied", [denied]),
+                ("final", "busy", [self.BUSY, self.BUSY]),
+                ("final", "unknown", [(-9, self.BUSY)]),
+                ("final", "unknown", [self.BUSY.replace(b"disk9s1", b"disk8s1")]),
+                ("final", "dissent", [b"Volume Test on disk9s1 failed to unmount: dissented by PID 12 (Private)"]),
+                ("final", "unknown", [b"Private busy device"]),
+                ("final", "timeout", ["timeout"])]:
+            with self.subTest(phase=phase, reason=reason):
+                with self.assertRaises((subprocess.CalledProcessError, RuntimeError)) as caught:
+                    self.run_guest(initial=phase == "initial", failures=errors)
+                diagnostic = str(caught.exception)
+                self.assertIn(phase, diagnostic)
+                self.assertIn(reason, diagnostic)
+                self.assertNotIn("Private", diagnostic)
+                self.assertEqual(self.built.exists(), phase == "final")
+                self.assertFalse(self.exit.exists())
+
+    def test_busy_unmount_never_follows_a_changed_target(self):
+        for change in ({"VolumeUUID": "other"}, {"DeviceIdentifier": "disk8s1"},
+                       {"MountPoint": "/Volumes/Other"}, {"FilesystemType": "hfs"}):
+            with self.subTest(change=change):
+                with self.assertRaises(RuntimeError):
+                    self.run_guest(failures=[self.BUSY], change=change)
+                self.assertFalse(self.exit.exists())
 
 
 @unittest.skipUnless(sys.platform == "darwin", "requires Darwin clonefile")
