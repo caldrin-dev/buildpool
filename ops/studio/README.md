@@ -67,6 +67,38 @@ private to the base, slot, source path, cache name and mount. Names in
 `source_scoped_caches` also include the filtered input digest. macOS runs
 each command afresh. Only the requested regular output file is exported.
 
+### APFS target disks
+
+Opt in on a trusted Mac worker by setting `BUILDPOOL_TART_TARGET_UUID`
+in the environment of the process running Buildpool. This is the uppercase
+APFS **volume** UUID of a blank 16 GiB raw disk image. Keep the template at
+`$TART_HOME/buildpool-apfs/<UUID>.img` with mode 0600 inside a private 0700
+directory owned by the worker. Use an absolute, canonical Tart home on APFS.
+Prepare the image separately in a clean maintenance guest. Verify that only
+the expected blank volume is present, the build user can write it and
+`diskutil` can mount and unmount it as that user. Use a new UUID when
+replacing a template or refreshing a base under the same name.
+
+Set `source_scoped_caches = ["target"]` and request
+`--cache target=/workspace/target`. Only this cache uses the extra disk.
+Other caches retain their original mount numbers. A successful command
+must release all open files there before exit. The guest unmounts the
+volume before reporting success. The worker never mounts guest filesystems.
+The reported APFS hit indicates an existing disk for the filtered source.
+The command always runs, including on a hit.
+
+The worker keeps up to two successful revisions per worktree and four
+across its Tart home. It reserves room for up to two additional in-flight
+clones. Allow 96 GiB for these six sparse files at full size, plus the
+template and VM space. Admission requires at least 64 GiB free and another
+64 GiB for each other pending disk. When space is low, the worker removes
+the oldest other saved revisions one at a time and checks free space after
+each removal. It preserves the requested revision and active clones. If
+space is still short, admission fails before launch. Stop admission and drain before
+changing the template or clearing this disposable cache. Unset the
+variable to return to shared directories. Existing archives and attached
+disks use independent storage.
+
 The source filter uses the same conservative rules as the controller mirror.
 Unsupported ignore patterns, nested repository subdirectories and oversized
 file inventories fail closed. Only the staged copy, the cache directories
