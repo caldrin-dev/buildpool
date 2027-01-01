@@ -32,7 +32,8 @@ req = json.loads((src / 'command.json').read_text())
 cwd = pathlib.Path.home() / 'workspace'
 
 def disk(*args):
-    return subprocess.check_output(['/usr/sbin/diskutil', *args], timeout=30)
+    capture = subprocess.PIPE if args[0] == 'unmount' else None
+    return subprocess.check_output(['/usr/sbin/diskutil', *args], timeout=30, stderr=capture)
 
 def volume():
     info = plistlib.loads(disk('info', '-plist', req['target_uuid']))
@@ -41,13 +42,54 @@ def volume():
         raise RuntimeError('unexpected target volume')
     return info
 
+class UnmountError(subprocess.CalledProcessError):
+    def __init__(self, error, phase, reason):
+        super().__init__(error.returncode, error.cmd)
+        self.phase, self.reason = phase, reason
+
+    def __str__(self):
+        return f'APFS {self.phase} unmount failed ({self.reason}, diskutil exit {self.returncode})'
+
+def unmount_reason(error, device):
+    # Volume and process names are guest data. Only report fixed categories.
+    # A dissent alone does not establish that Disk Arbitration returned busy.
+    if error.returncode != 1:
+        return 'unknown'
+    detail = ((error.output or b'') + b'\n' + (error.stderr or b'')).strip()
+    prefix = rb"Volume .* on " + device.encode() + rb" failed to unmount: "
+    if re.fullmatch(prefix + rb"'[^'\n]*\(kDAReturnBusy\)' \(PID [0-9]+\)", detail):
+        return 'busy'
+    if b'(kDAReturnNotPrivileged)' in detail or b'(kDAReturnNotPermitted)' in detail:
+        return 'denied'
+    if b'dissented by PID ' in detail:
+        return 'dissent'
+    return 'unknown'
+
+def unmount(info, phase):
+    device = info['DeviceIdentifier']
+    for attempt in range(2):
+        try:
+            disk('unmount', device)
+            return
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f'APFS {phase} unmount timeout') from None
+        except subprocess.CalledProcessError as error:
+            reason = unmount_reason(error, device)
+            if attempt or reason != 'busy':
+                raise UnmountError(error, phase, reason) from None
+        # A holder may have released the volume. Retry only an ordinary
+        # unmount, and only after rechecking the UUID and original mount.
+        current = volume()
+        if current['DeviceIdentifier'] != device or current.get('MountPoint') != info['MountPoint']:
+            raise RuntimeError(f'APFS {phase} unmount target changed')
+
 def attach(dest):
     info = volume()
     device = info['DeviceIdentifier']
     if info.get('MountPoint'):
         if pathlib.Path(info['MountPoint']).parent != pathlib.Path('/Volumes'):
             raise RuntimeError('target disk mounted outside /Volumes')
-        disk('unmount', device)
+        unmount(info, 'initial')
     dest.mkdir()
     disk('mount', 'nobrowse', '-mountPoint', str(dest), device)
     info = volume()
@@ -81,7 +123,7 @@ if target:
     info = volume()
     if info['DeviceIdentifier'] != target or info['MountPoint'] != str(cwd / 'target'):
         raise RuntimeError('target disk changed during build')
-    disk('unmount', target)
+    unmount(info, 'final')
 (out / 'exit').write_text(str(result.returncode if result.returncode >= 0 else 128-result.returncode))
 """
 
