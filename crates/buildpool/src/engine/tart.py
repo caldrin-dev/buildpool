@@ -1,4 +1,5 @@
 """Embedded Tart supervisor. Only the lease's filtered snapshot and caches are shared."""
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -21,14 +22,42 @@ from pathlib import Path
 
 TART = os.environ.get("BUILDPOOL_TART", "/opt/homebrew/bin/tart")
 HOME = Path(os.environ.get("TART_HOME", "/Volumes/Containers/buildpool-tart"))
+TARGET_UUID = os.environ.get("BUILDPOOL_TART_TARGET_UUID")
 CLONE = re.compile(r"bp-job-[0-9a-f]{32}")
 GUEST = r"""
-import json, os, pathlib, shutil, subprocess, sys
+import json, os, pathlib, plistlib, re, shutil, subprocess, sys
 share = pathlib.Path('/Volumes/My Shared Files')
 src = share / 'input'
 req = json.loads((src / 'command.json').read_text())
 cwd = pathlib.Path.home() / 'workspace'
+
+def disk(*args):
+    return subprocess.check_output(['/usr/sbin/diskutil', *args], timeout=30)
+
+def volume():
+    info = plistlib.loads(disk('info', '-plist', req['target_uuid']))
+    if (info['VolumeUUID'].upper() != req['target_uuid'] or info['FilesystemType'] != 'apfs'
+            or not re.fullmatch(r'disk[0-9]+s[0-9]+', info['DeviceIdentifier'])):
+        raise RuntimeError('unexpected target volume')
+    return info
+
+def attach(dest):
+    info = volume()
+    device = info['DeviceIdentifier']
+    if info.get('MountPoint'):
+        if pathlib.Path(info['MountPoint']).parent != pathlib.Path('/Volumes'):
+            raise RuntimeError('target disk mounted outside /Volumes')
+        disk('unmount', device)
+    dest.mkdir()
+    disk('mount', 'nobrowse', '-mountPoint', str(dest), device)
+    info = volume()
+    if (info['MountPoint'] != str(dest) or info['DeviceIdentifier'] != device
+            or not dest.is_mount() or not os.access(dest, os.W_OK)):
+        raise RuntimeError('target volume not writable at expected mount')
+    return device
+
 shutil.copytree(src / 'tree', cwd, symlinks=True)
+target = None
 for index, name in enumerate(req['mounts']):
     dest = cwd / pathlib.Path(name).relative_to('/workspace')
     if dest.is_symlink() or dest.exists():
@@ -36,7 +65,10 @@ for index, name in enumerate(req['mounts']):
     dest.parent.mkdir(parents=True, exist_ok=True)
     if cwd.resolve() not in [dest.parent.resolve(), *dest.parent.resolve().parents]:
         raise RuntimeError('cache outside workspace')
-    dest.symlink_to(share / ('cache%d' % index))
+    if req.get('target_uuid') and name == '/workspace/target':
+        target = attach(dest)
+    else:
+        dest.symlink_to(share / ('cache%d' % index))
 env = dict(os.environ, **req['env'])
 result = subprocess.run(req['argv'], cwd=cwd, env=env, stdin=subprocess.DEVNULL)
 out = share / 'result'
@@ -45,6 +77,11 @@ if not result.returncode and req['output']:
     if not path.is_file() or path.is_symlink() or cwd.resolve() not in path.resolve().parents:
         raise RuntimeError('output must be a regular workspace file')
     shutil.copyfile(path, out / 'artifact')
+if target:
+    info = volume()
+    if info['DeviceIdentifier'] != target or info['MountPoint'] != str(cwd / 'target'):
+        raise RuntimeError('target disk changed during build')
+    disk('unmount', target)
 (out / 'exit').write_text(str(result.returncode if result.returncode >= 0 else 128-result.returncode))
 """
 
@@ -73,7 +110,7 @@ def tree_key(root):
     return digest.hexdigest()
 
 
-def snapshot(job, directory, rules):
+def snapshot(job, directory, rules, target_uuid=None):
     tree = directory / "tree"
     tree.mkdir()
     excludes = list(rules)
@@ -82,16 +119,21 @@ def snapshot(job, directory, rules):
     sp.run(["/usr/bin/rsync", "-rltp", *["--exclude=" + x for x in excludes],
             "--", job["source"] + "/", str(tree)], check=True)
     command = {"argv": job["argv"], "env": job["env"], "mounts": list(job["caches"].values()),
-               "output": job["output"]["path"] if job["output"] else None}
+               "output": job["output"]["path"] if job["output"] else None,
+               "target_uuid": target_uuid}
     (directory / "command.json").write_text(json.dumps(command))
     return tree
 
 
-def mounts(base, request, tree):
+def mounts(base, request, tree, disk=None):
     job = request["job"]
     source_key = tree_key(tree) if set(job["caches"]).intersection(request["scoped"]) else None
     result = []
     for index, (name, path) in enumerate(job["caches"].items()):
+        if disk and name == "target":
+            disk.prepare(source_key)
+            result.append(f"--disk={disk.pending}")
+            continue
         identity = [base, request["slot"], request["worktree"], name, path,
                     source_key if name in request["scoped"] else None]
         key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
@@ -99,6 +141,138 @@ def mounts(base, request, tree):
         cache.mkdir(mode=0o700, parents=True, exist_ok=True)
         result.append(f"--dir=cache{index}:{cache}")
     return result
+
+
+DISK_BYTES = 16 << 30
+SAVED = re.compile(r"[a-f0-9]{64}-[a-f0-9]{64}\.img")
+PENDING = re.compile(r"[a-f0-9]{64}\.pending")
+
+
+def image(path):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size != DISK_BYTES):
+        raise PermissionError("expected a private 16 GiB image")
+    return info
+
+
+def private(path):
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o700 or path.resolve(strict=True) != path):
+        raise PermissionError("expected a private APFS cache directory")
+
+
+def clone_image(source, dest):
+    # Darwin clonefile(2), CLONE_NOFOLLOW_ANY. Never fall back to copying
+    # the entire image or opening an existing destination.
+    system = ctypes.CDLL(None, use_errno=True)
+    if system.clonefile(os.fsencode(source), os.fsencode(dest), 0x0008):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+class TargetDisk:
+    """One writable clone per locked slot. Never mount a guest disk on the host."""
+
+    def __init__(self, base, request, volume):
+        if (str(uuid.UUID(volume)).upper() != volume or ':' in str(HOME)
+                or request["job"]["caches"]["target"] != "/workspace/target"
+                or "target" not in request["scoped"]):
+            raise ValueError("APFS requires a volume UUID and source-scoped target")
+        for name, path in request["job"]["caches"].items():
+            if name != "target" and (path == "/workspace/target" or path.startswith("/workspace/target/")):
+                raise ValueError("overlapping APFS target mount")
+        root = HOME / "buildpool-apfs"
+        private(root)
+        self.template = root / (volume + ".img")
+        image(self.template)
+        self.folder = root / "v1"
+        self.folder.mkdir(mode=0o700, exist_ok=True)
+        private(self.folder)
+        slot = hashlib.sha256(json.dumps([base, request["slot"]]).encode()).hexdigest()
+        self.pending = self.folder / (slot + ".pending")
+        identity = [slot, request["worktree"], volume, "target", "/workspace/target"]
+        self.prefix = hashlib.sha256(json.dumps(identity).encode()).hexdigest() + "-"
+        self.prepared = False
+
+    @contextmanager
+    def inventory(self):
+        # Serialize only host admission and publication across slots. Active
+        # guests always use their own pending file, never a saved image.
+        fd = os.open(self.folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            saved, pending = [], 0
+            for path in self.folder.iterdir():
+                info = image(path)
+                if PENDING.fullmatch(path.name):
+                    pending += 1
+                elif SAVED.fullmatch(path.name):
+                    saved.append((info.st_mtime_ns, path))
+                else:
+                    raise ValueError("unexpected APFS cache entry")
+            yield sorted(saved, reverse=True), pending
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def prune(self, saved, keep):
+        # Retain up to two revisions per worktree and four overall, including
+        # the revision about to be published. Crash recovery runs this again.
+        counts = {}
+        retained = []
+        ordered = [path for _, path in saved if path != keep]
+        if keep is not None:
+            ordered.insert(0, keep)
+        for path in ordered:
+            key = path.name.split("-")[0]
+            if counts.get(key, 0) >= 2 or len(retained) >= 4:
+                path.unlink()
+            else:
+                retained.append(path)
+                counts[key] = counts.get(key, 0) + 1
+        return [path for path in retained if path != keep]
+
+    def prepare(self, source_key):
+        self.saved = self.folder / (self.prefix + source_key + ".img")
+        with self.inventory() as (saved, pending):
+            # The previous owner can no longer have an attached disk once
+            # we hold this slot's lock and have swept the old clone.
+            if present(self.pending):
+                self.pending.unlink()
+                pending -= 1
+            self.hit = present(self.saved)
+            if pending >= 2:
+                raise RuntimeError("insufficient APFS disk capacity")
+            candidates = self.prune(saved, self.saved if self.hit else None)
+            # Per active guest reserve 43 GiB for its boot clone, 16 GiB for
+            # the target disk and 5 GiB for other writes. A sparse image may
+            # share blocks with another clone, so measure after each eviction.
+            while shutil.disk_usage(self.folder).free < (64 << 30) * (1 + pending):
+                if not candidates:
+                    raise RuntimeError("insufficient APFS disk capacity")
+                candidates.pop().unlink()
+            clone_image(self.saved if self.hit else self.template, self.pending)
+            self.prepared = True
+            image(self.pending)
+
+    def commit(self):
+        with self.inventory() as (saved, _):
+            os.utime(self.pending, follow_symlinks=False)
+            with regular(self.pending) as file:
+                os.fsync(file.fileno())
+            # SIGTERM is ignored while tearing down the guest. EOF during
+            # that interval is still a cancellation, even on a clean exit.
+            if select.select([0], [], [], 0)[0]:
+                raise SystemExit(125)
+            os.replace(self.pending, self.saved)
+            self.prune(saved, self.saved)
+
+    def discard(self):
+        if self.prepared and present(self.pending):
+            with self.inventory():
+                self.pending.unlink()
 
 
 def claim(base, slot):
@@ -279,13 +453,38 @@ def run(base, work):
 def supervise(base, work, request, lock, using):
     job = request["job"]
     sweep(lock)
+    volume = TARGET_UUID if "target" in job["caches"] else None
+    disk = TargetDisk(base, request, volume) if volume is not None else None
     source, result = work / "input", work / "result"
     source.mkdir()
     result.mkdir()
     start = time.monotonic()
-    tree = snapshot(job, source, request["rules"])
-    shares = [f"--dir=input:{source}:ro", f"--dir=result:{result}", *mounts(base, request, tree)]
-    reply = {"source_sync_ms": elapsed(start), "export_ms": None}
+    tree = snapshot(job, source, request["rules"], volume)
+    try:
+        shares = [f"--dir=input:{source}:ro", f"--dir=result:{result}", *mounts(base, request, tree, disk)]
+        reply = {"source_sync_ms": elapsed(start), "export_ms": None}
+        launch(base, shares, reply, lock, using)
+        # Guest files are untrusted. Read only after the VM has stopped.
+        with regular(result / "exit") as data:
+            reply["exit_code"] = int(data.read(8))
+        if reply["exit_code"] == 0 and job["output"]:
+            start = time.monotonic()
+            export(result / "artifact", Path(job["output"]["destination"]))
+            reply["export_ms"] = elapsed(start)
+        if disk:
+            state = "hit" if disk.hit else "miss"
+            reply["stderr"] = f"Buildpool APFS target cache {state}\n" + reply["stderr"]
+            if reply["exit_code"] == 0:
+                disk.commit()
+        (work / "reply").write_text(json.dumps(reply))
+    finally:
+        # If cleanup failed, the guard still owns the clone. Its successor
+        # recovers the pending file after sweeping the slot.
+        if disk and not recorded(lock):
+            disk.discard()
+
+
+def launch(base, shares, reply, lock, using):
     name = "bp-job-" + uuid.uuid4().hex
     vm = None
     start = time.monotonic()
@@ -332,14 +531,6 @@ def supervise(base, work, request, lock, using):
         sink.close()
         tart("delete", name, pass_fds=(using,))
         record(lock, "")
-    # Guest files are untrusted. Read only after the VM has stopped.
-    with regular(result / "exit") as data:
-        reply["exit_code"] = int(data.read(8))
-    if reply["exit_code"] == 0 and job["output"]:
-        start = time.monotonic()
-        export(result / "artifact", Path(job["output"]["destination"]))
-        reply["export_ms"] = elapsed(start)
-    (work / "reply").write_text(json.dumps(reply))
 
 
 def tart_command(name):

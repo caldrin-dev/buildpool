@@ -143,6 +143,9 @@ impl Host {
             .env("BUILDPOOL_TART", &self.binary)
             .env("TART_NO_AUTO_PRUNE", "1")
             .args(["-I", "-c", include_str!("tart.py")]);
+        if let Some(uuid) = std::env::var_os("BUILDPOOL_TART_TARGET_UUID") {
+            cmd.env("BUILDPOOL_TART_TARGET_UUID", uuid);
+        }
         cmd
     }
 }
